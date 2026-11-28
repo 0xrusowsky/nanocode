@@ -12,7 +12,7 @@ use nanocode::{
     PromptRequest, Tools,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::{SessionRecord, SessionStore},
-    session_host::{Delivery, InboxHost, LoggedEvent, Next, PassEnd, TurnInbox, TurnState},
+    session_host::{Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, TurnInbox, TurnState},
     turnlog::OneLog,
 };
 use nanocode_code_mode::code_mode::LocalCells;
@@ -20,7 +20,7 @@ use nanocode_durability_core::StateStore;
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
 
-use super::{Host, Reopen, Shape, opened, row_bytes_max, submitted};
+use super::{Host, Reopen, Shape, opened, queued, row_bytes_max, submitted};
 use crate::{memory, rng::Rng};
 
 const TOOL: &str = "lookup";
@@ -40,6 +40,7 @@ struct Sizes {
 
 struct Wire {
     sizes: Sizes,
+    compact_turns: u64,
     turn: AtomicU64,
     round: AtomicU64,
 }
@@ -67,10 +68,31 @@ struct Wired(Arc<Wire>);
 impl HttpTransport for Wired {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
+            let compacting = request.body.contains(memory::COMPACT_MARK);
             drop(request);
             let at = self.0.turn.load(Ordering::Acquire);
+            if compacting {
+                let id = format!("cells{at}c");
+                let block = json!({"type": "text", "text": ""});
+                let delta =
+                    json!({"type": "text_delta", "text": format!("summary before turn {at}")});
+                let sse = crate::server::events(
+                    memory::CLAUDE_MODEL,
+                    &id,
+                    &block,
+                    Some(delta),
+                    "end_turn",
+                );
+                return Ok(memory::sse_response(sse));
+            }
             let round = self.0.round.fetch_add(1, Ordering::AcqRel);
             let id = format!("cells{at}r{round}");
+            let full = round > 0 && (at + 1) % self.0.compact_turns == 0;
+            let input_tokens = if full {
+                nanocode::claude::default_context_window_tokens(memory::CLAUDE_MODEL)
+            } else {
+                1
+            };
             let (block, delta, stop) = if round == 0 {
                 (
                     json!({"type": "tool_use", "id": format!("toolu_{id}"), "name": "exec", "input": {}}),
@@ -84,14 +106,14 @@ impl HttpTransport for Wired {
                     "end_turn",
                 )
             };
-            let sse = crate::server::events(memory::CLAUDE_MODEL, &id, &block, Some(delta), stop);
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                memory::event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
+            let sse = crate::server::events_after(
+                memory::CLAUDE_MODEL,
+                &id,
+                (&block, Some(delta)),
+                stop,
+                input_tokens,
+            );
+            Ok(memory::sse_response(sse))
         })
     }
 }
@@ -225,6 +247,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
             source: rng.range(SOURCE_BYTES.start, SOURCE_BYTES.end),
             text: rng.range(TEXT_BYTES.start, TEXT_BYTES.end),
         },
+        compact_turns: shape.compact,
         turn: AtomicU64::new(0),
         round: AtomicU64::new(0),
     });
@@ -243,7 +266,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         ModelSelection::new(HarnessFamily::Claude, memory::CLAUDE_MODEL),
         None,
     );
-    let (inbox, pump) = TurnInbox::open(
+    let (inbox, mut pump) = TurnInbox::open(
         (*runtime).clone(),
         &store,
         record,
@@ -257,6 +280,23 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
+    let request = queued(&log, &mut rng, shape.turns).await?;
+    wire.begin(shape.turns);
+    let before = host.meter.cost();
+    let live = memory::Heap::reset_peak();
+    let pages = nanocode_durability::sim::hydrated_receipt_pages();
+    let driven = crate::inboxstress::pumped(&mut pump, inbox.drive(Some(&request)))
+        .await
+        .map_err(|error| format!("the first turn after the reopen: {error}"))?;
+    let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
+    let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
+    let first = host
+        .meter
+        .cost()
+        .since(before, log.read(Fold::resident_bytes).await);
+    if !matches!(driven, Driven::Finished(_)) || wire.round.load(Ordering::Acquire) < 2 {
+        return Err(format!("the first turn after the reopen ran as {driven:?}"));
+    }
     drop(inbox);
     drop(pump);
     drop(runtime.shutdown().await);
@@ -264,6 +304,9 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         open,
         restore,
         read_all: restore.resident,
+        first,
+        heap,
+        receipts,
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }

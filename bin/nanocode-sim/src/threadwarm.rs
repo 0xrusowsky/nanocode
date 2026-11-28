@@ -49,6 +49,8 @@ const REPORT_PAGE_MESSAGES: u64 = 32;
 const AGENT_ROUNDS: u64 = 2;
 const AGENT_TURNS: Range<u64> = 6..13;
 const AGENT_BLOB_BYTES: Range<usize> = 200..16_384;
+const COMPACT_TURNS: Range<u64> = 2..5;
+const REPORT_COMPACT_TURNS: u64 = 32;
 const WORDS: [&str; 8] = [
     "the", "agent", "reads", "a", "file", "and", "writes", "output",
 ];
@@ -224,6 +226,7 @@ struct Shape {
     turns: u64,
     snapshot_rows: u64,
     page: u64,
+    compact: u64,
 }
 
 struct Host {
@@ -327,7 +330,7 @@ async fn opened(host: &Host, shape: Shape) -> Result<Arc<OneLog>, String> {
         .map_err(|error| format!("the log does not open: {error}"))
 }
 
-async fn submitted(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, String> {
+async fn queued(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, String> {
     let request = format!("turn-{at}");
     let submission = Submission {
         request_id: request.clone(),
@@ -336,9 +339,13 @@ async fn submitted(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, Strin
         metadata: raw(&json!({ "seq": at })),
     };
     match log.submit(&submission).await {
-        Ok(Submitted::Accepted { .. }) => {}
-        answer => return Err(format!("turn {at} submits as {answer:?}")),
+        Ok(Submitted::Accepted { .. }) => Ok(request),
+        answer => Err(format!("turn {at} submits as {answer:?}")),
     }
+}
+
+async fn submitted(log: &OneLog, rng: &mut Rng, at: u64) -> Result<String, String> {
+    let request = queued(log, rng, at).await?;
     match log.start(&request).await {
         Ok(Some(_)) => Ok(request),
         answer => Err(format!("turn {at} starts as {answer:?}")),
@@ -416,6 +423,9 @@ pub struct Reopen {
     pub open: Cost,
     pub restore: Cost,
     pub read_all: u64,
+    pub first: Cost,
+    pub heap: u64,
+    pub receipts: u64,
 }
 
 async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, String> {
@@ -461,6 +471,9 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         open,
         restore,
         read_all,
+        first: Cost::default(),
+        heap: 0,
+        receipts: 0,
     })
 }
 
@@ -511,6 +524,8 @@ fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen
             "holds {} resident bytes after reading every message, past the {} after {} turns plus {slack_rows} rows of {row_bytes_max} bytes",
             long.read_all, short.read_all, shape.turns
         ))
+    } else if let Some(wrong) = first_bounded(shape, short, long, slack_rows * row_bytes_max) {
+        Some(wrong)
     } else if resident(long) > resident(short) + slack_rows * row_bytes_max {
         Some(format!(
             "holds {} resident bytes, past the {} after {} turns plus {slack_rows} rows of {row_bytes_max} bytes",
@@ -534,11 +549,28 @@ fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen
     }
 }
 
+fn first_bounded(shape: Shape, short: Reopen, long: Reopen, slack_bytes: u64) -> Option<String> {
+    let receipts = short.receipts.max(long.receipts);
+    if receipts > 0 {
+        Some(format!(
+            "loads {receipts} sealed receipt pages in its first turn, which needs none"
+        ))
+    } else if long.first.resident > short.first.resident + slack_bytes {
+        Some(format!(
+            "holds {} resident bytes after its first turn, past the {} after {} turns plus {slack_bytes}",
+            long.first.resident, short.first.resident, shape.turns
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn run(rng: &mut Rng, world: &World) {
     let shape = Shape {
         turns: rng.range(TURNS.start, TURNS.end),
         snapshot_rows: rng.range(SNAPSHOT_ROWS.start, SNAPSHOT_ROWS.end),
         page: rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end),
+        compact: rng.range(COMPACT_TURNS.start, COMPACT_TURNS.end),
     };
     let longer = Shape {
         turns: shape.turns * LONGER,
@@ -563,11 +595,16 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     }
 }
 
-fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
-    let shape = Shape {
-        turns: rng.range(AGENT_TURNS.start, AGENT_TURNS.end),
+fn compacted_turns(rng: &mut Rng, shape: Shape) -> Shape {
+    let turns = rng.range(AGENT_TURNS.start, AGENT_TURNS.end);
+    Shape {
+        turns: turns - turns % shape.compact,
         ..shape
-    };
+    }
+}
+
+fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
+    let shape = compacted_turns(rng, shape);
     let longer = Shape {
         turns: shape.turns * LONGER,
         ..shape
@@ -582,10 +619,7 @@ fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
 }
 
 fn agent_bounded(rng: &mut Rng, world: &World, shape: Shape) {
-    let shape = Shape {
-        turns: rng.range(AGENT_TURNS.start, AGENT_TURNS.end),
-        ..shape
-    };
+    let shape = compacted_turns(rng, shape);
     let longer = Shape {
         turns: shape.turns * LONGER,
         ..shape
@@ -639,13 +673,16 @@ async fn agent_turn(agent: &Agent, model: &Model, rng: &mut Rng, at: u64) -> Res
 async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> {
     let host = Host::new();
     let mut rng = Rng::derive(seed, "warm-agent");
-    let model = Arc::new(Model::sized(
-        &memory::BACKENDS[0],
-        AGENT_ROUNDS,
-        AGENT_BLOB_BYTES.start,
-        AGENT_BLOB_BYTES.end,
-        seed,
-    ));
+    let model = Arc::new(
+        Model::sized(
+            &memory::BACKENDS[0],
+            AGENT_ROUNDS,
+            AGENT_BLOB_BYTES.start,
+            AGENT_BLOB_BYTES.end,
+            seed,
+        )
+        .compacting(shape.compact),
+    );
     let log = opened(&host, shape).await?;
     let runtime = claude(&log, &model)?;
     let spawned = memory::claude_spawn(&runtime, true).await?;
@@ -681,12 +718,31 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
-    memory::close(Some(reopened)).await;
-    drop(runtime.shutdown().await);
+    let agent = Agent {
+        sink: log.sink(),
+        log,
+        runtime,
+        agent: Some(reopened),
+    };
+    let before = host.meter.cost();
+    let live = memory::Heap::reset_peak();
+    let pages = nanocode_durability::sim::hydrated_receipt_pages();
+    agent_turn(&agent, &model, &mut rng, shape.turns).await?;
+    let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
+    let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
+    let first = host
+        .meter
+        .cost()
+        .since(before, agent.log.read(Fold::resident_bytes).await);
+    memory::close(agent.agent).await;
+    drop(agent.runtime.shutdown().await);
     let reopen = Reopen {
         open,
         restore,
         read_all: restore.resident,
+        first,
+        heap,
+        receipts,
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }
@@ -711,6 +767,7 @@ fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
         turns,
         snapshot_rows: REPORT_SNAPSHOT_ROWS,
         page: REPORT_PAGE_MESSAGES,
+        compact: REPORT_COMPACT_TURNS,
     };
     let clock = Clock::new();
     crate::host::entered(seed, &clock, || {
@@ -731,10 +788,18 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     } else {
         Mode::Stored
     };
+    memory::Heap::start();
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
-            Ok(Reopen { open, restore, .. }) => println!(
-                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={}",
+            Ok(Reopen {
+                open,
+                restore,
+                first,
+                heap,
+                receipts,
+                ..
+            }) => println!(
+                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts}",
                 open.calls,
                 open.rows,
                 open.bytes,
@@ -742,7 +807,11 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 restore.calls,
                 restore.rows,
                 restore.bytes,
-                restore.resident
+                restore.resident,
+                first.calls,
+                first.rows,
+                first.bytes,
+                first.resident
             ),
             Err(error) => {
                 println!("WARM turns={turns} mode={mode:?} failed: {error}");

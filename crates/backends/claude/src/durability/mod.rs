@@ -1575,8 +1575,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn developer_notices(&self, id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
         Box::pin(async move {
-            let state = self.session.state().await.map_err(agent_error)?;
-            let operation = state.operation(&id).ok_or_else(|| {
+            let operation = if crate::sim::mutated(crate::sim::Mutation::FirstTurnRestoresHistory) {
+                let state = self.session.state().await.map_err(agent_error)?;
+                state.operation(&id).cloned()
+            } else {
+                self.session
+                    .operation(id.clone())
+                    .await
+                    .map_err(agent_error)?
+            };
+            let operation = operation.ok_or_else(|| {
                 nanocode_agent_core::NanocodeError::InvalidCheckpoint(
                     "Claude notice operation is missing".into(),
                 )

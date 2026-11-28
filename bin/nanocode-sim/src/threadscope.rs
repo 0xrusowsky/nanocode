@@ -100,10 +100,16 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 3] = [
     ("read_keeps_warm", TurnLogMutation::ReadKeepsWarm),
 ];
 
-const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 1] = [(
-    "agent_reopen_reads_history",
-    ClaudeMutation::AgentReopenReadsHistory,
-)];
+const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 2] = [
+    (
+        "agent_reopen_reads_history",
+        ClaudeMutation::AgentReopenReadsHistory,
+    ),
+    (
+        "first_turn_restores_history",
+        ClaudeMutation::FirstTurnRestoresHistory,
+    ),
+];
 
 impl ThreadScopeMutation {
     pub const NONE: Self = Self(

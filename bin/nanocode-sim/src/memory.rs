@@ -38,6 +38,7 @@ pub(crate) const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000000a11c";
 const TOOL: &str = "blob";
 pub(crate) const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 pub(crate) const BASE_URL: &str = "http://model.sim/v1";
+pub(crate) const COMPACT_MARK: &str = "CRITICAL: Respond with TEXT ONLY.";
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MIB: f64 = 1_048_576.0;
@@ -830,6 +831,7 @@ pub struct Model {
     min: usize,
     max: usize,
     seed: u64,
+    compact_turns: Option<u64>,
     turn: AtomicU64,
     round: AtomicU64,
     requests: AtomicU64,
@@ -878,6 +880,7 @@ impl Model {
             min: options.min,
             max: options.max,
             seed: options.seed,
+            compact_turns: None,
             turn: AtomicU64::new(0),
             round: AtomicU64::new(0),
             requests: AtomicU64::new(0),
@@ -895,6 +898,24 @@ impl Model {
     pub(crate) fn begin(&self, turn: u64) {
         self.turn.store(turn, Ordering::Release);
         self.round.store(0, Ordering::Release);
+    }
+
+    pub(crate) const fn compacting(mut self, turns: u64) -> Self {
+        self.compact_turns = Some(turns);
+        self
+    }
+
+    fn input_tokens(&self, reply: &Reply) -> u64 {
+        let turn = self.turn.load(Ordering::Acquire);
+        let full = matches!(reply, Reply::Text(_))
+            && self
+                .compact_turns
+                .is_some_and(|turns| (turn + 1) % turns == 0);
+        if full {
+            nanocode::claude::default_context_window_tokens(CLAUDE_MODEL)
+        } else {
+            1
+        }
     }
 
     fn replaying(&self, on: bool) {
@@ -1085,8 +1106,21 @@ struct ClaudeWire(Arc<Model>);
 impl HttpTransport for ClaudeWire {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
+            if self.0.compact_turns.is_some() && request.body.contains(COMPACT_MARK) {
+                let turn = self.0.turn.load(Ordering::Acquire);
+                return Ok(sse_response(crate::server::events(
+                    CLAUDE_MODEL,
+                    &format!("compact{turn}"),
+                    &json!({"type": "text", "text": ""}),
+                    Some(
+                        json!({"type": "text_delta", "text": format!("summary before turn {turn}")}),
+                    ),
+                    "end_turn",
+                )));
+            }
             let reply = self.0.reply(request.body.as_bytes());
             drop(request);
+            let input_tokens = self.0.input_tokens(&reply);
             let number = self.0.requests.load(Ordering::Acquire);
             let (block, delta, stop) = match reply {
                 Reply::Tool { id, input } => (
@@ -1100,22 +1134,26 @@ impl HttpTransport for ClaudeWire {
                     "end_turn",
                 ),
             };
-            let sse = crate::server::events(
+            let sse = crate::server::events_after(
                 CLAUDE_MODEL,
                 &format!("mem{number}"),
-                &block,
-                Some(delta),
+                (&block, Some(delta)),
                 stop,
+                input_tokens,
             );
-            Ok(HttpResponse::new(
-                nanocode_http::types::StatusCode::OK,
-                event_stream(),
-                Box::pin(nanocode_sync::stream::once(
-                    async move { Ok(sse.into_bytes()) },
-                )),
-            ))
+            Ok(sse_response(sse))
         })
     }
+}
+
+pub(crate) fn sse_response(sse: String) -> HttpResponse {
+    HttpResponse::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(sse.into_bytes()) },
+        )),
+    )
 }
 
 pub(crate) fn event_stream() -> nanocode_http::types::HeaderMap {

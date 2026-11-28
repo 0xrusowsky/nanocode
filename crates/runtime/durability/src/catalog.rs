@@ -1150,20 +1150,20 @@ mod store {
         }
 
         pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {
-            let Some(state) = self.peek(id).await? else {
+            let Some(state) = self.peek_head(id).await? else {
                 return Ok(Vec::new());
             };
-            let Some(since) = state
-                .operations()
-                .iter()
+            let sealed = state
+                .sealed_since(&mut self.store.clone(), id, request_id)
+                .await?;
+            let every = || state.operations().iter().chain(sealed.iter());
+            let Some(since) = every()
                 .find(|(operation_id, _)| operation_id.as_str() == request_id)
                 .map(|(_, operation)| operation.accepted_order())
             else {
                 return Ok(Vec::new());
             };
-            let mut completed: Vec<(u64, String)> = state
-                .operations()
-                .iter()
+            let mut completed: Vec<(u64, String)> = every()
                 .filter(|(_, operation)| {
                     operation.accepted_order() > since
                         && matches!(operation.status, OperationStatus::Completed { .. })
@@ -1216,7 +1216,8 @@ mod store {
                 Some(request_id) => state.operation(request_id).is_some(),
                 None => state.first_pending_operation().is_some(),
             };
-            if !found(&state) {
+            let excluded = request_id.is_some_and(|request_id| state.receipts_exclude(request_id));
+            if !found(&state) && !excluded {
                 state
                     .hydrate(&mut self.store.clone(), id, &mut HashSet::new(), true)
                     .await?;
