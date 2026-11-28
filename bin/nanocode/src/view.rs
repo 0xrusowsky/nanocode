@@ -24,7 +24,7 @@ use crate::{
 
 pub const STATUS_VISIBLE: Duration = Duration::from_secs(4);
 
-pub const BINDINGS: [Binding; 36] = [
+pub const BINDINGS: [Binding; 37] = [
     Binding {
         keys: "enter",
         action: "send · steer into the running turn",
@@ -48,6 +48,10 @@ pub const BINDINGS: [Binding; 36] = [
     Binding {
         keys: "esc esc",
         action: "interrupt the running turn",
+    },
+    Binding {
+        keys: "esc esc on empty prompt",
+        action: "rewind: fork the session before an earlier prompt and edit it",
     },
     Binding {
         keys: "f2",

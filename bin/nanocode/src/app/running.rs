@@ -87,6 +87,8 @@ pub(super) fn run(
             views: HashMap::new(),
             panes: crate::side::Panes::default(),
             naming: None,
+            rewinds: Vec::new(),
+            boundary: None,
         };
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();

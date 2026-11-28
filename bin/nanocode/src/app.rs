@@ -242,6 +242,7 @@ pub enum PickerPurpose {
     Recent(Vec<String>),
     Theme,
     Skill(Vec<String>),
+    Rewind(Vec<crate::rewind::Rewind>),
 }
 
 pub enum Overlay {
@@ -350,6 +351,8 @@ pub struct App {
     pub(crate) views: HashMap<nanocode::subagents::AgentId, crate::focus::SubagentView>,
     pub(crate) panes: crate::side::Panes,
     pub(crate) naming: Option<crate::naming::Naming>,
+    pub(crate) rewinds: Vec<crate::rewind::Rewind>,
+    pub(crate) boundary: Option<crate::rewind::Before>,
 }
 
 pub async fn run(launch: Launch, terminal: TerminalSession) -> Result<()> {
@@ -1029,6 +1032,11 @@ impl App {
                     return Redraw::None;
                 }
                 self.turn = TurnState::Idle;
+                self.boundary = result
+                    .as_ref()
+                    .ok()
+                    .filter(|result| result.boundary().is_some())
+                    .map(|result| crate::rewind::Before::Turn(result.clone()));
                 self.unseen = match (&result, self.interrupting) {
                     (_, true) => Unseen::Nothing,
                     (Ok(_), false) => Unseen::Done,
@@ -1288,6 +1296,17 @@ impl App {
         {
             self.tree = AgentTree::default();
             self.reset_focus();
+        }
+        if self
+            .agent
+            .as_ref()
+            .is_none_or(|agent| agent.session_id() != ready.agent.session_id())
+        {
+            self.rewinds.clear();
+            self.boundary = (ready.history.as_ref().is_none_or(Vec::is_empty)
+                && ready.prompts.is_empty()
+                && ready.pending.is_empty())
+            .then_some(crate::rewind::Before::Start);
         }
         if ready.reset_transcript {
             self.transcript.clear();
@@ -1675,6 +1694,12 @@ impl App {
     ) {
         nanocode_tui::highlight::prewarm();
         self.name_session(&agent, &text);
+        if let Some(before) = self.boundary.take().filter(|_| !durable) {
+            self.rewinds.push(crate::rewind::Rewind {
+                text: text.clone(),
+                before,
+            });
+        }
         self.resuming = durable;
         self.resumes.insert(id.clone(), (sent.clone(), durable));
         self.queue.push(QueuedPrompt {
@@ -2195,6 +2220,18 @@ impl App {
                     }
                 } else if self.queue.selected().is_some() {
                     self.queue.clear_selection();
+                } else if self.composer.is_empty() {
+                    if self
+                        .esc_armed
+                        .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
+                    {
+                        self.esc_armed = None;
+                        self.status = None;
+                        self.open_rewind();
+                    } else {
+                        self.esc_armed = Some(Instant::now());
+                        self.confirm("press esc again to rewind");
+                    }
                 }
             }
             KeyCode::Char('d') if control => self.command("model"),
@@ -3086,6 +3123,11 @@ impl App {
             PickerPurpose::Skill(names) => {
                 if let Some(name) = names.get(index) {
                     self.composer.insert_str(&format!("Use the {name} skill: "));
+                }
+            }
+            PickerPurpose::Rewind(rewinds) => {
+                if let Some(rewind) = rewinds.get(index) {
+                    self.rewind(rewind.clone());
                 }
             }
             PickerPurpose::Recent(entries) => {
