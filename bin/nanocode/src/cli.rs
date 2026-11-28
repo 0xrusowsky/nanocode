@@ -407,7 +407,7 @@ const SESSION: Group = Group::new(&[
     Argument::value("home", "HOME", Parser::Path)
         .long("home")
         .env("NANOCODE_HOME")
-        .help("Directory for saved sessions, history and pasted images (defaults to ~/.nanocode)"),
+        .help("Directory for saved sessions, history, pasted images and mcp.json, the MCP servers to connect in Claude Code's mcpServers format (defaults to ~/.nanocode)"),
     Argument::flag("no_reasoning_replay")
         .long("no-reasoning-replay")
         .help("Leave earlier reasoning out of every request to a custom model (Codex reasoning items, Claude thinking blocks)"),

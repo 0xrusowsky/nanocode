@@ -22,6 +22,7 @@ mod history;
 mod host;
 mod interactive;
 mod login;
+mod mcp_config;
 mod models;
 mod naming;
 mod patch;
@@ -271,6 +272,13 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         Ok(home) => home,
         Err(error) => {
             eprintln!("nanocode: failed to resolve the home directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let clients = match mcp_config::apply(clients, &home) {
+        Ok(clients) => clients,
+        Err(error) => {
+            eprintln!("nanocode: {error}");
             return ExitCode::FAILURE;
         }
     };
