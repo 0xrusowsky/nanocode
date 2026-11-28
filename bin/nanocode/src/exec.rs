@@ -115,13 +115,18 @@ pub(super) fn exec(
                 let turn = agent
                     .prompt(nanocode::PromptRequest::new(pending.prompt).request_id(&pending.id))
                     .await?;
-                stream_turn(
-                    turn,
-                    std::io::stderr(),
-                    std::io::stderr().is_terminal(),
-                    None,
-                )
-                .await?;
+                if args.json {
+                    stream_turn(turn, std::io::stdout(), false, None, true).await?;
+                } else {
+                    stream_turn(
+                        turn,
+                        std::io::stderr(),
+                        std::io::stderr().is_terminal(),
+                        None,
+                        false,
+                    )
+                    .await?;
+                }
             }
             let terminal = std::io::stdout().is_terminal();
             let stalled = stream_turn(
@@ -129,6 +134,7 @@ pub(super) fn exec(
                 std::io::stdout(),
                 terminal,
                 escalation.as_ref().map(|(_, after)| *after),
+                args.json,
             )
             .await?;
             if let (true, Some((model, after))) = (stalled, &escalation) {
@@ -149,6 +155,7 @@ pub(super) fn exec(
                     std::io::stdout(),
                     terminal,
                     None,
+                    args.json,
                 )
                 .await?;
             }

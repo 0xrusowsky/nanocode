@@ -700,6 +700,7 @@ async fn stream_turn(
     answers: impl Write,
     terminal: bool,
     stall: Option<u64>,
+    json: bool,
 ) -> Result<bool> {
     let mut printer = stream::Printer::new(std::io::BufWriter::new(answers), terminal);
     let control = turn.control();
@@ -725,10 +726,14 @@ async fn stream_turn(
             nanocode::agent::events::AgentEventKind::ToolCall => tool_call_started(&event.event),
             _ => {}
         }
-        printer.event(
-            &event.event,
-            event.delta.as_ref().map(SharedTextDelta::borrowed),
-        )?;
+        if json {
+            printer.json(&event.event)?;
+        } else {
+            printer.event(
+                &event.event,
+                event.delta.as_ref().map(SharedTextDelta::borrowed),
+            )?;
+        }
         if stall
             .as_mut()
             .is_some_and(|stall| stall.cancels(&event.event))
@@ -738,6 +743,10 @@ async fn stream_turn(
     }
     let stalled = stall.is_some_and(|stall| stall.cancelled);
     match turn.await {
+        Ok(_) if json => {
+            printer.flush()?;
+            Ok(false)
+        }
         Ok(result) => {
             printer.finish(result.final_message())?;
             Ok(false)

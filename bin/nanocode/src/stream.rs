@@ -152,6 +152,11 @@ impl<O: Write> Printer<O> {
         }
     }
 
+    pub fn json(&mut self, event: &AgentEvent) -> io::Result<()> {
+        serde_json::to_writer(&mut self.answers, event)?;
+        self.answers.write_all(b"\n")
+    }
+
     pub fn finish(mut self, final_message: &str) -> io::Result<()> {
         self.close()?;
         self.settle()?;

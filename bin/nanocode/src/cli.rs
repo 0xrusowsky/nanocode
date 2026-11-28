@@ -491,6 +491,14 @@ const ESCALATION: Group = Group::named(
     ],
 );
 
+const EXEC_OUTPUT: Group = Group::named(
+    "ExecOutputArgs",
+    &[Argument::flag("json")
+        .long("json")
+        .conflicts(&["attempts"])
+        .help("Write every agent event of the run to stdout as one JSON object per line (the SDK's event wire format: protocol_version, request_id, seq, type, payload) instead of the reply text; the session line stays on stderr")],
+);
+
 const GATEWAY: Group = Group::named(
     "GatewayArgs",
     &[
@@ -829,7 +837,7 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .about(
                 "Run one prompt without the terminal interface, streaming the reply to stdout and reasoning summaries and tool calls to stderr",
             )
-            .groups(&[SESSION, ATTEMPTS, ESCALATION, GATEWAY, GOOGLE, REMOTE]),
+            .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("models").about("List models per harness with thinking levels and speed tiers"),
         arguments::Command::new("resume")
             .about("Resume a saved session; without an id, pick one interactively")
@@ -913,6 +921,7 @@ pub struct SessionArgs {
     pub attempt_timeout: Option<u64>,
     pub escalate_after: Option<u64>,
     pub escalate_model: Option<String>,
+    pub json: bool,
     pub attempt_pick: Option<AttemptPickArg>,
     pub model: Option<String>,
     pub harness: Option<HarnessArg>,
@@ -1078,6 +1087,7 @@ impl SessionArgs {
             attempt_timeout: matches.u64("attempt_timeout"),
             escalate_after: matches.u64("escalate_after"),
             escalate_model: matches.text("escalate_model"),
+            json: matches.flag("json"),
             attempt_pick: matches
                 .choice("attempt_pick")
                 .map(|index| AttemptPickArg::ALL[index]),
@@ -1132,6 +1142,7 @@ impl SessionArgs {
             attempt_timeout: self.attempt_timeout.or(root.attempt_timeout),
             escalate_after: self.escalate_after.or(root.escalate_after),
             escalate_model: self.escalate_model.or(root.escalate_model),
+            json: self.json || root.json,
             attempt_pick: self.attempt_pick.or(root.attempt_pick),
             model: self.model.or(root.model),
             harness: self.harness.or(root.harness),
