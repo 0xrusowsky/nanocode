@@ -258,7 +258,7 @@ impl Inner {
                         json!({"model_call_index": call, "text": text}),
                     );
                 }
-                (Some(text), false) => {
+                (Some(text), false) if !text.is_empty() => {
                     first_output.get_or_insert_with(|| nanos(started));
                     emit(
                         events,
