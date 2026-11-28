@@ -11,6 +11,7 @@ const LAYOUTS: &str = "crates/core/turnlog/src/layouts.rs";
 const UNRELEASED: &str = "unreleased";
 const COMMAND: &str = "nanocode-sim --formats-corpus";
 pub const DIGEST_NAME_CHARS: usize = 12;
+const UNSAFE_DEFAULT: &str = "note master after aa68e2071 writes durability state format 11 by default, which no released build reads. Don't pin it in a consumer until the default is 10 again";
 
 const fn sources(format: Format) -> &'static [&'static str] {
     match format {
@@ -58,6 +59,8 @@ pub fn lines(root: &Path) -> std::io::Result<String> {
             digest_of(root, &[LAYOUTS])?
         ));
     }
+    text.push_str(UNSAFE_DEFAULT);
+    text.push('\n');
     Ok(text)
 }
 

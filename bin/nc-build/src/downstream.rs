@@ -18,6 +18,10 @@ const SKIPPED: [&str; 4] = ["target", "output", "node_modules", "vendor"];
 const SHAPE: &str =
     "name source cargo [dir...], name source run command, name source pinned reason";
 const SIGNAL_EXIT: i32 = 128;
+const UNSAFE_SINCE: &str = "aa68e2071debbc9fd6037a46c52981942997b145";
+const UNSAFE_DEFAULT: &str = "master after aa68e2071 writes durability state format 11 by default, which no released build reads. Don't pin it in a consumer until the default is 10 again";
+const SDK_REVISION: &str = "sdk-revision.json";
+const COMMIT_HEX: usize = 40;
 
 enum How {
     Cargo(Vec<String>),
@@ -60,6 +64,9 @@ pub(crate) enum Error {
         program: String,
         error: io::Error,
     },
+    UnsafePin {
+        pin: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -83,6 +90,7 @@ impl fmt::Display for Error {
             Self::NoCheckout { path } => write!(f, "{} is not a directory", path.display()),
             Self::Git { args, exit } => write!(f, "git {args} exited {exit}"),
             Self::Spawn { program, error } => write!(f, "could not start {program}: {error}"),
+            Self::UnsafePin { pin } => write!(f, "pins nanocode {pin}: {UNSAFE_DEFAULT}"),
         }
     }
 }
@@ -490,6 +498,65 @@ fn head(checkout: &Path) -> String {
         )
 }
 
+fn commits(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for word in text.split(|c: char| !c.is_ascii_hexdigit()) {
+        if word.len() == COMMIT_HEX && word.bytes().all(|byte| !byte.is_ascii_uppercase()) {
+            found.push(word.to_owned());
+        }
+    }
+    assert!(found.iter().all(|commit| commit.len() == COMMIT_HEX));
+    found
+}
+
+fn pins(checkout: &Path, dirs: &[String]) -> BTreeSet<String> {
+    let mut pins = BTreeSet::new();
+    if let Ok(text) = fs::read_to_string(checkout.join(SDK_REVISION)) {
+        pins.extend(commits(&text));
+    }
+    for dir in dirs {
+        let Ok(lock) = fs::read_to_string(checkout.join(dir).join("Cargo.lock")) else {
+            continue;
+        };
+        for line in lock.lines() {
+            let Some(source) = line.strip_prefix("source = ") else {
+                continue;
+            };
+            let source = source.trim_matches('"');
+            if source
+                .strip_prefix("git+")
+                .is_some_and(|rest| rest.starts_with(UPSTREAM))
+                && let Some((_, commit)) = source.rsplit_once('#')
+            {
+                pins.extend(commits(commit));
+            }
+        }
+    }
+    assert!(pins.iter().all(|pin| pin.len() == COMMIT_HEX));
+    pins
+}
+
+fn refuse_unsafe(root: &Path, pins: &BTreeSet<String>, log: &File) -> Result<(), Error> {
+    for pin in pins {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(root)
+            .args(["merge-base", "--is-ancestor", UNSAFE_SINCE, pin]);
+        match status(command, log)? {
+            0 => return Err(Error::UnsafePin { pin: pin.clone() }),
+            1 => {}
+            exit => {
+                return Err(Error::Git {
+                    args: format!("merge-base --is-ancestor {UNSAFE_SINCE} {pin}"),
+                    exit,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn attempt(
     place: &Place<'_>,
     consumer: &Consumer,
@@ -503,6 +570,11 @@ fn attempt(
         })
         .and_then(|log| {
             let checkout = checkout(place, consumer, &log)?;
+            let dirs = match &consumer.how {
+                How::Cargo(dirs) => dirs.clone(),
+                How::Run(_) | How::Pinned(_) => vec![".".to_owned()],
+            };
+            refuse_unsafe(place.root, &pins(&checkout, &dirs), &log)?;
             let ran = step(&checkout, &log)?;
             Ok((checkout, ran))
         });
