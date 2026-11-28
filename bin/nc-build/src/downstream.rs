@@ -19,7 +19,9 @@ const SHAPE: &str =
     "name source cargo [dir...], name source run command, name source pinned reason";
 const SIGNAL_EXIT: i32 = 128;
 const UNSAFE_SINCE: &str = "aa68e2071debbc9fd6037a46c52981942997b145";
-const UNSAFE_DEFAULT: &str = "master after aa68e2071 writes durability state format 11 by default, which no released build reads. Don't pin it in a consumer until the default is 10 again";
+const UNSAFE_DEFAULT: &str = "commits from aa68e2071 until formats.txt recorded the default durability state format write format 11 by default, which no released build reads; pin a later commit";
+const FORMATS: &str = "bin/nanocode-sim/formats.txt";
+const SAFE_DEFAULT: &str = "default durability_state ";
 const SDK_REVISION: &str = "sdk-revision.json";
 const COMMIT_HEX: usize = 40;
 
@@ -536,6 +538,21 @@ fn pins(checkout: &Path, dirs: &[String]) -> BTreeSet<String> {
     pins
 }
 
+fn records_default(root: &Path, pin: &str) -> bool {
+    let recorded = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &format!("{pin}:{FORMATS}")])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    assert!(!SAFE_DEFAULT.is_empty(), "the safe default names its line");
+    recorded.lines().any(|line| line.starts_with(SAFE_DEFAULT))
+}
+
 fn refuse_unsafe(root: &Path, pins: &BTreeSet<String>, log: &File) -> Result<(), Error> {
     for pin in pins {
         let mut command = Command::new("git");
@@ -544,8 +561,8 @@ fn refuse_unsafe(root: &Path, pins: &BTreeSet<String>, log: &File) -> Result<(),
             .arg(root)
             .args(["merge-base", "--is-ancestor", UNSAFE_SINCE, pin]);
         match status(command, log)? {
-            0 => return Err(Error::UnsafePin { pin: pin.clone() }),
-            1 => {}
+            0 if !records_default(root, pin) => return Err(Error::UnsafePin { pin: pin.clone() }),
+            0 | 1 => {}
             exit => {
                 return Err(Error::Git {
                     args: format!("merge-base --is-ancestor {UNSAFE_SINCE} {pin}"),
