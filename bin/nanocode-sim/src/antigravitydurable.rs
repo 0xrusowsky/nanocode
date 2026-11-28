@@ -1,6 +1,7 @@
 mod cancel;
 mod close;
 mod delegation;
+mod workspace;
 
 use std::{
     collections::VecDeque,
@@ -74,10 +75,11 @@ pub enum AntigravityMutation {
     FailedPollReleases,
     CloseKeepsPolling,
     OwnerIsConversation,
+    IgnoreWorkspaceOverride,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -99,6 +101,7 @@ impl AntigravityMutation {
         Self::FailedPollReleases,
         Self::CloseKeepsPolling,
         Self::OwnerIsConversation,
+        Self::IgnoreWorkspaceOverride,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -130,6 +133,7 @@ impl AntigravityMutation {
             Self::FailedPollReleases => "antigravity_failed_poll_releases",
             Self::CloseKeepsPolling => "antigravity_close_keeps_polling",
             Self::OwnerIsConversation => "antigravity_owner_is_conversation",
+            Self::IgnoreWorkspaceOverride => "antigravity_ignore_workspace_override",
         }
     }
 
@@ -149,6 +153,7 @@ impl AntigravityMutation {
             Self::HarnessDefaultsHigh => Production::HarnessDefaultsHigh,
             Self::SteerJoinsResponses => Production::SteerJoinsResponses,
             Self::AbandonKeepsFold => Production::AbandonKeepsFold,
+            Self::IgnoreWorkspaceOverride => Production::IgnoreWorkspaceOverride,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::CloseEndsWholeShell
@@ -181,7 +186,8 @@ impl AntigravityMutation {
             | Self::CloseForgetsLateCommand
             | Self::FailedPollReleases
             | Self::CloseKeepsPolling
-            | Self::OwnerIsConversation => Types::None,
+            | Self::OwnerIsConversation
+            | Self::IgnoreWorkspaceOverride => Types::None,
         }
     }
 
@@ -1043,6 +1049,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = cancel::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = workspace::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
