@@ -1,6 +1,7 @@
 mod cancel;
 mod close;
 mod delegation;
+mod output;
 mod workspace;
 
 use std::{
@@ -76,10 +77,12 @@ pub enum AntigravityMutation {
     CloseKeepsPolling,
     OwnerIsConversation,
     IgnoreWorkspaceOverride,
+    OutputKept,
+    LogRewritten,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -102,6 +105,8 @@ impl AntigravityMutation {
         Self::CloseKeepsPolling,
         Self::OwnerIsConversation,
         Self::IgnoreWorkspaceOverride,
+        Self::OutputKept,
+        Self::LogRewritten,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -134,6 +139,8 @@ impl AntigravityMutation {
             Self::CloseKeepsPolling => "antigravity_close_keeps_polling",
             Self::OwnerIsConversation => "antigravity_owner_is_conversation",
             Self::IgnoreWorkspaceOverride => "antigravity_ignore_workspace_override",
+            Self::OutputKept => "antigravity_output_kept",
+            Self::LogRewritten => "antigravity_log_rewritten",
         }
     }
 
@@ -160,7 +167,9 @@ impl AntigravityMutation {
             | Self::CloseForgetsLateCommand
             | Self::FailedPollReleases
             | Self::CloseKeepsPolling
-            | Self::OwnerIsConversation => Production::None,
+            | Self::OwnerIsConversation
+            | Self::OutputKept
+            | Self::LogRewritten => Production::None,
         }
     }
 
@@ -187,7 +196,9 @@ impl AntigravityMutation {
             | Self::FailedPollReleases
             | Self::CloseKeepsPolling
             | Self::OwnerIsConversation
-            | Self::IgnoreWorkspaceOverride => Types::None,
+            | Self::IgnoreWorkspaceOverride
+            | Self::OutputKept
+            | Self::LogRewritten => Types::None,
         }
     }
 
@@ -198,6 +209,8 @@ impl AntigravityMutation {
             Self::FailedPollReleases => ToolsMutation::FailedPollReleases,
             Self::CloseKeepsPolling => ToolsMutation::CloseKeepsPolling,
             Self::OwnerIsConversation => ToolsMutation::OwnerIsConversation,
+            Self::OutputKept => ToolsMutation::OutputKept,
+            Self::LogRewritten => ToolsMutation::LogRewritten,
             _ => ToolsMutation::None,
         }
     }
@@ -221,6 +234,7 @@ pub struct AntigravityStats {
     pub model_calls: u64,
     pub fact_requests: u64,
     pub thinking_levels: u64,
+    pub output_polls: u64,
 }
 
 impl AntigravityStats {
@@ -232,6 +246,7 @@ impl AntigravityStats {
         self.model_calls += other.model_calls;
         self.fact_requests += other.fact_requests;
         self.thinking_levels += other.thinking_levels;
+        self.output_polls += other.output_polls;
     }
 }
 
@@ -1063,6 +1078,9 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.epochs += 2;
     wrong.extend(errors);
     wrong.extend(check_levels(seed, &mut stats, &mut digest));
+    let (polls, errors) = output::simulate(seed, &mut digest);
+    stats.output_polls += polls;
+    wrong.extend(errors);
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_agent_types::sim::mutate(Types::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
