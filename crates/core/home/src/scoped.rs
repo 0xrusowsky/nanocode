@@ -1,8 +1,9 @@
 use crate::InstructionKind;
 
-pub const PROJECT_INSTRUCTION_FILES: [(&str, InstructionKind); 2] = [
+pub const PROJECT_INSTRUCTION_FILES: [(&str, InstructionKind); 3] = [
     ("AGENTS.override.md", InstructionKind::AgentsOverride),
     ("AGENTS.md", InstructionKind::Agents),
+    ("CLAUDE.md", InstructionKind::Claude),
 ];
 
 #[must_use]
@@ -30,7 +31,7 @@ pub fn instruction_scopes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<S
 }
 
 #[must_use]
-pub fn instruction_candidates(scope: &str) -> [(String, InstructionKind); 2] {
+pub fn instruction_candidates(scope: &str) -> [(String, InstructionKind); 3] {
     PROJECT_INSTRUCTION_FILES.map(|(name, kind)| {
         let path = if scope.is_empty() || scope == "." {
             name.to_owned()

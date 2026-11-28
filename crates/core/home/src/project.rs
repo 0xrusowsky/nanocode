@@ -87,24 +87,27 @@ impl ProjectHome {
         let mut files: Vec<InstructionFile> = Vec::new();
         let mut diagnostics = Vec::new();
         for directory in self.directories() {
-            let [(first, first_kind), (second, second_kind)] = crate::PROJECT_INSTRUCTION_FILES;
-            let override_path = directory.join(first);
-            let (path, kind) = match path_state(&override_path) {
-                Ok(PathState::File { .. }) => (override_path, first_kind),
-                _ => (directory.join(second), second_kind),
-            };
-            let canonical_path = match path_state(&path) {
-                Ok(PathState::File { canonical }) => canonical,
-                Ok(PathState::Absent) => continue,
-                Ok(PathState::Dangling) => {
-                    diagnostics.push(Diagnostic::warning(&path, "dangling symlink ignored"));
-                    continue;
-                }
-                Ok(_) => continue,
-                Err(error) => {
-                    diagnostics.push(Diagnostic::warning(&path, format!("unreadable: {error}")));
-                    continue;
-                }
+            let Some((path, canonical_path, kind)) = crate::PROJECT_INSTRUCTION_FILES
+                .into_iter()
+                .find_map(|(name, kind)| {
+                    let path = directory.join(name);
+                    match path_state(&path) {
+                        Ok(PathState::File { canonical }) => Some((path, canonical, kind)),
+                        Ok(PathState::Dangling) => {
+                            diagnostics
+                                .push(Diagnostic::warning(&path, "dangling symlink ignored"));
+                            None
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            diagnostics
+                                .push(Diagnostic::warning(&path, format!("unreadable: {error}")));
+                            None
+                        }
+                    }
+                })
+            else {
+                continue;
             };
             if let Some(first) = files.iter().find(|f| f.canonical_path == canonical_path) {
                 diagnostics.push(Diagnostic::info(

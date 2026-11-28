@@ -15,6 +15,8 @@ pub enum InstructionKind {
     AgentsOverride,
 
     Agents,
+
+    Claude,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
