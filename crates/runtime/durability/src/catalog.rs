@@ -1150,7 +1150,12 @@ mod store {
         }
 
         pub async fn completed_after(&self, id: &str, request_id: &str) -> Result<Vec<String>> {
-            let Some(state) = self.peek_head(id).await? else {
+            let state = if crate::sim::mutated(crate::sim::Mutation::TurnRereadsSession) {
+                self.peek(id).await?
+            } else {
+                self.peek_head(id).await?
+            };
+            let Some(state) = state else {
                 return Ok(Vec::new());
             };
             let sealed = state

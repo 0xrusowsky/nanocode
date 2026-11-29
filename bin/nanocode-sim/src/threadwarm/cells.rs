@@ -20,7 +20,7 @@ use nanocode_durability_core::StateStore;
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
 
-use super::{Host, Reopen, Shape, opened, queued, row_bytes_max, submitted};
+use super::{Cost, Host, Reopen, Shape, opened, queued, row_bytes_max, submitted};
 use crate::{memory, rng::Rng};
 
 const TOOL: &str = "lookup";
@@ -309,4 +309,67 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         receipts,
     };
     Ok((reopen, row_bytes_max(&host).await?))
+}
+
+pub(super) struct Turned {
+    pub(super) cost: Cost,
+    pub(super) receipts: u64,
+    pub(super) snapshots: u64,
+}
+
+pub(super) async fn live(seed: u64, shape: Shape) -> Result<(Vec<Turned>, u64), String> {
+    let host = Host::new();
+    let mut rng = Rng::derive(seed, "warm-live");
+    let wire = Arc::new(Wire {
+        sizes: Sizes {
+            stored: rng.range(STORED_BYTES.start, STORED_BYTES.end),
+            source: rng.range(SOURCE_BYTES.start, SOURCE_BYTES.end),
+            text: rng.range(TEXT_BYTES.start, TEXT_BYTES.end),
+        },
+        compact_turns: shape.compact,
+        turn: AtomicU64::new(0),
+        round: AtomicU64::new(0),
+    });
+    let log = opened(&host, shape).await?;
+    let store = session_store(&log)?;
+    let runtime = runtime(&log, &wire, store.clone()).await?;
+    let record = SessionRecord::root(
+        memory::SESSION,
+        ModelSelection::new(HarnessFamily::Claude, memory::CLAUDE_MODEL),
+        None,
+    );
+    let (inbox, mut pump) = TurnInbox::open(
+        (*runtime).clone(),
+        &store,
+        record,
+        Arc::clone(&log),
+        Arc::new(Quiet),
+        Duration::ZERO,
+    )
+    .await
+    .map_err(|error| format!("the live inbox does not open: {error}"))?;
+    let mut turns = Vec::new();
+    for at in 0..shape.turns {
+        let snapshots = log.stats().await.snapshots;
+        let before = host.meter.cost();
+        let pages = nanocode_durability::sim::hydrated_receipt_pages();
+        let request = queued(&log, &mut rng, at).await?;
+        wire.begin(at);
+        let driven = crate::inboxstress::pumped(&mut pump, inbox.drive(Some(&request)))
+            .await
+            .map_err(|error| format!("live turn {at}: {error}"))?;
+        if !matches!(driven, Driven::Finished(_)) || wire.round.load(Ordering::Acquire) < 2 {
+            return Err(format!("live turn {at} ran as {driven:?}"));
+        }
+        let cost = host.meter.cost().since(before, 0);
+        turns.push(Turned {
+            cost,
+            receipts: nanocode_durability::sim::hydrated_receipt_pages() - pages,
+            snapshots: log.stats().await.snapshots - snapshots,
+        });
+    }
+    drop(inbox);
+    drop(pump);
+    drop(runtime.shutdown().await);
+    Ok((turns, row_bytes_max(&host).await?))
 }

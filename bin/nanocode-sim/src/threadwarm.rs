@@ -587,6 +587,9 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
         }
         _ => {}
     }
+    if world.wrong.read(Option::is_none) {
+        live_flat(rng, world, shape);
+    }
     nanocode_durability_core::sim::release_state_formats(true);
     if world.wrong.read(Option::is_none) {
         agent_bounded(rng, world, shape);
@@ -595,6 +598,63 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
         cells_bounded(rng, world, shape);
     }
     nanocode_durability_core::sim::release_state_formats(false);
+}
+
+fn live_flat(rng: &mut Rng, world: &World, shape: Shape) {
+    let shape = compacted_turns(rng, shape);
+    let longer = Shape {
+        turns: shape.turns * LONGER,
+        ..shape
+    };
+    let seed = rng.below(u64::MAX);
+    let (turns, row_bytes_max) = match executed(seed, world.clock(), cells::live(seed, longer)) {
+        Ok(live) => live,
+        Err(error) => {
+            flag(&world.wrong, format!("warm: {error}"));
+            return;
+        }
+    };
+    let window = usize::try_from(shape.turns).expect("a turn count fits");
+    let median = |turns: &[cells::Turned], cost: fn(&Cost) -> u64| {
+        let mut costs = turns
+            .iter()
+            .filter(|turn| turn.snapshots == 0)
+            .map(|turn| cost(&turn.cost))
+            .collect::<Vec<_>>();
+        costs.sort_unstable();
+        costs.get(costs.len() / 2).copied()
+    };
+    let (early, late) = (&turns[..window], &turns[turns.len() - window..]);
+    let rows = median(early, |cost| cost.rows).zip(median(late, |cost| cost.rows));
+    let bytes = median(early, |cost| cost.bytes).zip(median(late, |cost| cost.bytes));
+    let receipts: u64 = turns.iter().map(|turn| turn.receipts).sum();
+    let slack_rows = shape.snapshot_rows + shape.page + 2;
+    let wrong = if receipts > 0 {
+        Some(format!("hydrate {receipts} sealed receipt pages"))
+    } else if let Some((early, late)) = rows
+        && late > early + slack_rows
+    {
+        Some(format!(
+            "read a median {late} rows in the turns without a snapshot of the last {window}, past the {early} of the first {window} plus {slack_rows}"
+        ))
+    } else if let Some((early, late)) = bytes
+        && late > early + slack_rows * row_bytes_max
+    {
+        Some(format!(
+            "read a median {late} bytes in the turns without a snapshot of the last {window}, past the {early} of the first {window} plus {slack_rows} rows of {row_bytes_max} bytes"
+        ))
+    } else {
+        None
+    };
+    if let Some(wrong) = wrong {
+        flag(
+            &world.wrong,
+            format!(
+                "warm: the {} turns of a live cell session (snapshot every {} rows, pages of {}, compaction every {} turns) {wrong}",
+                longer.turns, shape.snapshot_rows, shape.page, shape.compact
+            ),
+        );
+    }
 }
 
 fn compacted_turns(rng: &mut Rng, shape: Shape) -> Shape {
@@ -782,7 +842,53 @@ fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
     })
 }
 
+fn live_report(args: &[String]) -> std::process::ExitCode {
+    let marks = args
+        .iter()
+        .filter_map(|arg| arg.parse::<u64>().ok())
+        .collect::<Vec<_>>();
+    let Some(&turns) = marks.iter().max() else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    let shape = Shape {
+        turns,
+        snapshot_rows: REPORT_SNAPSHOT_ROWS,
+        page: REPORT_PAGE_MESSAGES,
+        compact: REPORT_COMPACT_TURNS,
+    };
+    let clock = Clock::new();
+    let live = crate::host::entered(1, &clock, || executed(1, &clock, cells::live(1, shape)));
+    match live {
+        Ok((turned, _)) => {
+            let window = usize::try_from(REPORT_COMPACT_TURNS).expect("a turn count fits");
+            for mark in marks.into_iter().filter(|mark| *mark > 0) {
+                let at = usize::try_from(mark).expect("a turn index fits");
+                let turn = &turned[at - 1];
+                let recent = &turned[at.saturating_sub(window)..at];
+                println!(
+                    "LIVE turn={mark} calls={} rows={} bytes={} receipt_pages={} snapshots={} last_{window}_max_rows={} last_{window}_max_bytes={}",
+                    turn.cost.calls,
+                    turn.cost.rows,
+                    turn.cost.bytes,
+                    turn.receipts,
+                    turn.snapshots,
+                    recent.iter().map(|turn| turn.cost.rows).max().unwrap_or(0),
+                    recent.iter().map(|turn| turn.cost.bytes).max().unwrap_or(0)
+                );
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!("LIVE failed: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 pub fn main(args: &[String]) -> std::process::ExitCode {
+    if args.iter().any(|arg| arg == "--live") {
+        return live_report(args);
+    }
     let mode = if args.iter().any(|arg| arg == "--agent") {
         Mode::Agent
     } else if args.iter().any(|arg| arg == "--cells") {

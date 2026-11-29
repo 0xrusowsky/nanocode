@@ -22,6 +22,7 @@ use nanocode::{
         thread_scope_sim::{self, Mutation},
     },
 };
+use nanocode_durability::sim::Mutation as DurabilityMutation;
 use nanocode_durability_core::{
     BlobRef, Digest, DurableFold, FactLogs, FoldError, Input, InputKind, OwnedFact, Seen,
     StoreError, StoreFuture, VALUE_INLINE_BYTES, commit_fact, fold_facts,
@@ -83,7 +84,13 @@ const RESUBMIT_PPM: u64 = 80_000;
 const COMPAT_RECENT_ROWS: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThreadScopeMutation(Mutation, ScopeMutation, TurnLogMutation, ClaudeMutation);
+pub struct ThreadScopeMutation(
+    Mutation,
+    ScopeMutation,
+    TurnLogMutation,
+    ClaudeMutation,
+    DurabilityMutation,
+);
 
 const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::ListingSkipsDropped,
@@ -111,12 +118,18 @@ const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 2] = [
     ),
 ];
 
+const DURABILITY_MUTATIONS: [(&str, DurabilityMutation); 1] = [(
+    "turn_rereads_session",
+    DurabilityMutation::TurnRereadsSession,
+)];
+
 impl ThreadScopeMutation {
     pub const NONE: Self = Self(
         Mutation::None,
         ScopeMutation::None,
         TurnLogMutation::None,
         ClaudeMutation::None,
+        DurabilityMutation::None,
     );
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -129,6 +142,7 @@ impl ThreadScopeMutation {
                 mutation,
                 TurnLogMutation::None,
                 ClaudeMutation::None,
+                DurabilityMutation::None,
             ));
         }
         if let Some((_, mutation)) = TURN_LOG_MUTATIONS
@@ -140,6 +154,7 @@ impl ThreadScopeMutation {
                 ScopeMutation::None,
                 mutation,
                 ClaudeMutation::None,
+                DurabilityMutation::None,
             ));
         }
         if let Some((_, mutation)) = CLAUDE_MUTATIONS
@@ -151,6 +166,19 @@ impl ThreadScopeMutation {
                 ScopeMutation::None,
                 TurnLogMutation::None,
                 mutation,
+                DurabilityMutation::None,
+            ));
+        }
+        if let Some((_, mutation)) = DURABILITY_MUTATIONS
+            .into_iter()
+            .find(|(named, _)| *named == name)
+        {
+            return Some(Self(
+                Mutation::None,
+                ScopeMutation::None,
+                TurnLogMutation::None,
+                ClaudeMutation::None,
+                mutation,
             ));
         }
         Mutation::parse(name).map(|mutation| {
@@ -159,6 +187,7 @@ impl ThreadScopeMutation {
                 ScopeMutation::None,
                 TurnLogMutation::None,
                 ClaudeMutation::None,
+                DurabilityMutation::None,
             )
         })
     }
@@ -176,6 +205,12 @@ impl ThreadScopeMutation {
         {
             return name;
         }
+        if let Some((name, _)) = DURABILITY_MUTATIONS
+            .into_iter()
+            .find(|(_, mutation)| *mutation == self.4)
+        {
+            return name;
+        }
         match self.1 {
             ScopeMutation::None => self.0.name(),
             scope => scope.name(),
@@ -189,6 +224,7 @@ impl ThreadScopeMutation {
             .chain(SCOPE_MUTATIONS.iter().map(|mutation| mutation.name()))
             .chain(TURN_LOG_MUTATIONS.iter().map(|(name, _)| *name))
             .chain(CLAUDE_MUTATIONS.iter().map(|(name, _)| *name))
+            .chain(DURABILITY_MUTATIONS.iter().map(|(name, _)| *name))
             .collect::<Vec<_>>()
             .join("|")
     }
@@ -2038,6 +2074,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
     scope_sim::mutate(mutation.1);
     nanocode_turnlog::sim::mutate(mutation.2);
     nanocode::claude::sim::mutate(mutation.3);
+    nanocode_durability::sim::mutate(mutation.4);
     let mut generation = 0;
     let mut turns = BTreeMap::new();
     for _ in 0..steps {
@@ -2160,6 +2197,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
     scope_sim::mutate(ScopeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
+    nanocode_durability::sim::mutate(DurabilityMutation::None);
     let (adoptions, adoption_rows) = world.gone.get();
     stats.adoptions += adoptions;
     stats.adoption_rows += adoption_rows;
