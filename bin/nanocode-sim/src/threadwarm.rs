@@ -391,6 +391,11 @@ async fn stored_turn(
         .replace(STATE, &stored.owner, at, &payload, &records)
         .await
         .map_err(|error| format!("turn {at} replaces: {error}"))?;
+    stored
+        .sink
+        .save_stored(SESSION, text(rng, &JOURNAL_BYTES))
+        .await
+        .map_err(|error| format!("turn {at} saves its stored values: {error}"))?;
     finished(&stored.log, &*stored.sink, rng, &request, at).await
 }
 
@@ -453,6 +458,14 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         .map_err(|error| format!("the reopened state reads its messages: {error}"))?;
     if let Some(at) = read.iter().position(Option::is_none) {
         return Err(format!("the reopened state lost message {}", wanted[at]));
+    }
+    let kept = log
+        .sink()
+        .load_stored(SESSION)
+        .await
+        .map_err(|error| format!("the reopened log loads its stored values: {error}"))?;
+    if kept.is_none() {
+        return Err("the reopened log lost its stored values".to_owned());
     }
     let restore = host
         .meter
@@ -897,6 +910,9 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
         Mode::Stored
     };
     memory::Heap::start();
+    nanocode_durability_core::sim::release_state_formats(
+        args.iter().any(|arg| arg == "--released"),
+    );
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
             Ok(Reopen {

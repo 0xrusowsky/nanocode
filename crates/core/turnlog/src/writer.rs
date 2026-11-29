@@ -318,10 +318,15 @@ fn sections(
         lines.clear();
         let changed = fold.delta_records(owner, |record| line(&mut lines, &record))?;
         let base = fold.entry(owner).cloned().unwrap_or_default();
-        let full = fold.loaded(owner)
-            && (base.sections.is_empty()
-                || base.written + lines.len() as u64 >= ratio as u64 * base.full);
-        let checkpoint = if full {
+        let whole = fold.delta_whole(owner, &base) && !lines.is_empty();
+        let full = whole
+            || (fold.loaded(owner)
+                && (base.sections.is_empty()
+                    || base.written + lines.len() as u64 >= ratio as u64 * base.full));
+        let checkpoint = if whole {
+            assert!(!changed, "a stored key's delta holds no checkpoint");
+            false
+        } else if full {
             lines.clear();
             fold.owner_records(owner, |record| line(&mut lines, &record))?
         } else {
@@ -329,7 +334,7 @@ fn sections(
         };
         let bytes = lines.len() as u64;
         sections.plain += bytes;
-        if full && !base.sections.is_empty() {
+        if full && !whole && !base.sections.is_empty() {
             sections.rewritten += bytes;
         }
         if lines.is_empty() {

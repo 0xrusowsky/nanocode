@@ -48,6 +48,7 @@ pub enum Mutation {
     LegacyOpenUnbounded,
     WarmLoadsHistory,
     ReadKeepsWarm,
+    StoredKeySectionsAccumulate,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

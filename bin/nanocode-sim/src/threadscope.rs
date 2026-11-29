@@ -98,13 +98,17 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 3] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 4] = [
     (
         "snapshot_resets_recovery",
         TurnLogMutation::SnapshotResetsRecovery,
     ),
     ("warm_loads_history", TurnLogMutation::WarmLoadsHistory),
     ("read_keeps_warm", TurnLogMutation::ReadKeepsWarm),
+    (
+        "stored_key_sections_accumulate",
+        TurnLogMutation::StoredKeySectionsAccumulate,
+    ),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 2] = [

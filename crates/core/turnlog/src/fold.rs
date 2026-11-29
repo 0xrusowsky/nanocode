@@ -1132,6 +1132,13 @@ impl Fold {
         }
     }
 
+    pub(crate) fn delta_whole(&self, owner: &str, base: &Entry) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::StoredKeySectionsAccumulate) {
+            return false;
+        }
+        owner.contains('\n') && !base.legacy && !self.waits(owner)
+    }
+
     pub(crate) fn loaded(&self, owner: &str) -> bool {
         matches!(self.owners.get(owner), Some(Owner::Warm { .. }))
     }
