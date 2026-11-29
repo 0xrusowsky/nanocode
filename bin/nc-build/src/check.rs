@@ -33,7 +33,8 @@ const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds
   consumer built against this worktree, each `name source cargo [dir...]`, `name source run command` or
   `name source pinned reason` (scripts/downstream.example); a pinned consumer is reported and skipped;
   `deployed <commit> [<YYYY-MM-DD>]` after the source records the nanocode commit it runs in production and the day
-  its 24 h clean window ended, and one info line per format that a release reads but that is not deployed lists
+  its 24 h clean window ended, `excluded (reason)` after that marks a consumer that reads no persisted nanocode
+  state in production, which still builds but no format waits on, and one info line per format that a release reads but that is not deployed lists
   which consumers run a reader build (a report: it never fails the check)";
 
 const SIM: Simulator = Simulator {

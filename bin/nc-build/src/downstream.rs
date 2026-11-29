@@ -15,7 +15,7 @@ pub(crate) const LIST: &str = "NANOCODE_DOWNSTREAM";
 const CLONES: &str = "NANOCODE_DOWNSTREAM_DIR";
 const UPSTREAM: &str = "https://github.com/nanocodexyz/nanocode";
 const SKIPPED: [&str; 4] = ["target", "output", "node_modules", "vendor"];
-const SHAPE: &str = "name source [deployed <commit> [<YYYY-MM-DD>]] then cargo [dir...], run command or pinned reason";
+const SHAPE: &str = "name source [deployed <commit> [<YYYY-MM-DD>]] [excluded (reason)] then cargo [dir...], run command or pinned reason";
 const SIGNAL_EXIT: i32 = 128;
 const UNSAFE_SINCE: &str = "aa68e2071debbc9fd6037a46c52981942997b145";
 const UNSAFE_DEFAULT: &str = "commits from aa68e2071 until formats.txt recorded the default durability state format write format 11 by default, which no released build reads; pin a later commit";
@@ -25,6 +25,9 @@ const SDK_REVISION: &str = "sdk-revision.json";
 const COMMIT_HEX: usize = 40;
 const SHORT_HEX: usize = 9;
 const DEPLOYED: &str = "deployed";
+const EXCLUDED: &str = "excluded";
+const REASON_OPEN: char = '(';
+const REASON_CLOSE: char = ')';
 const READ: &str = "read";
 const DEFAULT: &str = "default";
 const COMMENT: char = '#';
@@ -46,6 +49,7 @@ struct Consumer {
     name: String,
     source: String,
     deployed: Option<Deployed>,
+    excluded: Option<String>,
     how: How,
 }
 
@@ -247,6 +251,16 @@ fn deployed(text: &str) -> Option<(Option<Deployed>, &str)> {
     Some((Some(deployed), rest))
 }
 
+fn excluded(text: &str) -> Option<(Option<String>, &str)> {
+    let (first, rest) = word(text);
+    if first != EXCLUDED {
+        return Some((None, text));
+    }
+    let (reason, rest) = rest.strip_prefix(REASON_OPEN)?.split_once(REASON_CLOSE)?;
+    let reason = reason.trim();
+    (!reason.is_empty()).then(|| (Some(reason.to_owned()), rest.trim_start()))
+}
+
 fn parse(text: &str) -> Result<Vec<Consumer>, Error> {
     let mut consumers = Vec::new();
     for (at, line) in (1..).zip(text.lines()) {
@@ -261,6 +275,7 @@ fn parse(text: &str) -> Result<Vec<Consumer>, Error> {
         let (name, rest) = word(line);
         let (source, rest) = word(rest);
         let (deployed, rest) = deployed(rest).ok_or_else(malformed)?;
+        let (excluded, rest) = excluded(rest).ok_or_else(malformed)?;
         let (how, rest) = word(rest);
         let named = name
             .chars()
@@ -279,6 +294,7 @@ fn parse(text: &str) -> Result<Vec<Consumer>, Error> {
             name: name.to_owned(),
             source: source.to_owned(),
             deployed,
+            excluded,
             how,
         });
     }
@@ -694,8 +710,13 @@ pub(crate) fn readers(list: &Path, root: &Path) -> Result<Vec<String>, Error> {
     for (key, tag) in &formats {
         let mut readers = Vec::new();
         let mut others = Vec::new();
+        let mut excluded = Vec::new();
         for consumer in &consumers {
             let name = &consumer.name;
+            if let Some(reason) = &consumer.excluded {
+                excluded.push(format!("{name} ({reason})"));
+                continue;
+            }
             let Some(deployed) = &consumer.deployed else {
                 others.push(format!("{name} (no deployed pin)"));
                 continue;
@@ -716,9 +737,10 @@ pub(crate) fn readers(list: &Path, root: &Path) -> Result<Vec<String>, Error> {
             format!("{ROW_FORMAT} {key}")
         };
         lines.push(format!(
-            "{label} (read {tag}): reader builds: {}; without: {}",
+            "{label} (read {tag}): reader builds: {}; without: {}; excluded: {}",
             named(&readers),
-            named(&others)
+            named(&others),
+            named(&excluded)
         ));
     }
     assert_eq!(
