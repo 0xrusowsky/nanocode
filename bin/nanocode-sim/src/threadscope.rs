@@ -1906,9 +1906,9 @@ struct Outcome {
     shape: String,
 }
 
-fn run_seed(seed: u64, mutation: ThreadScopeMutation) -> Outcome {
+fn run_seed(seed: u64, mutation: ThreadScopeMutation, twice: bool) -> Outcome {
     let time = Clock::new();
-    crate::host::entered(seed, &time, || seeded(seed, mutation, &time))
+    crate::host::entered(seed, &time, || seeded(seed, mutation, &time, twice))
 }
 
 pub(crate) fn world(rng: &mut Rng, time: &Arc<Clock>) -> World {
@@ -2053,7 +2053,7 @@ fn history(rng: &mut Rng, world: &mut World, stats: &mut ThreadScopeStats) {
     }
 }
 
-fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcome {
+fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bool) -> Outcome {
     let mut rng = Rng::derive(seed, "thread_scope");
     let mut stats = ThreadScopeStats {
         seeds: 1,
@@ -2174,7 +2174,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
             flag(&world.wrong, wrong);
         }
     }
-    if world.wrong.read(Option::is_none) {
+    if !twice && world.wrong.read(Option::is_none) {
         let warm = self::world(&mut rng, time);
         crate::threadwarm::run(&mut rng, &warm);
         if let Some(wrong) = warm.wrong.read(Clone::clone) {
@@ -2268,7 +2268,7 @@ pub fn judge(
     verbose: bool,
     totals: &mut ThreadScopeStats,
 ) -> Option<String> {
-    let first = run_seed(seed, mutation);
+    let first = run_seed(seed, mutation, twice);
     totals.add(&first.stats);
     if verbose {
         println!(
@@ -2281,7 +2281,7 @@ pub fn judge(
             .wrong
             .map(|message| format!("{} :: {message}", first.shape));
     }
-    let second = run_seed(seed, mutation);
+    let second = run_seed(seed, mutation, twice);
     (second.digest != first.digest || second.wrong.is_some()).then(|| {
         format!(
             "{} :: nondeterminism: digest {:016x} then {:016x}",
