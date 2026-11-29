@@ -841,13 +841,18 @@ fn interiors(
 #[derive(Default)]
 struct Chains {
     held: BTreeMap<u64, (u64, History)>,
+    plains: Plains,
     reads: Reads,
 }
 
 impl Chains {
-    fn clear(&mut self) {
-        self.held.clear();
-        if crate::sim::mutated(crate::sim::Mutation::ReadsPerJob) {
+    fn clear(&mut self, reading: bool) {
+        let per_job = crate::sim::mutated(crate::sim::Mutation::ReadsPerJob);
+        if !reading || per_job {
+            self.held.clear();
+            self.plains = Plains::default();
+        }
+        if per_job {
             self.reads = Reads::default();
         }
     }
@@ -855,10 +860,57 @@ impl Chains {
     fn release(&mut self) {
         self.held.clear();
         self.reads = Reads::default();
+        self.plains = Plains::default();
     }
 }
 
 const SECTIONS_PER_CALL: usize = 64;
+const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_CALL;
+
+#[derive(Default)]
+struct Plains {
+    bytes: usize,
+    kept: VecDeque<u64>,
+    rows: BTreeMap<u64, (u64, String)>,
+}
+
+impl Plains {
+    fn section(&self, stored: &[(u64, String)]) -> Result<Option<Vec<Record>>, StoreError> {
+        let mut records = Vec::new();
+        for (seq, body) in stored {
+            if body.starts_with(PART) {
+                continue;
+            }
+            let Some((_, plain)) = self.rows.get(seq) else {
+                return Ok(None);
+            };
+            crate::record::each(plain, |record| {
+                records.push(record);
+                Ok(())
+            })?;
+        }
+        Ok(Some(records))
+    }
+
+    fn keep(&mut self, seq: u64, keyframe: u64, plain: &str) {
+        if crate::sim::mutated(crate::sim::Mutation::PlainsUnkept)
+            || plain.len() > PLAIN_BYTES_MAX
+            || self.rows.contains_key(&seq)
+        {
+            return;
+        }
+        self.bytes += plain.len();
+        self.kept.push_back(seq);
+        self.rows.insert(seq, (keyframe, plain.to_owned()));
+        while self.bytes > PLAIN_BYTES_MAX
+            && let Some(oldest) = self.kept.pop_front()
+        {
+            if let Some((_, dropped)) = self.rows.remove(&oldest) {
+                self.bytes -= dropped.len();
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct Reads {
@@ -1152,6 +1204,9 @@ async fn section_records(
             ))
         })?;
         keyframe = Some(first);
+        if let Some(records) = chains.plains.section(&stored)? {
+            return Ok(records);
+        }
         if first < section.row {
             let from = match chains.held.remove(&first) {
                 Some((next, held)) if next <= section.row => {
@@ -1172,7 +1227,7 @@ async fn section_records(
         }
     }
     let mut records = Vec::new();
-    each_row(stored, &mut history, |row| {
+    each_row_with(stored, &mut history, Some(&mut chains.plains), |row| {
         if row.seq >= section.row {
             crate::record::each(&row.plain, |record| {
                 records.push(record);
@@ -1938,6 +1993,15 @@ struct Logical {
 fn each_row(
     stored: Vec<(u64, String)>,
     history: &mut History,
+    take: impl FnMut(Row) -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
+    each_row_with(stored, history, None, take)
+}
+
+fn each_row_with(
+    stored: Vec<(u64, String)>,
+    history: &mut History,
+    mut plains: Option<&mut Plains>,
     mut take: impl FnMut(Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
     let mut pending: Option<Logical> = None;
@@ -1957,7 +2021,7 @@ fn each_row(
             },
             Some(tag) if formats::starts(tag) => {
                 if let Some(logical) = pending.take()
-                    && !take(decode_row(logical, history)?)?
+                    && !take(decode_row(logical, history, plains.as_deref_mut())?)?
                 {
                     return Ok(false);
                 }
@@ -1975,7 +2039,7 @@ fn each_row(
         }
     }
     match pending {
-        Some(logical) => take(decode_row(logical, history)?),
+        Some(logical) => take(decode_row(logical, history, plains.as_deref_mut())?),
         None => Ok(true),
     }
 }
@@ -2016,7 +2080,11 @@ fn decoded(tag: char, started: nanocode_platform::Instant, bytes: usize) {
     }
 }
 
-fn decode_row(logical: Logical, history: &mut History) -> Result<Row, StoreError> {
+fn decode_row(
+    logical: Logical,
+    history: &mut History,
+    plains: Option<&mut Plains>,
+) -> Result<Row, StoreError> {
     let Logical { bytes, seq, text } = logical;
     let formats::Opened { stamp, tag, body } = formats::open(seq, &text)?;
     let snapshot = tag == SNAPSHOT;
@@ -2033,7 +2101,15 @@ fn decode_row(logical: Logical, history: &mut History) -> Result<Row, StoreError
                 "turn log row {seq} links back past the log's start"
             ))
         })?;
-        history.decode_linked(seq, keyframe, &compressed)?
+        crate::sim::decoded_linked(seq);
+        let plain = history.decode_linked(seq, keyframe, &compressed)?;
+        if let Some(plains) = plains {
+            let text = std::str::from_utf8(&plain).map_err(|error| {
+                StoreError::Backend(format!("turn log row {seq} is not UTF-8: {error}"))
+            })?;
+            plains.keep(seq, keyframe, text);
+        }
+        plain
     } else if section {
         codec::unpack(&text[body..], &[])?
     } else {
@@ -3011,7 +3087,7 @@ impl TurnLog {
         R: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, R> + Send + 'static,
     {
-        let posted = self.post(Kind::Plain, job);
+        let posted = self.post(Kind::Plain, false, job);
         async move { answered(self.served(posted.replied).await) }
     }
 
@@ -3048,7 +3124,7 @@ impl TurnLog {
     }
 
     #[track_caller]
-    fn post<R, J>(&self, kind: Kind<R>, job: J) -> Posted<R>
+    fn post<R, J>(&self, kind: Kind<R>, reading: bool, job: J) -> Posted<R>
     where
         R: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, R> + Send + 'static,
@@ -3077,7 +3153,7 @@ impl TurnLog {
                 if matches!(kind, Kind::Plain) {
                     writing.flush().await;
                 }
-                writing.writer.chains.clear();
+                writing.writer.chains.clear(reading);
                 writing.grouped = matches!(kind, Kind::Grouped(_));
                 let work = std::panic::AssertUnwindSafe(async { job(&mut *writing).await });
                 let answer = if crate::sim::mutated(crate::sim::Mutation::AbandonRunningJob) {
@@ -3165,7 +3241,7 @@ impl TurnLog {
         R: Send + 'static,
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, R> + Send + 'static,
     {
-        let mut posted = self.post(kind, job);
+        let mut posted = self.post(kind, reading, job);
         async move {
             if let Some(within) = self.within {
                 let unbounded = crate::sim::mutated(crate::sim::Mutation::HostUnbounded)
@@ -3230,7 +3306,7 @@ impl TurnLog {
     where
         R: Send + 'static,
     {
-        let posted = self.post(Kind::Read, move |writing| {
+        let posted = self.post(Kind::Read, true, move |writing| {
             Box::pin(std::future::ready(read(&writing.writer.fold)))
         });
         answered(self.served(posted.replied).await)
@@ -3335,7 +3411,7 @@ impl TurnLog {
     }
 
     pub async fn stats(&self) -> Stats {
-        let posted = self.post(Kind::Read, |writing| {
+        let posted = self.post(Kind::Read, true, |writing| {
             Box::pin(std::future::ready(writing.writer.stats))
         });
         let mut stats = answered(self.served(posted.replied).await);

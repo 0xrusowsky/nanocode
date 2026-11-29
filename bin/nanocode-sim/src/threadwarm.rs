@@ -471,6 +471,8 @@ pub struct Reopen {
 pub struct Fetched {
     pub fetches: u64,
     pub calls: u64,
+    pub decodes: u64,
+    pub decoded: u64,
 }
 
 async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
@@ -480,13 +482,17 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
         nanocode_turnlog::sim::fetches(),
         host.meter.range_calls.load(Ordering::Relaxed),
     );
+    let _ = nanocode_turnlog::sim::linked_decodes();
     sessions
         .load(memory::SESSION)
         .await
         .map_err(|error| format!("the session does not load: {error}"))?;
+    let (decodes, decoded) = nanocode_turnlog::sim::linked_decodes();
     Ok(Fetched {
         fetches: nanocode_turnlog::sim::fetches() - fetches,
         calls: host.meter.range_calls.load(Ordering::Relaxed) - calls,
+        decodes,
+        decoded,
     })
 }
 
@@ -970,6 +976,13 @@ fn agent_fetched(rng: &mut Rng, world: &World, shape: Shape) {
             format!(
                 "warm: a session load after {} turns (snapshot every {} rows) read its sections in {} row range calls over {} fetches, one call each",
                 wide.turns, wide.snapshot_rows, reopen.load.calls, reopen.load.fetches
+            ),
+        ),
+        Ok((reopen, _)) if reopen.load.decodes > reopen.load.decoded => flag(
+            &world.wrong,
+            format!(
+                "warm: a session load after {} turns decoded {} linked rows {} times, each once",
+                wide.turns, reopen.load.decoded, reopen.load.decodes
             ),
         ),
         Ok(_) => {}

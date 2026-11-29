@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub enum Mutation {
     RangesChunked,
     SectionLeavesUnread,
     RangesTextOrder,
+    PlainsUnkept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -81,6 +83,7 @@ thread_local! {
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 pub fn mutate(mutation: Mutation) {
@@ -210,6 +213,19 @@ pub fn segment_rows_past_ends() -> u64 {
 
 pub(crate) fn segment_rows_past_end(rows: u64) {
     SEGMENT_ROWS_PAST_END.set(SEGMENT_ROWS_PAST_END.get() + rows);
+}
+
+#[must_use]
+pub fn linked_decodes() -> (u64, u64) {
+    LINKED_DECODES.with_borrow_mut(|decodes| {
+        let counted = (decodes.values().sum(), decodes.len() as u64);
+        decodes.clear();
+        counted
+    })
+}
+
+pub(crate) fn decoded_linked(seq: u64) {
+    LINKED_DECODES.with_borrow_mut(|decodes| *decodes.entry(seq).or_default() += 1);
 }
 
 #[must_use]
