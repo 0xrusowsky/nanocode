@@ -497,11 +497,22 @@ fn index(
 }
 
 #[derive(Default)]
-struct Chains(BTreeMap<u64, (u64, History)>);
+struct Chains {
+    held: BTreeMap<u64, (u64, History)>,
+    reads: Reads,
+}
 
 impl Chains {
     fn clear(&mut self) {
-        self.0.clear();
+        self.held.clear();
+        if crate::sim::mutated(crate::sim::Mutation::ReadsPerJob) {
+            self.reads = Reads::default();
+        }
+    }
+
+    fn release(&mut self) {
+        self.held.clear();
+        self.reads = Reads::default();
     }
 }
 
@@ -509,7 +520,7 @@ const SECTIONS_PER_CALL: usize = 64;
 
 #[derive(Default)]
 struct Reads {
-    covered: Vec<Range<u64>>,
+    covered: BTreeMap<u64, u64>,
     links: BTreeMap<u64, Vec<Range<u64>>>,
     rows: BTreeMap<u64, String>,
 }
@@ -540,21 +551,66 @@ impl Reads {
     }
 
     fn holds(&self, range: &Range<u64>) -> bool {
-        self.covered
-            .iter()
-            .any(|held| held.start <= range.start && range.end <= held.end)
+        self.missing(range).is_empty()
+    }
+
+    fn missing(&self, range: &Range<u64>) -> Vec<Range<u64>> {
+        let mut gaps = Vec::new();
+        let mut at = range.start;
+        let first = self
+            .covered
+            .range(..=range.start)
+            .next_back()
+            .map_or(range.start, |(start, _)| *start);
+        for (&start, &end) in self.covered.range(first..range.end) {
+            if start > at {
+                gaps.push(at..start);
+            }
+            at = at.max(end);
+            if at >= range.end {
+                break;
+            }
+        }
+        if at < range.end {
+            gaps.push(at..range.end);
+        }
+        gaps
+    }
+
+    fn cover(&mut self, range: &Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        let (mut start, mut end) = (range.start, range.end);
+        let touching = self
+            .covered
+            .range(..=end)
+            .rev()
+            .take_while(|(_, held)| **held >= start)
+            .map(|(from, _)| *from)
+            .collect::<Vec<_>>();
+        for from in touching {
+            if let Some(to) = self.covered.remove(&from) {
+                start = start.min(from);
+                end = end.max(to);
+            }
+        }
+        self.covered.insert(start, end);
     }
 
     async fn fetch(
         &mut self,
         host: &dyn LogHost,
         scope: &str,
-        mut wanted: Vec<Range<u64>>,
+        wanted: Vec<Range<u64>>,
     ) -> Result<(), StoreError> {
         if crate::sim::mutated(crate::sim::Mutation::ScansUnbatched) {
             return Ok(());
         }
-        wanted.retain(|range| !range.is_empty() && !self.holds(range));
+        let mut wanted = wanted
+            .iter()
+            .flat_map(|range| self.missing(range))
+            .collect::<Vec<_>>();
         wanted.sort_by_key(|range| range.start);
         let mut merged: Vec<Range<u64>> = Vec::with_capacity(wanted.len());
         for range in wanted {
@@ -582,33 +638,37 @@ impl Reads {
                     }
                     self.rows.insert(seq, body);
                 }
-                self.covered.push(range.clone());
+                self.cover(range);
             }
         }
         Ok(())
     }
 
     async fn scan(
-        &self,
+        &mut self,
         host: &dyn LogHost,
         scope: &str,
         from: u64,
         to: u64,
     ) -> Result<Vec<(u64, String)>, StoreError> {
-        if self.holds(&(from..to)) {
-            return Ok(self
-                .rows
-                .range(from..to)
-                .map(|(seq, body)| (*seq, body.clone()))
-                .collect());
+        let gaps = self.missing(&(from..to));
+        if !gaps.is_empty() {
+            if crate::sim::mutated(crate::sim::Mutation::ScansUnbatched) {
+                return host.scan(scope, from, to).await;
+            }
+            self.fetch(host, scope, gaps).await?;
         }
-        host.scan(scope, from, to).await
+        Ok(self
+            .rows
+            .range(from..to)
+            .map(|(seq, body)| (*seq, body.clone()))
+            .collect())
     }
 }
 
 fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
     let from = match fold.keyframe(section.row) {
-        Some(keyframe) if keyframe < section.row => match chains.0.get(&keyframe) {
+        Some(keyframe) if keyframe < section.row => match chains.held.get(&keyframe) {
             Some((next, _)) if *next <= section.row => *next,
             _ => keyframe,
         },
@@ -626,7 +686,6 @@ async fn read_sections(
 ) -> Result<Vec<Vec<Record>>, StoreError> {
     let mut read = Vec::with_capacity(sections.len());
     for batch in sections.chunks(SECTIONS_PER_CALL) {
-        let mut reads = Reads::default();
         let mut wanted = Vec::with_capacity(batch.len());
         for (_, section) in batch {
             let range = chained(fold, chains, *section);
@@ -638,14 +697,14 @@ async fn read_sections(
                             .filter(|link| link.start >= range.start)
                             .cloned(),
                     );
-                    reads.links.insert(section.row, links);
+                    chains.reads.links.insert(section.row, links);
                 }
                 None => wanted.push(range),
             }
         }
-        reads.fetch(host, scope, wanted).await?;
+        chains.reads.fetch(host, scope, wanted).await?;
         for (owner, section) in batch {
-            read.push(section_records(&reads, host, scope, owner, *section, chains).await?);
+            read.push(section_records(host, scope, owner, *section, chains).await?);
         }
     }
     Ok(read)
@@ -668,7 +727,6 @@ async fn index_pages(
 }
 
 async fn section_records(
-    reads: &Reads,
     host: &dyn LogHost,
     scope: &str,
     owner: &str,
@@ -676,7 +734,7 @@ async fn section_records(
     chains: &mut Chains,
 ) -> Result<Vec<Record>, StoreError> {
     let end = section.row + section.rows;
-    let mut stored = reads.scan(host, scope, section.row, end).await?;
+    let mut stored = chains.reads.scan(host, scope, section.row, end).await?;
     let linked = stored
         .first()
         .is_some_and(|(_, body)| body.starts_with(LINKED));
@@ -702,7 +760,7 @@ async fn section_records(
         })?;
         keyframe = Some(first);
         if first < section.row {
-            let from = match chains.0.remove(&first) {
+            let from = match chains.held.remove(&first) {
                 Some((next, held)) if next <= section.row => {
                     history = held;
                     next
@@ -713,9 +771,9 @@ async fn section_records(
                 monotonic_counter.nc.turnlog.chain_rows_skipped = from - first
             });
             if from < section.row {
-                stored = match reads.chain(section.row, from) {
+                stored = match chains.reads.chain(section.row, from) {
                     Some(rows) => chain_rows(rows),
-                    None => chain_rows(reads.scan(host, scope, from, end).await?),
+                    None => chain_rows(chains.reads.scan(host, scope, from, end).await?),
                 };
             }
         }
@@ -733,7 +791,7 @@ async fn section_records(
     if let Some(keyframe) = keyframe
         && history.keyframe() == Some(keyframe)
     {
-        chains.0.insert(keyframe, (end, history));
+        chains.held.insert(keyframe, (end, history));
     }
     Ok(records)
 }
@@ -746,15 +804,7 @@ async fn root(
     chains: &mut Chains,
 ) -> Result<(), StoreError> {
     if let Some(section) = fold.cold_root() {
-        let records = section_records(
-            &Reads::default(),
-            host,
-            scope,
-            "the index root",
-            section,
-            chains,
-        )
-        .await?;
+        let records = section_records(host, scope, "the index root", section, chains).await?;
         fold.rooted(records)?;
         stats.index_loads += 1;
     }
@@ -1020,8 +1070,7 @@ async fn load(
     let legacy = fold.is_legacy(owner);
     let mut groups = Vec::with_capacity(sections.len());
     for section in sections {
-        let records =
-            section_records(&Reads::default(), host, scope, owner, section, chains).await?;
+        let records = section_records(host, scope, owner, section, chains).await?;
         if !legacy {
             let pages = fold.group_pages(&records);
             index_pages(host, scope, fold, stats, chains, pages).await?;
@@ -1098,9 +1147,7 @@ async fn load_many(
             };
             let records = match records {
                 Some(records) => records,
-                None => {
-                    section_records(&Reads::default(), host, scope, owner, section, chains).await?
-                }
+                None => section_records(host, scope, owner, section, chains).await?,
             };
             groups.push((section, records));
         }
@@ -4264,6 +4311,9 @@ impl Writing {
             _ => None,
         };
         let (extension, merged) = extension.unzip();
+        if snapshot.is_some() || extension.is_some() || matches!(point, Point::Finish) {
+            writer.chains.release();
+        }
         let (sectioned, superseded) = match &mut snapshot {
             Some(part) => {
                 let mut rows = std::mem::take(&mut part.sections.rows);

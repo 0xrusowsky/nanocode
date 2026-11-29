@@ -305,6 +305,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
     drop(pump);
     drop(runtime.shutdown().await);
     let reopen = Reopen {
+        records_reread: 0,
         open,
         restore,
         read_all: restore.resident,

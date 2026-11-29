@@ -183,6 +183,13 @@ impl Probe<'_> {
             "{} reads {rows} rows in a commit whose snapshot trial it declines",
             self.scope
         );
+        let loads = (after.section_loads + after.index_loads)
+            - (before.section_loads + before.index_loads);
+        assert!(
+            loads == 0,
+            "{} loads {loads} sections in a commit whose snapshot trial it declines",
+            self.scope
+        );
     }
 
     fn estimated(&self) {

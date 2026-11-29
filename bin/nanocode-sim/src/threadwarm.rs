@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     future::Future,
     ops::Range,
     sync::{
@@ -22,6 +23,7 @@ use nanocode_code_mode::code_mode::{CellJournalSink, CellJournalUpdate};
 use nanocode_durability_core::{
     OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord,
 };
+use nanocode_sync::Atom;
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
 
@@ -60,6 +62,8 @@ struct Meter {
     calls: AtomicU64,
     rows: AtomicU64,
     bytes: AtomicU64,
+    reread: AtomicU64,
+    seen: Atom<BTreeSet<(String, u64)>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +71,7 @@ pub struct Cost {
     pub calls: u64,
     pub rows: u64,
     pub bytes: u64,
+    pub reread: u64,
     pub resident: u64,
 }
 
@@ -76,16 +81,29 @@ impl Meter {
             calls: self.calls.load(Ordering::Relaxed),
             rows: self.rows.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
+            reread: self.reread.load(Ordering::Relaxed),
             resident: 0,
         }
     }
 
-    fn read<'a>(&self, rows: impl Iterator<Item = &'a (u64, String)>) {
+    fn forget(&self) {
+        self.seen.set(BTreeSet::new());
+    }
+
+    fn read<'a>(&self, scope: &str, rows: impl Iterator<Item = &'a (u64, String)>) {
         let (mut count, mut bytes) = (0, 0);
-        for (_, body) in rows {
+        let mut seqs = Vec::new();
+        for (seq, body) in rows {
             count += 1;
             bytes += body.len() as u64;
+            seqs.push(*seq);
         }
+        let reread = self.seen.update(|seen| {
+            seqs.iter()
+                .filter(|seq| !seen.insert((scope.to_owned(), **seq)))
+                .count() as u64
+        });
+        self.reread.fetch_add(reread, Ordering::Relaxed);
         assert!(count > 0 || bytes == 0, "a read of no rows reads no bytes");
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.rows.fetch_add(count, Ordering::Relaxed);
@@ -101,6 +119,7 @@ impl Cost {
             calls: self.calls - before.calls,
             rows: self.rows - before.rows,
             bytes: self.bytes - before.bytes,
+            reread: self.reread - before.reread,
             resident: resident as u64,
         }
     }
@@ -132,7 +151,7 @@ impl LogHost for Metered {
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
         Box::pin(async move {
             let rows = self.inner.scan(scope, from, to).await?;
-            self.meter.read(rows.iter());
+            self.meter.read(scope, rows.iter());
             Ok(rows)
         })
     }
@@ -143,7 +162,9 @@ impl LogHost for Metered {
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
         Box::pin(async move {
             let found = self.inner.scans(scans).await?;
-            self.meter.read(found.iter().flatten());
+            for ((scope, _), rows) in scans.iter().zip(&found) {
+                self.meter.read(scope, rows.iter());
+            }
             Ok(found)
         })
     }
@@ -155,7 +176,7 @@ impl LogHost for Metered {
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
         Box::pin(async move {
             let found = self.inner.scan_ranges(scope, ranges).await?;
-            self.meter.read(found.iter().flatten());
+            self.meter.read(scope, found.iter().flatten());
             Ok(found)
         })
     }
@@ -166,7 +187,7 @@ impl LogHost for Metered {
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
         Box::pin(async move {
             let rows = self.inner.load(scope).await?;
-            self.meter.read(rows.iter());
+            self.meter.read(scope, rows.iter());
             Ok(rows)
         })
     }
@@ -429,6 +450,7 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<usize, Stri
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Reopen {
+    pub records_reread: u64,
     pub open: Cost,
     pub restore: Cost,
     pub read_all: u64,
@@ -464,6 +486,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
+    host.meter.forget();
     let before = host.meter.cost();
     let mut store = log.store();
     store
@@ -476,6 +499,12 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
     } else {
         page_of(shape, last).map(|at| key(1, at)).collect()
     };
+    for key in &wanted {
+        store
+            .read_record(STATE, key)
+            .await
+            .map_err(|error| format!("the reopened state reads message {key}: {error}"))?;
+    }
     let read = store
         .read_records(STATE, &wanted)
         .await
@@ -505,6 +534,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
     }
     let read_all = log.read(Fold::resident_bytes).await as u64;
     Ok(Reopen {
+        records_reread: restore.reread,
         open,
         restore,
         read_all,
@@ -596,7 +626,12 @@ fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen
     let (short_rows, short_bytes) = reads(short);
     let (long_rows, long_bytes) = reads(long);
     let resident = |reopen: Reopen| reopen.open.resident.max(reopen.restore.resident);
-    let wrong = if long_rows > short_rows + slack_rows {
+    let reread = short.records_reread.max(long.records_reread);
+    let wrong = if reread > 0 {
+        Some(format!(
+            "reads {reread} rows again in its first reads after reopen, which read each row once"
+        ))
+    } else if long_rows > short_rows + slack_rows {
         Some(format!(
             "reads {long_rows} rows, past the {short_rows} rows after {} turns plus {slack_rows}",
             shape.turns
@@ -921,6 +956,7 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
     memory::close(agent.agent).await;
     drop(agent.runtime.shutdown().await);
     let reopen = Reopen {
+        records_reread: 0,
         open,
         restore,
         read_all: restore.resident,
