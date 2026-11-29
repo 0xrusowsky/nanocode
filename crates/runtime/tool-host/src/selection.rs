@@ -314,7 +314,7 @@ impl Default for Tools {
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
-            full_exec_description: false,
+            full_exec_description: true,
             background_jobs: true,
             #[cfg(not(target_family = "wasm"))]
             deferred_tools_guidance_enabled: false,

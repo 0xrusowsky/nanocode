@@ -21,13 +21,6 @@ const EXEC_DESCRIPTION: &str = r"Run JavaScript in the embedded host.
 - JavaScript runs inside the Node or browser host supplied by the embedding application.";
 const DEFERRED_TOOLS_DESCRIPTION: &str = r"Some deferred nested tools are omitted from this description. They remain available on the global `tools` object and are listed in `ALL_TOOLS`. Use `tool_search` to discover remote tools before calling them.";
 
-const BRIEF_TOOLS: [&str; 4] = [
-    "send_agent_message",
-    "list_agents",
-    "close_agent",
-    "interrupt_agent",
-];
-
 pub struct EmbeddedToolRuntime {
     working_directory: Arc<str>,
     host: Option<Arc<dyn CodeModeHost>>,
@@ -94,7 +87,7 @@ impl EmbeddedToolRuntime {
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
-            full_exec_description: false,
+            full_exec_description: true,
             direct: false,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
             web_search: false,
@@ -333,16 +326,11 @@ impl EmbeddedToolRuntime {
             let (deferred, visible_definitions): (Vec<_>, Vec<_>) = visible_definitions
                 .into_iter()
                 .partition(|definition| definition.name().starts_with("mcp__"));
-            let brief_names = if self.brief.is_empty() {
-                BRIEF_TOOLS.iter().map(|name| (*name).to_owned()).collect()
-            } else {
-                self.brief.to_vec()
-            };
             let (brief, visible_definitions): (Vec<_>, Vec<_>) = visible_definitions
                 .into_iter()
                 .partition(|definition| match &self.full {
                     Some(full) => !full.iter().any(|name| name == definition.name()),
-                    None => brief_names.iter().any(|name| name == definition.name()),
+                    None => self.brief.iter().any(|name| name == definition.name()),
                 });
             let summaries = brief.iter().map(summary).collect::<Vec<_>>();
             let mut exec = crate::code_mode_spec::exec_spec_with(

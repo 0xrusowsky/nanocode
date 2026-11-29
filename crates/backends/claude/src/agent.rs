@@ -5987,7 +5987,8 @@ impl State {
         }
     }
     fn prewarm(&self) {
-        if self.kept_context.is_some() {
+        if self.kept_context.is_some() || (self.hand_environment.is_some() && self.hand().is_none())
+        {
             return;
         }
         if let Some(system) = self.current_system() {

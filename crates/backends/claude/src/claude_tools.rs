@@ -194,16 +194,15 @@ pub(super) fn install(
     let held =
         (headless && tools.has_code_mode_host() && handle.root_session_id() == handle.session_id())
             .then(Arc::<Watches>::default);
-    if tools.exposure() != nanocode_tool_host::ToolExposure::DirectOnly
-        || !tools.has_code_mode_host()
-    {
+    if !tools.has_code_mode_host() {
         native = catalog(native, &runtime, handle.session_id(), cell_yield, None)?;
     } else {
         let dynamic = Arc::clone(&runtime);
         let session_id = handle.session_id().to_owned();
         let watches = held.clone();
+        let direct = tools.exposure() == nanocode_tool_host::ToolExposure::DirectOnly;
         native = native.dynamic_tools(move || {
-            catalog(ClaudeTools::new(), &dynamic, &session_id, cell_yield, Some(watches.as_ref())).unwrap_or_else(|error| {
+            catalog(ClaudeTools::new(), &dynamic, &session_id, cell_yield, direct.then_some(watches.as_ref())).unwrap_or_else(|error| {
                 nanocode_trace::warn!(target: "nanocode_claude", %error, "direct hand tools are unavailable");
                 ClaudeTools::new()
             })
