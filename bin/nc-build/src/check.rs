@@ -27,7 +27,7 @@ const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds
   cargo test --lib --bins of the crates in FULL_TESTS
   -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full; a pass:M job runs at least M)
   a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds;
-  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120) fails; logs: output/check/<check>.log
+  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120) past its last measured time fails; logs: output/check/<check>.log
   --plan: print the crates line, the scenarios line and the simulator jobs, and run nothing
   --full and --downstream (that step alone): with NANOCODE_DOWNSTREAM naming a consumer list, one line per
   consumer built against this worktree, each `name source cargo [dir...]`, `name source run command` or
@@ -531,12 +531,28 @@ fn run_unit(bin: &Path, job: &SimJob, unit: &Unit, timeout: Duration) -> (i32, S
     (exit, output)
 }
 
+fn measured(jobs: &[SimJob], times: &str, unit: &Unit) -> Duration {
+    let name = jobs[unit.job].name.as_str();
+    let ms = times
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let found = fields.next()? == name
+                && fields.next()?.parse::<u64>().ok()? == unit.from
+                && fields.next()?.parse::<u64>().ok()? == unit.upto;
+            found.then(|| fields.next()?.parse::<u64>().ok()).flatten()
+        })
+        .next_back()
+        .unwrap_or(0);
+    Duration::from_millis(ms)
+}
+
 fn run_units(
     bin: &Path,
     jobs: &[SimJob],
     units: &[Unit],
     workers: usize,
-    timeout: Duration,
+    (timeout, times): (Duration, &str),
 ) -> Vec<Finished> {
     let next = AtomicUsize::new(0);
     let caught: Vec<AtomicBool> = jobs.iter().map(|_| AtomicBool::new(false)).collect();
@@ -551,7 +567,8 @@ fn run_units(
                         continue;
                     }
                     let started = Instant::now();
-                    let (exit, output) = run_unit(bin, job, unit, timeout);
+                    let budget = timeout + measured(jobs, times, unit);
+                    let (exit, output) = run_unit(bin, job, unit, budget);
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let outcome = gate::classify(job.kind, exit, &output);
                     if outcome == Outcome::Caught {
@@ -605,7 +622,8 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
         return SimBuild::Failed { done };
     }
     let times_path = sim_target.join("sim-times.txt");
-    let units = gate::units(jobs, &fs::read_to_string(&times_path).unwrap_or_default());
+    let times = fs::read_to_string(&times_path).unwrap_or_default();
+    let units = gate::units(jobs, &times);
     let _ = fs::write(
         logs.join("sim-units.txt"),
         units
@@ -648,7 +666,7 @@ fn simulate(target: &Path, logs: &Path, options: &Options, jobs: &[SimJob]) -> S
             })
         });
         let started = Instant::now();
-        let finished = run_units(&bin, jobs, &units, options.jobs, timeout);
+        let finished = run_units(&bin, jobs, &units, options.jobs, (timeout, &times));
         let report = gate::report(&SIM, jobs, &finished, units.len());
         let _ = fs::write(&times_path, report.times.join("\n") + "\n");
         let _ = fs::write(logs.join("sim.log"), report.log.join("\n") + "\n");
