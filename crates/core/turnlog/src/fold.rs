@@ -174,6 +174,21 @@ const fn digits(value: u64) -> usize {
     }
 }
 
+fn spans_bytes(spans: &[Span]) -> usize {
+    if spans.is_empty() {
+        return serde_json::to_string(spans).map_or(0, |json| json.len());
+    }
+    let one = serde_json::to_string(&[Span(0, 0)]).map_or(0, |json| json.len());
+    let two = serde_json::to_string(&[Span(0, 0), Span(0, 0)]).map_or(0, |json| json.len());
+    let (each, around) = (two - one, 2 * one - two);
+    let zero = digits(0) * 2;
+    around
+        + spans
+            .iter()
+            .map(|span| each - zero + digits(span.0) + digits(span.1))
+            .sum::<usize>()
+}
+
 fn segment_page_key(run: Run, level: usize, first: u64) -> String {
     format!("{SEGMENT_PAGE_PREFIX}{}{level:02x}{first:016x}", run.code())
 }
@@ -2395,15 +2410,23 @@ impl Fold {
     }
 
     fn pageable(&self) -> usize {
+        self.pageable_of(&self.tails())
+    }
+
+    fn tails(&self) -> [usize; 2] {
+        [self.tail_bytes(Run::Events), self.tail_bytes(Run::Facts)]
+    }
+
+    fn pageable_of(&self, tails: &[usize; 2]) -> usize {
         let lists = [Run::Events, Run::Facts]
             .into_iter()
-            .map(|run| {
-                let tail = self.tail_bytes(run);
+            .zip(tails)
+            .map(|(run, tail)| {
                 let spans = self
                     .segment_pages
                     .levels(run)
                     .iter()
-                    .map(|spans| serde_json::to_string(spans).map_or(0, |json| json.len()))
+                    .map(|spans| spans_bytes(spans))
                     .sum::<usize>();
                 tail + spans
             })
@@ -2716,29 +2739,26 @@ impl Fold {
         if head == 0 {
             return Ok(None);
         }
-        let rest = head.saturating_sub(self.pageable());
+        let tails = self.tails();
+        let rest = head.saturating_sub(self.pageable_of(&tails));
         let due = |bytes: usize| bytes >= rest;
-        for run in [Run::Events, Run::Facts] {
-            let tail = self.tail_paged(run);
-            if let Some(first) = tail.first()
-                && due(self.tail_bytes(run))
+        for (run, tail) in [Run::Events, Run::Facts].into_iter().zip(tails) {
+            if due(tail)
+                && let Some(first) = self.run_tail(run).first()
             {
                 return Ok(Some(Record::Stored {
-                    key: segment_page_key(run, 0, first.0),
-                    value: serde_json::to_string(&tail).map_err(invalid)?,
+                    key: segment_page_key(run, 0, first.first),
+                    value: serde_json::to_string(&self.tail_paged(run)).map_err(invalid)?,
                 }));
             }
             for (level, spans) in self.segment_pages.levels(run).iter().enumerate() {
-                if spans.len() < 2 {
+                if spans.len() < 2 || !due(spans_bytes(spans)) {
                     continue;
                 }
-                let value = serde_json::to_string(spans).map_err(invalid)?;
-                if due(value.len()) {
-                    return Ok(Some(Record::Stored {
-                        key: segment_page_key(run, level + 1, spans[0].0),
-                        value,
-                    }));
-                }
+                return Ok(Some(Record::Stored {
+                    key: segment_page_key(run, level + 1, spans[0].0),
+                    value: serde_json::to_string(spans).map_err(invalid)?,
+                }));
             }
         }
         Ok(None)
