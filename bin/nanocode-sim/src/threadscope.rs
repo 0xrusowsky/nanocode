@@ -81,6 +81,7 @@ const EVENTS_AHEAD: Range<u64> = 0..6;
 const FILTER_BYTES: Range<u64> = 1..64;
 const FILTER_HASHES: Range<u64> = 1..4;
 const RESUBMIT_PPM: u64 = 80_000;
+const INDEXED_PPM: u64 = 500_000;
 const COMPAT_RECENT_ROWS: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +324,9 @@ pub struct ThreadScopeStats {
     pub handover_crashes: u64,
     pub handover_acked: u64,
     pub handover_moved: u64,
+    pub probe_checks: u64,
+    pub probe_rows_max: u64,
+    pub probe_pages_max: u64,
 }
 
 impl ThreadScopeStats {
@@ -406,6 +410,9 @@ impl ThreadScopeStats {
         self.handover_crashes += other.handover_crashes;
         self.handover_acked += other.handover_acked;
         self.handover_moved += other.handover_moved;
+        self.probe_checks += other.probe_checks;
+        self.probe_rows_max = self.probe_rows_max.max(other.probe_rows_max);
+        self.probe_pages_max = self.probe_pages_max.max(other.probe_pages_max);
     }
 }
 
@@ -569,6 +576,24 @@ impl World {
     pub(crate) const fn admitting(mut self, admit_ms: u64) -> Self {
         self.policy.admit_ms = admit_ms;
         self
+    }
+
+    pub(crate) fn filtering(mut self, filter: FinishedFilter) -> Self {
+        self.thread.finished_filter = filter;
+        self.fold = ThreadFold::new(self.thread);
+        self
+    }
+
+    pub(crate) const fn thread_policy(&self) -> ThreadPolicy {
+        self.thread
+    }
+
+    pub(crate) const fn probe_rows(&self) -> u64 {
+        self.policy.checkpoint_rows as u64
+    }
+
+    pub(crate) fn net_cleared(&self) {
+        self.net.nodes.set(Vec::new());
     }
 
     pub(crate) fn keeping(mut self, rows: usize) -> Self {
@@ -1179,7 +1204,7 @@ fn resubmit(
     }
 }
 
-fn finished_turn(record: &Record) -> Option<&str> {
+pub(crate) fn finished_turn(record: &Record) -> Option<&str> {
     match record {
         Record::Status {
             status: Status::Finished { .. },
@@ -1397,7 +1422,7 @@ fn adopted(world: &World, thread: &str, stats: &mut ThreadScopeStats) {
     let turns = driven(
         world,
         "an adopted turn probe",
-        threadlegacy::turns(&world.host, thread, &state, legacy),
+        threadlegacy::turns(&world.host, thread, &state, legacy, world.probe_rows()),
     );
     let (Some(Ok(events)), Some(Ok(facts)), Some(Ok(turns))) = (events, facts, turns) else {
         flag(
@@ -1538,7 +1563,7 @@ fn records(rows: &[(u64, String)], from: u64, to: u64) -> Vec<Record> {
         .collect()
 }
 
-fn scope_records(body: &str) -> Vec<Record> {
+pub(crate) fn scope_records(body: &str) -> Vec<Record> {
     match nanocode_turnlog::standalone_plain(body) {
         Ok(Some(plain)) => nanocode_turnlog::decode(&plain).unwrap_or_default(),
         _ => nanocode_turnlog::decode(body).unwrap_or_default(),
@@ -1576,7 +1601,7 @@ fn bounded(
     stats.window_checks += 1;
     stats.moved_max = stats
         .moved_max
-        .max(state.moved().map_or(0, |moved| moved.turns));
+        .max(state.moved().map_or(0, |moved| moved.turns()));
     if !moved(world, thread, manifest, state, from) {
         return;
     }
@@ -1761,7 +1786,7 @@ fn legacy(world: &World, stats: &mut ThreadScopeStats) {
                 Found::Probe(probing) => driven(
                     world,
                     "a history probe",
-                    thread_history::probe(&world.host, thread, &probing),
+                    thread_history::probe(&world.host, thread, &probing, world.probe_rows()),
                 )
                 .and_then(Result::ok)
                 .and_then(|probe| probe.turn),
@@ -2071,6 +2096,8 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         seeds: 1,
         ..ThreadScopeStats::default()
     };
+    let released = Rng::derive(seed, "thread_scope-index").chance(INDEXED_PPM);
+    nanocode_turnlog::sim::release_finished_index(released);
     let mut world = world(&mut rng, time);
     history(&mut rng, &mut world, &mut stats);
     let mut nodes: Vec<Node> = (0..rng.range(NODES.start, NODES.end))
@@ -2202,10 +2229,20 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         }
     }
     if !twice && world.wrong.read(Option::is_none) {
+        nanocode_turnlog::sim::release_finished_index(false);
         let growth = self::world(&mut rng, time);
         crate::threadgrowth::run(&mut rng, &growth);
+        nanocode_turnlog::sim::release_finished_index(released);
         growth.net.nodes.set(Vec::new());
         if let Some(wrong) = growth.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
+    if world.wrong.read(Option::is_none) {
+        let mut probing = Rng::derive(seed, "thread_scope-probes");
+        let probes = self::world(&mut probing, time);
+        let probes = crate::threadprobes::run(&mut probing, probes, released, &mut stats);
+        if let Some(wrong) = probes.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
     }
@@ -2220,6 +2257,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
     thread_scope_sim::mutate(Mutation::None);
     scope_sim::mutate(ScopeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
+    nanocode_turnlog::sim::release_finished_index(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
     let (adoptions, adoption_rows) = world.gone.get();

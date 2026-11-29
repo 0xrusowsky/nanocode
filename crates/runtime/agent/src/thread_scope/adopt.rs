@@ -536,7 +536,7 @@ fn moved_before(checkpointed: &ThreadState, known: &BTreeSet<String>, turn: &Tur
         && checkpointed
             .moved
             .as_ref()
-            .is_some_and(|moved| moved.may_hold(&turn.id))
+            .is_some_and(|moved| moved.holds(&turn.id))
 }
 
 fn known_turns(view: &mut View, checkpointed: &ThreadState, known: &BTreeSet<String>) {

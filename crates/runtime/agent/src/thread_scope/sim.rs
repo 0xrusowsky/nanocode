@@ -58,10 +58,12 @@ pub enum Mutation {
     StoredNeverPruned,
     PrunedBeforeCached,
     SharesMovedWriter,
+    ProbeScansHistory,
+    FilterFixedSize,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -100,6 +102,8 @@ impl Mutation {
         Self::StoredNeverPruned,
         Self::PrunedBeforeCached,
         Self::SharesMovedWriter,
+        Self::ProbeScansHistory,
+        Self::FilterFixedSize,
     ];
 
     #[must_use]
@@ -158,6 +162,8 @@ impl Mutation {
             Self::StoredNeverPruned => "stored_never_pruned",
             Self::PrunedBeforeCached => "pruned_before_cached",
             Self::SharesMovedWriter => "shares_moved_writer",
+            Self::ProbeScansHistory => "probe_scans_history",
+            Self::FilterFixedSize => "filter_fixed_size",
         }
     }
 

@@ -658,13 +658,18 @@ pub async fn turns(
     thread: &str,
     state: &ThreadState,
     legacy: &Legacy,
+    rows_per_call: u64,
 ) -> Result<Vec<String>, StoreError> {
     let mut turns = Vec::with_capacity(legacy.ids.len());
     for id in &legacy.ids {
         let turn = match state.found(id, &Probes::default()) {
             Found::Turn(turn) => Some(turn),
             Found::Absent => None,
-            Found::Probe(probing) => thread_history::probe(host, thread, &probing).await?.turn,
+            Found::Probe(probing) => {
+                thread_history::probe(host, thread, &probing, rows_per_call)
+                    .await?
+                    .turn
+            }
         };
         turns.extend(turn.as_deref().map(turn_line));
     }

@@ -7,6 +7,7 @@ const CHILD_SCOPES_RELEASE: Release = Release::Unreleased;
 const COMPACTED_HISTORY_RELEASE: Release = Release::Unreleased;
 const SEGMENT_ENDS_RELEASE: Release = Release::Unreleased;
 const PAGED_ROOT_RELEASE: Release = Release::Unreleased;
+const FINISHED_INDEX_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
 pub const CHILD_SCOPE_DIGEST_BYTES: usize = 16;
 pub const CHILD_SCOPE_CHARS: usize = match encoded_length(CHILD_SCOPE_DIGEST_BYTES, false) {
@@ -20,14 +21,16 @@ pub enum Layout {
     Compacted,
     SegmentEnds,
     PagedRoot,
+    FinishedIndex,
 }
 
 impl Layout {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ChildScopes,
         Self::Compacted,
         Self::SegmentEnds,
         Self::PagedRoot,
+        Self::FinishedIndex,
     ];
 
     #[must_use]
@@ -37,6 +40,7 @@ impl Layout {
             Self::Compacted => "compacted_history",
             Self::SegmentEnds => "segment_ends",
             Self::PagedRoot => "paged_root",
+            Self::FinishedIndex => "finished_index",
         }
     }
 
@@ -46,6 +50,7 @@ impl Layout {
             Self::Compacted => COMPACTED_HISTORY_RELEASE,
             Self::SegmentEnds => SEGMENT_ENDS_RELEASE,
             Self::PagedRoot => PAGED_ROOT_RELEASE,
+            Self::FinishedIndex => FINISHED_INDEX_RELEASE,
         }
     }
 }

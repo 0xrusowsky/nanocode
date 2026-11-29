@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
 use super::{
+    finished::{Filter, Fixed, Moved, Span},
     sim::{self, Mutation},
-    state::{KeptEvent, KeptFact, Legacy, Moved, Reserved, ThreadState, invalid},
+    state::{FinishedFilter, KeptEvent, KeptFact, Legacy, Reserved, ThreadState, invalid},
 };
 use crate::durability::{StoreError, facts::Digest};
 
@@ -198,16 +199,24 @@ pub(crate) fn encode(state: &ThreadState, rows: usize) -> Vec<Part> {
         state.ends.iter().map(|(row, id)| (*row, id.as_ref())),
     );
     if let Some(moved) = &state.moved {
-        parts.push(Part {
-            name: "moved".to_owned(),
-            body: json(&MovedPart {
-                turns: moved.turns,
-                below: moved.below,
-                hashes: moved.hashes,
-                bytes: moved.bits.len(),
-                bits: bits_of(&moved.bits),
-            }),
-        });
+        if let Some(fixed) = moved.fixed() {
+            parts.push(Part {
+                name: "moved".to_owned(),
+                body: json(&MovedPart {
+                    turns: fixed.filter().turns(),
+                    below: fixed.below(),
+                    hashes: fixed.filter().hashes(),
+                    bytes: fixed.filter().bits().len(),
+                    bits: bits_of(fixed.filter().bits()),
+                }),
+            });
+        }
+        chunked(
+            &mut parts,
+            "finished",
+            rows,
+            moved.spans().map(Span::listed),
+        );
     }
     chunked(
         &mut parts,
@@ -278,6 +287,7 @@ struct Pieces {
     starts: BTreeMap<u64, Vec<(String, u64)>>,
     ends: BTreeMap<u64, Vec<(u64, String)>>,
     models: BTreeMap<(Arc<str>, u64), Vec<Box<RawValue>>>,
+    finished: BTreeMap<u64, Vec<(String, u64, u64)>>,
 }
 
 fn index(name: &str, at: &str) -> Result<u64, StoreError> {
@@ -296,10 +306,11 @@ fn ordered<T>(kind: &str, chunks: BTreeMap<u64, Vec<T>>) -> Result<Vec<T>, Store
     Ok(values)
 }
 
-pub(crate) fn decode(parts: Vec<Part>) -> Result<ThreadState, StoreError> {
+pub(crate) fn decode(parts: Vec<Part>, filter: FinishedFilter) -> Result<ThreadState, StoreError> {
     let mut state = ThreadState::default();
     let mut pieces = Pieces::default();
     let mut meta = None;
+    let mut fixed = None;
     for part in parts {
         if part.name == "meta" {
             meta = Some(parsed::<Meta>(&part.name, &part.body)?);
@@ -307,12 +318,14 @@ pub(crate) fn decode(parts: Vec<Part>) -> Result<ThreadState, StoreError> {
         }
         if part.name == "moved" {
             let moved: MovedPart = parsed(&part.name, &part.body)?;
-            state.moved = Some(Moved {
-                turns: moved.turns,
-                below: moved.below,
-                hashes: moved.hashes,
-                bits: Arc::new(bytes_of(&part.name, &moved)?),
-            });
+            if moved.hashes == 0 {
+                return Err(invalid("part moved sets no bits per turn"));
+            }
+            let bits = bytes_of(&part.name, &moved)?;
+            fixed = Some(Fixed::of(
+                Filter::of(moved.hashes, moved.turns, bits),
+                moved.below,
+            ));
             continue;
         }
         let Some((kind, rest)) = part.name.split_once('/') else {
@@ -330,6 +343,13 @@ pub(crate) fn decode(parts: Vec<Part>) -> Result<ThreadState, StoreError> {
     state.fact_base = meta.fact_base;
     state.legacy = meta.legacy;
     state.cache_only = meta.cache_only.into_iter().collect();
+    let spans = ordered("finished", pieces.finished)?
+        .iter()
+        .map(Span::parsed)
+        .collect::<Result<Vec<Span>, StoreError>>()?;
+    if fixed.is_some() || !spans.is_empty() {
+        state.moved = Some(Moved::of(filter, fixed, spans));
+    }
     for event in ordered("events", pieces.events)? {
         state.events.push_back(Arc::new(event));
     }
@@ -416,6 +436,11 @@ fn place(
         }
         "ends" => {
             pieces.ends.insert(index(name, rest)?, parsed(name, body)?);
+        }
+        "finished" => {
+            pieces
+                .finished
+                .insert(index(name, rest)?, parsed(name, body)?);
         }
         "cell" => {
             let Some((cell, session)) = rest.split_once('/') else {

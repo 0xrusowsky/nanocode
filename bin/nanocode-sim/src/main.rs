@@ -100,6 +100,7 @@ mod threadjournals;
 mod threadlegacy;
 mod threadopens;
 mod threadover;
+mod threadprobes;
 mod threadscope;
 mod threadsessions;
 mod threadstamps;

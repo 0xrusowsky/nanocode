@@ -30,6 +30,7 @@ use crate::{
 mod adopt;
 mod binding;
 mod facts;
+mod finished;
 pub mod history;
 mod holds;
 mod import;
@@ -44,13 +45,14 @@ pub(crate) mod wakes;
 
 pub(crate) use binding::ThreadBinding;
 pub use facts::ThreadFacts;
+pub use finished::Moved;
 pub(crate) use holds::HoldsError;
 pub use holds::ThreadHolds;
 pub use journals::ThreadJournals;
 pub(crate) use path::legacy_refused;
 pub use path::{ThreadPath, ThreadPaths};
 pub use state::{
-    FinishedFilter, Found, KeptEvent, KeptFact, Legacy, Moved, Probe, Probes, Probing, Reserved,
+    FinishedFilter, Found, KeptEvent, KeptFact, Legacy, Probe, Probes, Probing, Reserved,
     ThreadState, Window,
 };
 pub use store::ThreadStore;
@@ -298,6 +300,10 @@ impl ThreadFold {
         assert!(
             policy.finished_filter.hashes > 0,
             "a finished turn filter sets at least one bit per turn"
+        );
+        assert!(
+            policy.finished_filter.turns_per_page() > 0,
+            "a finished turn filter page holds at least one turn"
         );
         Self {
             policy,
@@ -760,7 +766,7 @@ impl Resident for ThreadFold {
     }
 
     fn decode(&self, parts: Vec<Part>) -> Result<ThreadState, StoreError> {
-        parts::decode(parts)
+        parts::decode(parts, self.policy.finished_filter)
     }
 
     fn weight(&self, state: &ThreadState) -> usize {
@@ -815,6 +821,7 @@ impl Resident for ThreadFold {
 pub struct ThreadLogs {
     scopes: Scopes<ThreadFold>,
     history: Arc<dyn LogHost>,
+    probe_rows: u64,
     policy: ThreadPolicy,
     fold: Arc<ThreadFold>,
     paths: Option<Arc<dyn ThreadPaths>>,
@@ -830,9 +837,15 @@ impl ThreadLogs {
         );
         let fold = Arc::clone(&wiring.fold);
         let policy = wiring.fold.policy;
+        let probe_rows = wiring.policy.checkpoint_rows as u64;
+        assert!(
+            probe_rows > 0,
+            "a probe reads at least a claim's tail per call"
+        );
         let scopes = Scopes::new(wiring);
         Self {
             history: scopes.history(),
+            probe_rows,
             policy,
             fold,
             paths: None,
@@ -891,6 +904,7 @@ impl ThreadLogs {
             host: Arc::clone(&self.history),
             scope: Arc::from(thread),
             policy: self.policy,
+            probe_rows: self.probe_rows,
         })
     }
 }
@@ -900,6 +914,7 @@ pub struct ThreadLog {
     host: Arc<dyn LogHost>,
     scope: Arc<str>,
     policy: ThreadPolicy,
+    probe_rows: u64,
 }
 
 fn unexpected(asked: &str, reply: &ThreadReply) -> ! {
@@ -952,7 +967,10 @@ impl ThreadLog {
             previous.is_none_or(|through| through < probing.to),
             "a thread asks for a history probe only past the one it was given"
         );
-        let probe = history::probe(&self.host, &self.scope, &probing).await?;
+        let probe = history::probe(&self.host, &self.scope, &probing, self.probe_rows).await?;
+        if let Some(state) = self.state() {
+            state.remember(&probing.request_id, &probe);
+        }
         Arc::make_mut(probes).insert(probing.request_id, probe);
         Ok(())
     }

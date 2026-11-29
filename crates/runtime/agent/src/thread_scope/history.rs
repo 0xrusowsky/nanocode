@@ -122,27 +122,59 @@ pub async fn probe(
     host: &Arc<dyn LogHost>,
     scope: &str,
     probing: &Probing,
+    rows_per_call: u64,
 ) -> Result<Probe, StoreError> {
-    let rows = if probing.from < probing.to {
-        host.scan(scope, probing.from, probing.to).await?
-    } else {
-        Vec::new()
-    };
+    assert!(rows_per_call > 0, "a probe reads at least one row per call");
+    assert!(
+        probing.from <= probing.to,
+        "a probe reads rows that end after they start"
+    );
     let mut traced = ThreadState::default();
     if let Some(legacy) = probing.legacy
         && let Some(turn) = adopt::legacy_turn(host, scope, legacy, &probing.request_id).await?
     {
         traced.seeded(turn);
     }
-    for (seq, body) in rows {
-        for record in super::state::records(seq, &body)? {
-            traced.traced(&record, seq, &probing.request_id)?;
+    let mut from = probing.from;
+    while from < probing.to {
+        let to = probing.to.min(from.saturating_add(rows_per_call));
+        let rows = bounded(host, scope, from, to).await?;
+        for (seq, body) in rows {
+            if seq < from || seq >= to {
+                return Err(StoreError::Backend(format!(
+                    "the thread's history answers row {seq} to a probe of rows {from}..{to}"
+                )));
+            }
+            for record in super::state::records(seq, &body)? {
+                traced.traced(&record, seq, &probing.request_id)?;
+            }
         }
+        from = to;
     }
     Ok(Probe {
         through: probing.to,
         turn: traced.turns.get(probing.request_id.as_str()).cloned(),
     })
+}
+
+async fn bounded(
+    host: &Arc<dyn LogHost>,
+    scope: &str,
+    from: u64,
+    to: u64,
+) -> Result<Vec<(u64, String)>, StoreError> {
+    let scan = host.scan(scope, from, to);
+    let Some(within) = host.call_bound() else {
+        return scan.await;
+    };
+    nanocode_platform::timeout(within, scan)
+        .await
+        .unwrap_or_else(|_| {
+            Err(StoreError::Backend(format!(
+                "a history probe of {scope} did not read rows {from}..{to} within the host's call bound of {} ms",
+                within.as_millis()
+            )))
+        })
 }
 
 pub async fn facts(

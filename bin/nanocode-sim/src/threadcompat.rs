@@ -214,7 +214,7 @@ pub(crate) fn resident(
     let turns = driven(
         world,
         "a compat turn probe",
-        threadlegacy::turns(host, thread, state, &probe),
+        threadlegacy::turns(host, thread, state, &probe, world.probe_rows()),
     )?;
     let (Ok(events), Ok(facts), Ok(turns)) = (events, facts, turns) else {
         flag(

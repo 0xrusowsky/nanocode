@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use std::collections::BTreeMap;
 
-use nanocode_sync::{OrdMap, OrdSet, Vector};
+use nanocode_sync::{AtomMap, OrdMap, OrdSet, Vector};
 use nanocode_turnlog::{
     ArmedWake, CachedAt, Checkpoint, EffectClass, Event, FOLD_SNAPSHOT_KEY, Hold, OpenCall,
     Outcome, Phase, Record, Recovered, Retry, SNAPSHOT_RATIO, Status, Turn, apply_patch, cache_key,
@@ -11,6 +14,7 @@ use nanocode_turnlog::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use super::finished::{Key, Moved};
 use crate::durability::{
     StoreError,
     facts::{
@@ -54,93 +58,29 @@ pub struct FinishedFilter {
     pub hashes: u32,
 }
 
+impl FinishedFilter {
+    #[must_use]
+    pub fn turns_per_page(self) -> u64 {
+        assert!(
+            self.bytes > 0,
+            "a finished turn filter holds at least one byte"
+        );
+        assert!(
+            self.hashes > 0,
+            "a finished turn filter sets at least one bit per turn"
+        );
+        let bits = self.bytes as f64 * 8.0;
+        let turns = (bits * std::f64::consts::LN_2 / f64::from(self.hashes)).floor();
+        assert!(turns >= 1.0, "a filter page holds at least one turn");
+        assert!(turns < u64::MAX as f64, "a filter page counts its turns");
+        turns as u64
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub recent_rows: usize,
     pub filter: FinishedFilter,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Moved {
-    pub turns: u64,
-    pub below: u64,
-    pub hashes: u32,
-    pub bits: Arc<Vec<u8>>,
-}
-
-impl Moved {
-    fn new(filter: FinishedFilter) -> Self {
-        assert!(
-            filter.bytes > 0,
-            "a finished turn filter holds at least one byte"
-        );
-        assert!(
-            filter.hashes > 0,
-            "a finished turn filter sets at least one bit per turn"
-        );
-        Self {
-            turns: 0,
-            below: 0,
-            hashes: filter.hashes,
-            bits: Arc::new(vec![0; filter.bytes]),
-        }
-    }
-
-    fn positions(&self, id: &str) -> impl Iterator<Item = (usize, u8)> + use<> {
-        let digest = nanocode_digest::blake3(id.as_bytes());
-        let (low, high) = digest.as_bytes().split_at(8);
-        let low = u64::from_le_bytes(low.try_into().expect("a digest holds eight bytes"));
-        let high = u64::from_le_bytes(high[..8].try_into().expect("a digest holds sixteen bytes"));
-        self.spread(low, high)
-    }
-
-    fn tag_positions(&self, tag: u128) -> impl Iterator<Item = (usize, u8)> + use<> {
-        let bytes = tag.to_le_bytes();
-        let (low, high) = bytes.split_at(8);
-        let low = u64::from_le_bytes(low.try_into().expect("a tag holds eight bytes"));
-        let high = u64::from_le_bytes(high.try_into().expect("a tag holds sixteen bytes"));
-        self.spread(low, high)
-    }
-
-    fn spread(&self, low: u64, high: u64) -> impl Iterator<Item = (usize, u8)> + use<> {
-        let high = high | 1;
-        let bits = self.bits.len() as u64 * 8;
-        (0..u64::from(self.hashes)).map(move |at| {
-            let bit = low.wrapping_add(at.wrapping_mul(high)) % bits;
-            ((bit / 8) as usize, 1_u8 << (bit % 8))
-        })
-    }
-
-    #[must_use]
-    pub fn may_hold(&self, id: &str) -> bool {
-        self.positions(id)
-            .all(|(byte, mask)| self.bits[byte] & mask != 0)
-    }
-
-    #[must_use]
-    pub fn may_hold_tag(&self, tag: u128) -> bool {
-        self.tag_positions(tag)
-            .all(|(byte, mask)| self.bits[byte] & mask != 0)
-    }
-
-    fn insert(&mut self, id: &str, row: u64) {
-        let positions: Vec<(usize, u8)> = self.positions(id).collect();
-        self.set(&positions, row);
-    }
-
-    fn insert_tag(&mut self, tag: u128, row: u64) {
-        let positions: Vec<(usize, u8)> = self.tag_positions(tag).collect();
-        self.set(&positions, row);
-    }
-
-    fn set(&mut self, positions: &[(usize, u8)], row: u64) {
-        let bits = Arc::make_mut(&mut self.bits);
-        for (byte, mask) in positions {
-            bits[*byte] |= mask;
-        }
-        self.turns += 1;
-        self.below = self.below.max(row + 1);
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +99,20 @@ pub struct Probe {
 
 pub type Probes = Arc<BTreeMap<String, Probe>>;
 
+#[derive(Default)]
+pub(crate) struct Memo {
+    answers: AtomMap<Arc<str>, Probe>,
+    bytes: AtomicU64,
+}
+
+impl Memo {
+    fn weight(probe: &Probe) -> u64 {
+        probe.turn.as_ref().map_or(0, |turn| {
+            (turn.prompt.get().len() + turn.metadata.get().len() + turn.id.len()) as u64
+        }) + std::mem::size_of::<Probe>() as u64
+    }
+}
+
 pub enum Found {
     Turn(Arc<Turn>),
     Absent,
@@ -172,6 +126,7 @@ pub struct ThreadState {
     pub(crate) starts: OrdMap<Arc<str>, u64>,
     pub(crate) ends: OrdSet<(u64, Arc<str>)>,
     pub(crate) moved: Option<Moved>,
+    pub(crate) memo: Arc<Memo>,
     pub(crate) events: Vector<Arc<KeptEvent>>,
     pub(crate) last_event: u64,
     pub(crate) reserved: Option<Reserved>,
@@ -238,22 +193,41 @@ impl ThreadState {
         let Some(moved) = &self.moved else {
             return Found::Absent;
         };
-        let held = moved.may_hold(id)
-            || (self.legacy.is_some() && moved.may_hold_tag(nanocode_turnlog::tag(id)));
-        if super::sim::mutated(super::sim::Mutation::AdmissionSkipsHistory) || !held {
+        if super::sim::mutated(super::sim::Mutation::AdmissionSkipsHistory) {
             return Found::Absent;
         }
-        match probes.get(id) {
-            Some(probe) if probe.through >= moved.below => {
-                probe.turn.clone().map_or(Found::Absent, Found::Turn)
+        let Some(probing) = moved.probing(id, self.legacy) else {
+            return Found::Absent;
+        };
+        assert!(
+            probing.from <= probing.to,
+            "a probe reads rows that end after they start"
+        );
+        let known = probes
+            .get(id)
+            .cloned()
+            .or_else(|| self.memo.answers.get(id));
+        match known {
+            Some(probe) if probe.through >= probing.to => {
+                probe.turn.map_or(Found::Absent, Found::Turn)
             }
-            _ => Found::Probe(Probing {
-                request_id: id.to_owned(),
-                from: self.legacy.map_or(0, |legacy| legacy.next),
-                to: moved.below,
-                legacy: self.legacy,
-            }),
+            _ => Found::Probe(probing),
         }
+    }
+
+    pub fn remember(&self, request_id: &str, probe: &Probe) {
+        let added = Memo::weight(probe);
+        let replaced = self
+            .memo
+            .answers
+            .insert(Arc::from(request_id), probe.clone())
+            .map_or(0, |old| Memo::weight(&old));
+        self.memo.bytes.fetch_add(added, Ordering::Relaxed);
+        let before = self.memo.bytes.fetch_sub(replaced, Ordering::Relaxed);
+        assert!(
+            before >= replaced,
+            "a thread's remembered probes weigh what they hold"
+        );
     }
 
     #[must_use]
@@ -265,7 +239,7 @@ impl ThreadState {
         assert!(below > 0, "a retired turn lies in the history below a row");
         self.moved
             .get_or_insert_with(|| Moved::new(filter))
-            .insert_tag(tag, below - 1);
+            .took(Key::Tag(tag), below, below);
     }
 
     pub(crate) fn moved_below(&mut self, id: &str, below: u64, filter: FinishedFilter) {
@@ -276,7 +250,7 @@ impl ThreadState {
         );
         self.moved
             .get_or_insert_with(|| Moved::new(filter))
-            .insert(id, below - 1);
+            .took(Key::id(id), below, below);
     }
 
     pub(crate) fn seeded(&mut self, turn: Turn) {
@@ -649,7 +623,11 @@ impl ThreadState {
             .values()
             .filter(|turn| matches!(turn.phase, Phase::Finished { .. }))
             .count();
-        resident + self.moved.as_ref().map_or(0, |moved| moved.turns as usize)
+        resident
+            + self
+                .moved
+                .as_ref()
+                .map_or(0, |moved| moved.turns() as usize)
     }
 
     #[must_use]
@@ -676,10 +654,7 @@ impl ThreadState {
             put("end", &(row, id.as_ref()));
         }
         if let Some(moved) = &self.moved {
-            put(
-                "moved",
-                &(moved.turns, moved.below, moved.hashes, moved.bits.as_ref()),
-            );
+            put("moved", &moved.listed());
         }
         put("last_event", &self.last_event);
         put("reserved", &self.reserved);
@@ -776,13 +751,14 @@ impl ThreadState {
                 Some(id.as_ref()),
                 "a moved turn is admitted at its first event"
             );
-            assert!(
-                self.starts.remove(&id).is_some(),
-                "a moved turn started in the thread's rows"
-            );
+            let start = self
+                .starts
+                .remove(&id)
+                .expect("a moved turn started in the thread's rows");
+            assert!(start <= row, "a moved turn ends after it starts");
             self.moved
                 .get_or_insert_with(|| Moved::new(window.filter))
-                .insert(&id, row);
+                .took(Key::id(&id), start, row + 1);
         }
     }
 
@@ -952,8 +928,9 @@ impl ThreadState {
             .flat_map(|updates| updates.iter())
             .map(|update| update.get().len())
             .sum();
-        let moved = self.moved.as_ref().map_or(0, |moved| moved.bits.len());
-        events + facts + turns + stored + hosts + cells + moved
+        let moved = self.moved.as_ref().map_or(0, Moved::weight);
+        let memo = self.memo.bytes.load(Ordering::Relaxed) as usize;
+        events + facts + turns + stored + hosts + cells + moved + memo
     }
 
     pub fn take(&mut self, record: &Record, row: Option<u64>) -> Result<(), StoreError> {

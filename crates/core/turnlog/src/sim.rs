@@ -68,6 +68,7 @@ thread_local! {
     static COMPACTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -156,6 +157,15 @@ pub(crate) fn segment_rows_past_end(rows: u64) {
     SEGMENT_ROWS_PAST_END.set(SEGMENT_ROWS_PAST_END.get() + rows);
 }
 
+pub fn release_finished_index(released: bool) {
+    INDEXING.set(released);
+    assert_eq!(
+        INDEXING.get(),
+        released,
+        "a seed's thread holds the finished turn index it released"
+    );
+}
+
 pub(crate) fn released(layout: crate::Layout) -> bool {
     assert!(
         crate::Layout::ALL.contains(&layout),
@@ -166,6 +176,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::Compacted => COMPACTING.get(),
         crate::Layout::SegmentEnds => ENDING.get(),
         crate::Layout::PagedRoot => PAGING.get(),
+        crate::Layout::FinishedIndex => INDEXING.get(),
     }
 }
 
