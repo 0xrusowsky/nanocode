@@ -31,7 +31,10 @@ const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds
   --plan: print the crates line, the scenarios line and the simulator jobs, and run nothing
   --full and --downstream (that step alone): with NANOCODE_DOWNSTREAM naming a consumer list, one line per
   consumer built against this worktree, each `name source cargo [dir...]`, `name source run command` or
-  `name source pinned reason` (scripts/downstream.example); a pinned consumer is reported and skipped";
+  `name source pinned reason` (scripts/downstream.example); a pinned consumer is reported and skipped;
+  `deployed <commit> [<YYYY-MM-DD>]` after the source records the nanocode commit it runs in production and the day
+  its 24 h clean window ended, and one info line per format that a release reads but that is not deployed lists
+  which consumers run a reader build (a report: it never fails the check)";
 
 const SIM: Simulator = Simulator {
     package: "nanocode-sim",
@@ -155,6 +158,7 @@ enum Status {
     Ok,
     Fail,
     Skip,
+    Info,
 }
 
 struct Ui {
@@ -169,6 +173,7 @@ impl Ui {
             Status::Ok => ("ok", "\x1b[32m"),
             Status::Fail => ("FAIL", "\x1b[31m"),
             Status::Skip => ("skip", "\x1b[33m"),
+            Status::Info => ("info", "\x1b[36m"),
         };
         let (word, rest) = gate::line(word, name, secs, detail);
         let (on, off) = if self.color {
@@ -236,6 +241,14 @@ impl Ui {
             self.line(Status::Skip, "downstream", 0.0, &why);
             return;
         };
+        match downstream::readers(Path::new(&list), root) {
+            Ok(lines) => {
+                for line in lines {
+                    self.line(Status::Info, "readers", 0.0, &line);
+                }
+            }
+            Err(error) => self.line(Status::Info, "readers", 0.0, &error.to_string()),
+        }
         let logs = self.logs.clone();
         downstream::run(Path::new(&list), root, target, &logs, jobs, &mut |report| {
             self.downstream(&report);

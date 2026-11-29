@@ -15,8 +15,7 @@ pub(crate) const LIST: &str = "NANOCODE_DOWNSTREAM";
 const CLONES: &str = "NANOCODE_DOWNSTREAM_DIR";
 const UPSTREAM: &str = "https://github.com/nanocodexyz/nanocode";
 const SKIPPED: [&str; 4] = ["target", "output", "node_modules", "vendor"];
-const SHAPE: &str =
-    "name source cargo [dir...], name source run command, name source pinned reason";
+const SHAPE: &str = "name source [deployed <commit> [<YYYY-MM-DD>]] then cargo [dir...], run command or pinned reason";
 const SIGNAL_EXIT: i32 = 128;
 const UNSAFE_SINCE: &str = "aa68e2071debbc9fd6037a46c52981942997b145";
 const UNSAFE_DEFAULT: &str = "commits from aa68e2071 until formats.txt recorded the default durability state format write format 11 by default, which no released build reads; pin a later commit";
@@ -24,6 +23,13 @@ const FORMATS: &str = "bin/nanocode-sim/formats.txt";
 const SAFE_DEFAULT: &str = "default durability_state ";
 const SDK_REVISION: &str = "sdk-revision.json";
 const COMMIT_HEX: usize = 40;
+const SHORT_HEX: usize = 9;
+const DEPLOYED: &str = "deployed";
+const READ: &str = "read";
+const DEFAULT: &str = "default";
+const COMMENT: char = '#';
+const ROW_FORMAT: &str = "row_format";
+const DATE_SHAPE: &str = "dddd-dd-dd";
 
 enum How {
     Cargo(Vec<String>),
@@ -31,9 +37,15 @@ enum How {
     Pinned(String),
 }
 
+struct Deployed {
+    pin: String,
+    clean: Option<String>,
+}
+
 struct Consumer {
     name: String,
     source: String,
+    deployed: Option<Deployed>,
     how: How,
 }
 
@@ -202,6 +214,39 @@ fn word(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(word, rest)| (word, rest.trim()))
 }
 
+fn dated(date: &str) -> bool {
+    date.len() == DATE_SHAPE.len()
+        && date.bytes().zip(DATE_SHAPE.bytes()).all(|(byte, shape)| {
+            if shape == b'd' {
+                byte.is_ascii_digit()
+            } else {
+                byte == shape
+            }
+        })
+}
+
+fn deployed(text: &str) -> Option<(Option<Deployed>, &str)> {
+    let (first, rest) = word(text);
+    if first != DEPLOYED {
+        return Some((None, text));
+    }
+    let (pin, rest) = word(rest);
+    if commits(pin).first().map(String::as_str) != Some(pin) {
+        return None;
+    }
+    let (date, after) = word(rest);
+    let (clean, rest) = if dated(date) {
+        (Some(date.to_owned()), after)
+    } else {
+        (None, rest)
+    };
+    let deployed = Deployed {
+        pin: pin.to_owned(),
+        clean,
+    };
+    Some((Some(deployed), rest))
+}
+
 fn parse(text: &str) -> Result<Vec<Consumer>, Error> {
     let mut consumers = Vec::new();
     for (at, line) in (1..).zip(text.lines()) {
@@ -215,6 +260,7 @@ fn parse(text: &str) -> Result<Vec<Consumer>, Error> {
         };
         let (name, rest) = word(line);
         let (source, rest) = word(rest);
+        let (deployed, rest) = deployed(rest).ok_or_else(malformed)?;
         let (how, rest) = word(rest);
         let named = name
             .chars()
@@ -232,6 +278,7 @@ fn parse(text: &str) -> Result<Vec<Consumer>, Error> {
         consumers.push(Consumer {
             name: name.to_owned(),
             source: source.to_owned(),
+            deployed,
             how,
         });
     }
@@ -572,6 +619,114 @@ fn refuse_unsafe(root: &Path, pins: &BTreeSet<String>, log: &File) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn family(key: &str) -> &str {
+    key.split_once(' ').map_or(ROW_FORMAT, |(family, _)| family)
+}
+
+fn read_only(recorded: &str) -> Vec<(String, String)> {
+    let lines: Vec<Vec<&str>> = recorded
+        .lines()
+        .filter(|line| !line.starts_with(COMMENT) && !line.starts_with(DEFAULT))
+        .map(|line| line.split(' ').collect())
+        .collect();
+    let mut formats = Vec::new();
+    for (index, words) in lines.iter().enumerate() {
+        let Some(at) = words.iter().position(|word| *word == READ) else {
+            continue;
+        };
+        let (Some(tag), false) = (words.get(at + 1), words.contains(&DEPLOYED)) else {
+            continue;
+        };
+        let key = words[..at].join(" ");
+        let superseded = lines[index + 1..].iter().any(|later| {
+            later.contains(&DEPLOYED)
+                && later
+                    .iter()
+                    .position(|word| *word == READ)
+                    .is_some_and(|at| family(&later[..at].join(" ")) == family(&key))
+        });
+        if !superseded {
+            formats.push((key, (*tag).to_owned()));
+        }
+    }
+    formats
+}
+
+fn lists(root: &Path, pin: &str, key: &str) -> Option<bool> {
+    let shown = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["show", &format!("{pin}:{FORMATS}")])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let recorded = String::from_utf8_lossy(&shown.stdout);
+    let prefix = format!("{key} ");
+    Some(
+        recorded
+            .lines()
+            .filter(|line| !line.starts_with(COMMENT) && !line.starts_with(DEFAULT))
+            .any(|line| line.starts_with(&prefix)),
+    )
+}
+
+fn named(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+pub(crate) fn readers(list: &Path, root: &Path) -> Result<Vec<String>, Error> {
+    let consumers = parse(&read(list)?)?;
+    let recorded = read(&root.join(FORMATS))?;
+    let formats = read_only(&recorded);
+    if formats.is_empty() {
+        return Ok(vec![format!(
+            "{FORMATS} records no format that a release reads and that is not deployed"
+        )]);
+    }
+    let mut lines = Vec::new();
+    for (key, tag) in &formats {
+        let mut readers = Vec::new();
+        let mut others = Vec::new();
+        for consumer in &consumers {
+            let name = &consumer.name;
+            let Some(deployed) = &consumer.deployed else {
+                others.push(format!("{name} (no deployed pin)"));
+                continue;
+            };
+            let short = &deployed.pin[..SHORT_HEX];
+            match (lists(root, &deployed.pin, key), &deployed.clean) {
+                (None, _) => others.push(format!("{name} {short} (not in this clone)")),
+                (Some(false), _) => others.push(format!("{name} {short}")),
+                (Some(true), Some(date)) => {
+                    readers.push(format!("{name} {short} 24 h clean {date}"))
+                }
+                (Some(true), None) => readers.push(format!("{name} {short} not yet 24 h clean")),
+            }
+        }
+        let label = if key.contains(' ') {
+            key.clone()
+        } else {
+            format!("{ROW_FORMAT} {key}")
+        };
+        lines.push(format!(
+            "{label} (read {tag}): reader builds: {}; without: {}",
+            named(&readers),
+            named(&others)
+        ));
+    }
+    assert_eq!(
+        lines.len(),
+        formats.len(),
+        "one line per format read but not deployed"
+    );
+    Ok(lines)
 }
 
 fn attempt(
