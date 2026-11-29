@@ -534,6 +534,23 @@ fn referenced(stored: &[(u64, String)]) -> Vec<std::ops::Range<u64>> {
                             LogRecord::Index { row, rows, .. } => {
                                 std::iter::once(row..row + rows).collect()
                             }
+                            LogRecord::Interior { row, rows, .. } => {
+                                let interior = stored
+                                    .iter()
+                                    .filter(|(seq, _)| (row..row + rows).contains(seq))
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                std::iter::once(row..row + rows)
+                                    .chain(records(&interior).into_iter().filter_map(|record| {
+                                        match record {
+                                            LogRecord::Index { row, rows, .. } => {
+                                                Some(row..row + rows)
+                                            }
+                                            _ => None,
+                                        }
+                                    }))
+                                    .collect()
+                            }
                             LogRecord::Groups { groups, .. } => groups
                                 .into_iter()
                                 .map(|(row, rows, _)| row..row + rows)

@@ -59,6 +59,8 @@ pub enum Mutation {
     ReadsPerJob,
     RangesPerStatement,
     RetiredInline,
+    RootUnpaged,
+    InteriorUnshared,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -137,6 +139,57 @@ pub fn release_paged_root(released: bool) {
         released,
         "a seed's thread holds the paged root it released"
     );
+}
+
+#[must_use]
+pub fn root_index_bytes(stored: &[(u64, String)]) -> u64 {
+    let Some(start) = stored
+        .iter()
+        .rposition(|(_, body)| body.starts_with(crate::codec::SNAPSHOT))
+    else {
+        return 0;
+    };
+    let end = stored[start + 1..]
+        .iter()
+        .take_while(|(_, body)| body.starts_with(crate::codec::PART))
+        .count()
+        + start
+        + 1;
+    let records = |rows: &[(u64, String)]| {
+        crate::rows(rows)
+            .unwrap_or_else(|error| panic!("a turn log row does not decode: {error}"))
+            .iter()
+            .flat_map(|row| {
+                row.records()
+                    .unwrap_or_else(|error| panic!("a turn log row does not decode: {error}"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let Some((row, rows)) =
+        records(&stored[start..end])
+            .into_iter()
+            .find_map(|record| match record {
+                crate::Record::Root { row, rows } => Some((row, rows)),
+                _ => None,
+            })
+    else {
+        return 0;
+    };
+    let root = stored
+        .iter()
+        .filter(|(seq, _)| (row..row + rows).contains(seq))
+        .cloned()
+        .collect::<Vec<_>>();
+    records(&root)
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                crate::Record::Index { .. } | crate::Record::Interior { .. }
+            )
+        })
+        .map(|record| serde_json::to_string(record).map_or(0, |line| line.len() as u64 + 1))
+        .sum()
 }
 
 pub fn release_segment_ends(released: bool) {

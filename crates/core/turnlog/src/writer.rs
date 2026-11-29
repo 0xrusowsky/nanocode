@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
-    ops::Range,
+    ops::{Bound, Range},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -165,6 +165,7 @@ struct Sections {
 struct Index {
     bytes: usize,
     groups: BTreeMap<u64, (u64, u64)>,
+    interiors: BTreeMap<String, Page>,
     next: u64,
     pages: BTreeMap<String, Page>,
     root: Option<Section>,
@@ -191,6 +192,117 @@ impl Index {
         );
         self.next += rows.len() as u64;
         self.rows.extend(rows);
+        Ok(())
+    }
+
+    fn seal_interior(
+        &mut self,
+        spare: &mut codec::Spare,
+        first: String,
+        packer: codec::Packer,
+        limit: Option<usize>,
+    ) -> Result<(), StoreError> {
+        let rows = stored(self.next, packer.finish(SECTION, spare)?.packed, limit)?;
+        self.bytes += rows.iter().map(|(_, body)| body.len()).sum::<usize>();
+        self.interiors.insert(
+            first,
+            Page::Loaded(Section {
+                row: self.next,
+                rows: rows.len() as u64,
+            }),
+        );
+        self.next += rows.len() as u64;
+        self.rows.extend(rows);
+        Ok(())
+    }
+
+    fn interior(
+        &mut self,
+        spare: &mut codec::Spare,
+        (first, end): (&str, Option<&str>),
+        level: i32,
+        limit: Option<usize>,
+    ) -> Result<(), StoreError> {
+        let mut listed = self
+            .pages
+            .range::<str, _>((
+                Bound::Included(first),
+                end.map_or(Bound::Unbounded, Bound::Excluded),
+            ))
+            .map(|(key, page)| (key.clone(), *page))
+            .collect::<Vec<_>>();
+        let Some((lowest, page)) = listed.first_mut() else {
+            return Ok(());
+        };
+        if lowest != first {
+            self.pages.remove(lowest.as_str());
+            first.clone_into(lowest);
+            self.pages.insert(first.to_owned(), *page);
+        }
+        let shared = |previous: &str, key: &str| {
+            previous
+                .char_indices()
+                .zip(key.chars())
+                .take_while(|((_, ours), theirs)| ours == theirs)
+                .last()
+                .map_or(0, |((at, ours), _)| at + ours.len_utf8())
+        };
+        let mut lines = Vec::new();
+        let mut total = 0;
+        let mut previous = "";
+        for (key, page) in &listed {
+            let at = shared(previous, key);
+            let section = page.section();
+            lines.clear();
+            line(
+                &mut lines,
+                &Record::Index {
+                    first: key[at..].to_owned(),
+                    row: section.row,
+                    rows: section.rows,
+                    shared: at as u64,
+                },
+            )?;
+            total += lines.len() + 1;
+            previous = key;
+        }
+        let target = total.div_ceil(total.div_ceil(WINDOW).max(1));
+        let mut open: Option<(String, String, codec::Packer)> = None;
+        for (key, page) in listed {
+            let (_, previous, packer) = match &mut open {
+                Some(open) => open,
+                None => open.insert((
+                    key.clone(),
+                    String::new(),
+                    codec::Packer::new(spare, level, &[])?,
+                )),
+            };
+            let at = shared(previous, &key);
+            let section = page.section();
+            lines.clear();
+            line(
+                &mut lines,
+                &Record::Index {
+                    first: key[at..].to_owned(),
+                    row: section.row,
+                    rows: section.rows,
+                    shared: at as u64,
+                },
+            )?;
+            if packer.plain() > 0 {
+                packer.write(b"\n")?;
+            }
+            packer.write(&lines)?;
+            previous.clone_from(&key);
+            if packer.plain() >= target
+                && let Some((first, _, packer)) = open.take()
+            {
+                self.seal_interior(spare, first, packer, limit)?;
+            }
+        }
+        if let Some((first, _, packer)) = open.take() {
+            self.seal_interior(spare, first, packer, limit)?;
+        }
         Ok(())
     }
 }
@@ -393,6 +505,7 @@ fn index(
     let mut index = Index {
         bytes: 0,
         groups: plan.groups,
+        interiors: BTreeMap::new(),
         next: sections.next,
         pages: plan.kept,
         root: None,
@@ -430,24 +543,45 @@ fn index(
             index.seal(spare, first, packer, limit)?;
         }
     }
-    if let Some((first, _)) = index.pages.first_key_value()
+    let paging = !fold.interiors().is_empty()
+        || (Formats::writes(Layout::PagedRoot)
+            && !crate::sim::mutated(crate::sim::Mutation::RootUnpaged));
+    if paging {
+        interiors(spare, fold, &mut index, level, limit)?;
+    } else if let Some((first, _)) = index.pages.first_key_value()
         && !first.is_empty()
         && let Some((_, page)) = index.pages.pop_first()
     {
         index.pages.insert(String::new(), page);
     }
-    index.root = match fold.indexed(&index.pages, &index.groups) {
+    index.root = match fold.indexed(&index.interiors, &index.pages, &index.groups) {
         Some(section) => Some(section),
         None => {
             if let Some(old) = fold.root_section() {
                 index.superseded.push(old.row..old.row + old.rows);
                 index.superseded.sort_by_key(|range| range.start);
             }
-            if index.pages.is_empty() && index.groups.is_empty() {
+            if index.pages.is_empty() && index.interiors.is_empty() && index.groups.is_empty() {
                 None
             } else {
                 let mut packer = codec::Packer::new(spare, level, &[])?;
-                for (first, page) in &index.pages {
+                for (first, page) in &index.interiors {
+                    let section = page.section();
+                    lines.clear();
+                    line(
+                        &mut lines,
+                        &Record::Interior {
+                            first: first.clone(),
+                            row: section.row,
+                            rows: section.rows,
+                        },
+                    )?;
+                    if packer.plain() > 0 {
+                        packer.write(b"\n")?;
+                    }
+                    packer.write(&lines)?;
+                }
+                for (first, page) in index.pages.iter().filter(|_| !paging) {
                     let section = page.section();
                     lines.clear();
                     line(
@@ -456,6 +590,7 @@ fn index(
                             first: first.clone(),
                             row: section.row,
                             rows: section.rows,
+                            shared: 0,
                         },
                     )?;
                     if packer.plain() > 0 {
@@ -494,6 +629,66 @@ fn index(
         }
     };
     Ok(index)
+}
+
+fn interiors(
+    spare: &mut codec::Spare,
+    fold: &Fold,
+    index: &mut Index,
+    level: i32,
+    limit: Option<usize>,
+) -> Result<(), StoreError> {
+    let old = fold.interiors();
+    let ranges = if old.is_empty() {
+        vec![(String::new(), None)]
+    } else {
+        old.iter()
+            .map(|(first, page)| (first.clone(), Some(*page)))
+            .collect::<Vec<_>>()
+    };
+    for (at, (first, page)) in ranges.iter().enumerate() {
+        let end = ranges.get(at + 1).map(|(next, _)| next.as_str());
+        let unchanged = || {
+            let listed = index
+                .pages
+                .range::<str, _>((
+                    Bound::Included(first.as_str()),
+                    end.map_or(Bound::Unbounded, Bound::Excluded),
+                ))
+                .map(|(key, page)| (key.clone(), page.section()));
+            listed.eq(fold.pages_within(first))
+        };
+        match page {
+            Some(Page::Cold(section)) => {
+                index.interiors.insert(first.clone(), Page::Cold(*section));
+            }
+            Some(Page::Loaded(section)) if unchanged() => {
+                index
+                    .interiors
+                    .insert(first.clone(), Page::Loaded(*section));
+            }
+            other => {
+                if let Some(page) = other {
+                    let section = page.section();
+                    index
+                        .superseded
+                        .push(section.row..section.row + section.rows);
+                }
+                index.interior(spare, (first, end), level, limit)?;
+            }
+        }
+    }
+    index.superseded.sort_by_key(|range| range.start);
+    if let Some((lowest, _)) = index.interiors.first_key_value()
+        && !lowest.is_empty()
+        && let Some((lowest, interior)) = index.interiors.pop_first()
+    {
+        if let Some(page) = index.pages.remove(&lowest) {
+            index.pages.insert(String::new(), page);
+        }
+        index.interiors.insert(String::new(), interior);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -726,6 +921,25 @@ async fn index_pages(
     Ok(())
 }
 
+async fn interior_pages(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    interiors: Vec<(String, Section)>,
+) -> Result<(), StoreError> {
+    if interiors.is_empty() {
+        return Ok(());
+    }
+    let read = read_sections(host, scope, fold, chains, &interiors).await?;
+    for ((first, _), records) in interiors.iter().zip(read) {
+        fold.interiored(first, records)?;
+        stats.index_loads += 1;
+    }
+    Ok(())
+}
+
 async fn section_records(
     host: &dyn LogHost,
     scope: &str,
@@ -821,6 +1035,8 @@ async fn page(
 ) -> Result<(), StoreError> {
     fold.unshelve_owner(owner);
     root(host, scope, fold, stats, chains).await?;
+    let interiors = fold.cold_interiors([owner]);
+    interior_pages(host, scope, fold, stats, chains, interiors).await?;
     if let Some(page) = fold.unpaged(owner) {
         index_pages(host, scope, fold, stats, chains, vec![page]).await?;
     }
@@ -1036,6 +1252,8 @@ async fn pages(
         fold.unshelve_owner(owner);
     }
     root(host, scope, fold, stats, chains).await?;
+    let interiors = fold.cold_interiors(owners.iter().map(String::as_str));
+    interior_pages(host, scope, fold, stats, chains, interiors).await?;
     let pages = owners
         .iter()
         .filter_map(|owner| fold.unpaged(owner))
@@ -1061,6 +1279,8 @@ async fn load(
 ) -> Result<(), StoreError> {
     page(host, scope, fold, stats, chains, owner).await?;
     if fold.is_legacy(owner) {
+        let interiors = fold.key_interiors(owner.trim_end_matches('\n'));
+        interior_pages(host, scope, fold, stats, chains, interiors).await?;
         let pages = fold.key_pages(owner.trim_end_matches('\n'));
         index_pages(host, scope, fold, stats, chains, pages).await?;
     }
@@ -1072,6 +1292,8 @@ async fn load(
     for section in sections {
         let records = section_records(host, scope, owner, section, chains).await?;
         if !legacy {
+            let interiors = fold.record_interiors(&records);
+            interior_pages(host, scope, fold, stats, chains, interiors).await?;
             let pages = fold.group_pages(&records);
             index_pages(host, scope, fold, stats, chains, pages).await?;
         }
@@ -1117,6 +1339,19 @@ async fn load_many(
         .map(|(_, section)| section.row)
         .zip(read)
         .collect::<BTreeMap<_, _>>();
+    let mut interiors = BTreeMap::new();
+    for records in decoded.values() {
+        interiors.extend(fold.record_interiors(records));
+    }
+    interior_pages(
+        host,
+        scope,
+        fold,
+        stats,
+        chains,
+        interiors.into_iter().collect(),
+    )
+    .await?;
     let mut listed = BTreeMap::new();
     for records in decoded.values() {
         listed.extend(fold.group_pages(records));
@@ -1168,6 +1403,8 @@ async fn forgetting(
         return Ok(fold.forgetting());
     }
     root(host, scope, fold, stats, chains).await?;
+    let interiors = fold.all_cold_interiors();
+    interior_pages(host, scope, fold, stats, chains, interiors).await?;
     let pages = fold.cold_pages();
     index_pages(host, scope, fold, stats, chains, pages).await?;
     fold.unshelve_all();
@@ -2125,7 +2362,7 @@ impl Writer {
         let rewritten = part.sections.bytes + part.index.bytes;
         self.fold.sectioned(
             part.sections.entries,
-            part.index.pages,
+            (part.index.interiors, part.index.pages),
             part.index.groups,
             part.index.root,
         );
@@ -3030,6 +3267,16 @@ impl Writing {
             &mut writer.fold,
             &mut writer.stats,
             &mut writer.chains,
+        )
+        .await?;
+        let interiors = writer.fold.all_cold_interiors();
+        interior_pages(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            interiors,
         )
         .await?;
         let pages = writer.fold.cold_pages();
@@ -4192,6 +4439,16 @@ impl Writing {
                 &mut writer.chains,
             )
             .await?;
+            let interiors = writer.fold.unlisted_interiors();
+            interior_pages(
+                &*self.host,
+                &self.scope,
+                &mut writer.fold,
+                &mut writer.stats,
+                &mut writer.chains,
+                interiors,
+            )
+            .await?;
             let unlisted = writer.fold.unlisted();
             index_pages(
                 &*self.host,
@@ -4203,6 +4460,18 @@ impl Writing {
             )
             .await?;
             writer.stats.collected += writer.fold.collect(&writer.collectable) as u64;
+            if self.retain.is_some() && Formats::writes(Layout::Compacted) {
+                let interiors = writer.fold.compacted_interiors();
+                interior_pages(
+                    &*self.host,
+                    &self.scope,
+                    &mut writer.fold,
+                    &mut writer.stats,
+                    &mut writer.chains,
+                    interiors,
+                )
+                .await?;
+            }
             let level = snapshot_level(due, bound);
             let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
             let index = index(&mut spare, &writer.fold, &sections, level, self.limit)?;

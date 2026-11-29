@@ -616,6 +616,8 @@ default_table='
 1 canary_thread_scope_read_keeps_warm canary:16 --scenario thread_scope --mutation read_keeps_warm
 1 canary_thread_scope_reads_per_job canary:16 --scenario thread_scope --mutation reads_per_job
 1 canary_thread_scope_stored_key_sections_accumulate canary:16 --scenario thread_scope --mutation stored_key_sections_accumulate
+1 canary_thread_scope_root_unpaged canary:16 --scenario thread_scope --mutation root_unpaged
+1 canary_thread_scope_interior_unshared canary:16 --scenario thread_scope --mutation interior_unshared
 1 canary_thread_scope_agent_reopen_reads_history canary:16 --scenario thread_scope --mutation agent_reopen_reads_history
 1 canary_thread_scope_cell_reopen_reads_history canary:16 --scenario thread_scope --mutation cell_reopen_reads_history
 1 canary_thread_scope_first_turn_restores_history canary:16 --scenario thread_scope --mutation first_turn_restores_history

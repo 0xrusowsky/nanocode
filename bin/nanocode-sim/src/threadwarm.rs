@@ -451,6 +451,7 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<usize, Stri
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Reopen {
     pub records_reread: u64,
+    pub root_index: u64,
     pub open: Cost,
     pub restore: Cost,
     pub read_all: u64,
@@ -535,6 +536,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
     let read_all = log.read(Fold::resident_bytes).await as u64;
     Ok(Reopen {
         records_reread: restore.reread,
+        root_index: root_index_bytes(host).await?,
         open,
         restore,
         read_all,
@@ -544,6 +546,15 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         conversation: Loaded::default(),
         past_ends: 0,
     })
+}
+
+async fn root_index_bytes(host: &Host) -> Result<u64, String> {
+    let rows = host
+        .log
+        .scan(THREAD, 0, nanocode_turnlog::SCAN_END)
+        .await
+        .map_err(|error| format!("the log scans: {error}"))?;
+    Ok(nanocode_turnlog::sim::root_index_bytes(&rows))
 }
 
 async fn row_bytes_max(host: &Host) -> Result<u64, String> {
@@ -611,6 +622,21 @@ fn accumulated_bounded(rng: &mut Rng, world: &World, shape: Shape) {
             flag(&world.wrong, format!("warm: {error}"));
         }
         _ => {}
+    }
+}
+
+fn rooted(world: &World, what: &str, shape: Shape, short: Reopen, long: Reopen) {
+    if long.root_index > 2 * short.root_index {
+        flag(
+            &world.wrong,
+            format!(
+                "warm: {what} after {} turns lists {} bytes of index pages in its root, past twice the {} after {} turns",
+                shape.turns * LONGER,
+                long.root_index,
+                short.root_index,
+                shape.turns
+            ),
+        );
     }
 }
 
@@ -830,7 +856,10 @@ fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
     let short = executed(seed, world.clock(), cells::reopen(seed, shape));
     let long = executed(seed, world.clock(), cells::reopen(seed, longer));
     match (short, long) {
-        (Ok((short, _)), Ok(long)) => bounded(world, "a cell session reopen", shape, short, long),
+        (Ok((short, _)), Ok(long)) => {
+            rooted(world, "a cell session reopen", shape, short, long.0);
+            bounded(world, "a cell session reopen", shape, short, long);
+        }
         (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
     }
 }
@@ -845,7 +874,10 @@ fn agent_bounded(rng: &mut Rng, world: &World, shape: Shape) {
     let short = executed(seed, world.clock(), agent_reopen(seed, shape));
     let long = executed(seed, world.clock(), agent_reopen(seed, longer));
     match (short, long) {
-        (Ok((short, _)), Ok(long)) => bounded(world, "an agent session reopen", shape, short, long),
+        (Ok((short, _)), Ok(long)) => {
+            rooted(world, "an agent session reopen", shape, short, long.0);
+            bounded(world, "an agent session reopen", shape, short, long);
+        }
         (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
     }
 }
@@ -959,6 +991,7 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
     drop(agent.runtime.shutdown().await);
     let reopen = Reopen {
         records_reread: 0,
+        root_index: root_index_bytes(&host).await?,
         open,
         restore,
         read_all: restore.resident,
@@ -1078,6 +1111,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
             Ok(Reopen {
+                root_index,
                 open,
                 restore,
                 first,
@@ -1087,7 +1121,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 past_ends,
                 ..
             }) => println!(
-                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
+                "WARM turns={turns} mode={mode:?} root_index={root_index} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
                 open.calls,
                 open.rows,
                 open.bytes,

@@ -434,6 +434,7 @@ pub struct Fold {
     hot_bytes: usize,
     hosts: BTreeMap<String, Box<RawValue>>,
     index: BTreeMap<String, usize>,
+    interiors: BTreeMap<String, Page>,
     kept: Option<(u64, u64)>,
     last_event: u64,
     links: HashMap<String, Links>,
@@ -587,9 +588,185 @@ impl Fold {
     }
 
     fn page_of(&self, owner: &str) -> Option<(&String, &Page)> {
+        if self.cold_interior(owner).is_some() {
+            return None;
+        }
         self.pages
             .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
             .next_back()
+    }
+
+    fn interior_of(&self, owner: &str) -> Option<(&String, &Page)> {
+        self.interiors
+            .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
+            .next_back()
+    }
+
+    fn interior_end(&self, first: &str) -> Option<&String> {
+        self.interiors
+            .range::<str, _>((Bound::Excluded(first), Bound::Unbounded))
+            .next()
+            .map(|(next, _)| next)
+    }
+
+    fn cold_interior(&self, owner: &str) -> Option<(&String, Section)> {
+        match self.interior_of(owner) {
+            Some((first, Page::Cold(section))) => Some((first, *section)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cold_interiors<'a>(
+        &self,
+        owners: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(String, Section)> {
+        owners
+            .into_iter()
+            .filter_map(|owner| self.cold_interior(owner))
+            .map(|(first, section)| (first.clone(), section))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn all_cold_interiors(&self) -> Vec<(String, Section)> {
+        self.interiors
+            .iter()
+            .filter_map(|(first, page)| match page {
+                Page::Cold(section) => Some((first.clone(), *section)),
+                Page::Loaded(_) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn key_interiors(&self, state: &str) -> Vec<(String, Section)> {
+        let (low, high) = (format!("{state}\n"), format!("{state}\u{b}"));
+        self.interior_of(&low)
+            .into_iter()
+            .chain(self.interiors.range::<str, _>((
+                Bound::Excluded(low.as_str()),
+                Bound::Excluded(high.as_str()),
+            )))
+            .filter_map(|(first, page)| match page {
+                Page::Cold(section) => Some((first.clone(), *section)),
+                Page::Loaded(_) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn record_interiors(&self, records: &[Record]) -> Vec<(String, Section)> {
+        self.cold_interiors(
+            records.iter().filter_map(owner_of).filter(|owner| {
+                matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
+            }),
+        )
+    }
+
+    pub(crate) fn unlisted_interiors(&self) -> Vec<(String, Section)> {
+        self.cold_interiors(
+            self.owners
+                .iter()
+                .filter(
+                    |(_, state)| matches!(state, Owner::Warm { delta, .. } if !delta.is_empty()),
+                )
+                .map(|(owner, _)| owner.as_str())
+                .chain(self.unindexed().map(String::as_str)),
+        )
+    }
+
+    pub(crate) fn compacted_interiors(&self) -> Vec<(String, Section)> {
+        let low = self
+            .floor
+            .blobs
+            .iter()
+            .map(|pinned| pinned.segment.row)
+            .fold(self.floor.row, u64::min);
+        self.interiors
+            .iter()
+            .filter_map(|(first, page)| match page {
+                Page::Cold(section) if section.row >= low => Some((first.clone(), *section)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) const fn interiors(&self) -> &BTreeMap<String, Page> {
+        &self.interiors
+    }
+
+    pub(crate) fn pages_within(&self, first: &str) -> Vec<(String, Section)> {
+        let end = self.interior_end(first);
+        self.pages
+            .range::<str, _>((
+                Bound::Included(first),
+                end.map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
+            ))
+            .map(|(first, page)| (first.clone(), page.section()))
+            .collect()
+    }
+
+    pub(crate) fn interiored(
+        &mut self,
+        first: &str,
+        records: Vec<Record>,
+    ) -> Result<(), StoreError> {
+        let Some(Page::Cold(section)) = self.interiors.get(first).copied() else {
+            return Ok(());
+        };
+        let end = self.interior_end(first).cloned();
+        let mut previous = String::new();
+        let mut listed = Vec::with_capacity(records.len());
+        for record in records {
+            let Record::Index {
+                first: rest,
+                row,
+                rows,
+                shared,
+            } = record
+            else {
+                return Err(invalid(
+                    "an index interior holds a record that is not an index page",
+                ));
+            };
+            let shared = usize::try_from(shared).map_err(invalid)?;
+            let Some(prefix) = previous.get(..shared) else {
+                return Err(invalid(format!(
+                    "an index interior at row {} shares {shared} bytes of a shorter key",
+                    section.row
+                )));
+            };
+            let key = if crate::sim::mutated(crate::sim::Mutation::InteriorUnshared) {
+                rest
+            } else {
+                format!("{prefix}{rest}")
+            };
+            if listed
+                .last()
+                .is_some_and(|(last, _): &(String, Section)| *last >= key)
+                || end.as_ref().is_some_and(|end| key >= *end)
+            {
+                return Err(invalid(format!(
+                    "index interior {first} lists page {key} out of order or outside its range"
+                )));
+            }
+            previous.clone_from(&key);
+            listed.push((key, Section { row, rows }));
+        }
+        let Some((lowest, _)) = listed.first_mut() else {
+            return Err(invalid(format!("index interior {first} lists no page")));
+        };
+        if lowest.as_str() < first {
+            return Err(invalid(format!(
+                "index interior {first} lists page {lowest} below its range"
+            )));
+        }
+        first.clone_into(lowest);
+        for (key, section) in listed {
+            self.pages.insert(key, Page::Cold(section));
+        }
+        self.interiors
+            .insert(first.to_owned(), Page::Loaded(section));
+        Ok(())
     }
 
     fn cold_page(&self, owner: &str) -> Option<(&String, Section)> {
@@ -607,27 +784,34 @@ impl Fold {
     }
 
     fn page_end(&self, first: &str) -> Option<&String> {
-        self.pages
+        let page = self
+            .pages
             .range::<str, _>((Bound::Excluded(first), Bound::Unbounded))
             .next()
-            .map(|(next, _)| next)
+            .map(|(next, _)| next);
+        match (page, self.interior_end(first)) {
+            (Some(page), Some(interior)) => Some(page.min(interior)),
+            (page, interior) => page.or(interior),
+        }
     }
 
     fn defer(&mut self, record: &Record) -> Option<&mut Vec<Record>> {
         let owner = owner_of(record)?;
         self.unshelve_owner(owner);
         if !self.owners.contains_key(owner) {
-            let state =
-                if matches!(self.root, Some(Page::Cold(_))) || self.cold_page(owner).is_some() {
-                    Owner::Waiting {
-                        pending: Vec::new(),
-                    }
-                } else {
-                    Owner::Warm {
-                        delta: Delta::default(),
-                        entry: Entry::default(),
-                    }
-                };
+            let state = if matches!(self.root, Some(Page::Cold(_)))
+                || self.cold_interior(owner).is_some()
+                || self.cold_page(owner).is_some()
+            {
+                Owner::Waiting {
+                    pending: Vec::new(),
+                }
+            } else {
+                Owner::Warm {
+                    delta: Delta::default(),
+                    entry: Entry::default(),
+                }
+            };
             self.owners.insert(owner.to_owned(), state);
         }
         match self.owners.get_mut(owner) {
@@ -680,8 +864,17 @@ impl Fold {
                         .collect();
                     self.chains.extend(chains);
                 }
-                Record::Index { first, row, rows } => {
+                Record::Index {
+                    first,
+                    row,
+                    rows,
+                    shared: 0,
+                } => {
                     self.pages.insert(first, Page::Cold(Section { row, rows }));
+                }
+                Record::Interior { first, row, rows } => {
+                    self.interiors
+                        .insert(first, Page::Cold(Section { row, rows }));
                 }
                 _ => {
                     return Err(invalid(
@@ -696,21 +889,25 @@ impl Fold {
 
     pub(crate) fn indexed(
         &self,
+        interiors: &BTreeMap<String, Page>,
         pages: &BTreeMap<String, Page>,
         groups: &BTreeMap<u64, (u64, u64)>,
     ) -> Option<Section> {
         let Some(Page::Loaded(section)) = self.root else {
             return None;
         };
+        let same = |ours: &BTreeMap<String, Page>, theirs: &BTreeMap<String, Page>| {
+            ours.len() == theirs.len()
+                && ours
+                    .iter()
+                    .zip(theirs)
+                    .all(|((first, page), (other, kept))| {
+                        first == other && page.section() == kept.section()
+                    })
+        };
         (self.groups == *groups
-            && self.pages.len() == pages.len()
-            && self
-                .pages
-                .iter()
-                .zip(pages)
-                .all(|((first, page), (other, kept))| {
-                    first == other && page.section() == kept.section()
-                }))
+            && same(&self.interiors, interiors)
+            && (!interiors.is_empty() || same(&self.pages, pages)))
         .then_some(section)
     }
 
@@ -1230,7 +1427,9 @@ impl Fold {
                 self.owners.get(state),
                 Some(Owner::Cold { .. } | Owner::Waiting { .. })
             )
+            && self.cold_interior(state).is_none()
             && self.cold_page(state).is_none()
+            && self.key_interiors(state).is_empty()
             && self.key_pages(state).is_empty()
             && self.cold_keys(state).is_empty()
     }
@@ -1409,7 +1608,17 @@ impl Fold {
                 );
             }
         }
-        let touched = if self.pages.is_empty() {
+        let unreached = written
+            .keys()
+            .map(String::as_str)
+            .chain(self.unindexed().map(String::as_str))
+            .find_map(|owner| self.cold_interior(owner));
+        if let Some((first, _)) = unreached {
+            return Err(invalid(format!(
+                "a snapshot rewrites index interior {first} before it is loaded"
+            )));
+        }
+        let touched = if self.pages.is_empty() && self.interiors.is_empty() {
             if self.owners.is_empty() && written.is_empty() {
                 BTreeSet::new()
             } else {
@@ -1483,10 +1692,11 @@ impl Fold {
     pub(crate) fn sectioned(
         &mut self,
         written: BTreeMap<String, Option<Entry>>,
-        pages: BTreeMap<String, Page>,
+        (interiors, pages): (BTreeMap<String, Page>, BTreeMap<String, Page>),
         groups: BTreeMap<u64, (u64, u64)>,
         root: Option<Section>,
     ) {
+        self.interiors = interiors;
         for (owner, entry) in written {
             let state = match (self.owners.remove(&owner), entry) {
                 (Some(Owner::Warm { .. }), Some(entry)) => Owner::Warm {
@@ -2244,6 +2454,7 @@ impl Fold {
             .chain(
                 self.pages
                     .values()
+                    .chain(self.interiors.values())
                     .chain(self.root.iter())
                     .map(|page| page.section())
                     .map(|section| section.row..section.row + section.rows),
@@ -3441,7 +3652,18 @@ impl Fold {
                     .collect();
                 self.chains.extend(chains.iter().copied());
             }
-            Record::Index { first, row, rows } => {
+            Record::Interior { first, row, rows } => {
+                self.interiors.insert(
+                    first.clone(),
+                    Page::Cold(Section {
+                        row: *row,
+                        rows: *rows,
+                    }),
+                );
+            }
+            Record::Index {
+                first, row, rows, ..
+            } => {
                 self.pages.insert(
                     first.clone(),
                     Page::Cold(Section {

@@ -143,6 +143,13 @@ pub enum Record {
         first: String,
         row: u64,
         rows: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        shared: u64,
+    },
+    Interior {
+        first: String,
+        row: u64,
+        rows: u64,
     },
     Model {
         response: Box<RawValue>,
@@ -206,6 +213,10 @@ pub enum Record {
     Woken {
         generation: u64,
     },
+}
+
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 pub fn encode(records: &[Record]) -> Result<String, StoreError> {
