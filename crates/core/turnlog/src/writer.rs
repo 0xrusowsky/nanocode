@@ -1050,10 +1050,10 @@ async fn load_many(
     let mut wanted = BTreeMap::new();
     let mut uses = BTreeMap::new();
     for owner in &plain {
-        for section in fold.cold(owner).unwrap_or_default() {
+        for section in fold.newest(owner).unwrap_or_default() {
             wanted
                 .entry(section.row)
-                .or_insert_with(|| ((*owner).clone(), *section));
+                .or_insert_with(|| ((*owner).clone(), section));
             *uses.entry(section.row).or_insert(0_usize) += 1;
         }
     }
@@ -1081,7 +1081,7 @@ async fn load_many(
     )
     .await?;
     for owner in plain {
-        let Some(sections) = fold.cold(owner).map(<[Section]>::to_vec) else {
+        let Some(sections) = fold.newest(owner) else {
             continue;
         };
         let mut groups = Vec::with_capacity(sections.len());

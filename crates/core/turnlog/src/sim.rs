@@ -49,12 +49,14 @@ pub enum Mutation {
     WarmLoadsHistory,
     ReadKeepsWarm,
     StoredKeySectionsAccumulate,
+    StoredKeyReadsOldSections,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 thread_local! {
     static FORCED: std::cell::Cell<Option<crate::Format>> = const { std::cell::Cell::new(None) };
     static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn mutate(mutation: Mutation) {
@@ -76,6 +78,24 @@ pub fn force(format: Option<crate::Format>) {
 
 pub(crate) fn forced() -> Option<crate::Format> {
     FORCED.get()
+}
+
+pub fn accumulate_stored_keys(accumulated: bool) {
+    ACCUMULATED.set(accumulated);
+    assert_eq!(
+        ACCUMULATED.get(),
+        accumulated,
+        "a seed's thread holds the stored key writes it chose"
+    );
+}
+
+pub(crate) fn accumulated() -> bool {
+    ACCUMULATED.get()
+}
+
+#[must_use]
+pub fn stored_key_sections_max(fold: &crate::Fold) -> usize {
+    fold.stored_key_sections_max()
 }
 
 pub fn release_layouts(released: bool) {

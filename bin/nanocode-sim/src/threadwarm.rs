@@ -399,7 +399,7 @@ async fn stored_turn(
     finished(&stored.log, &*stored.sink, rng, &request, at).await
 }
 
-async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<(), String> {
+async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<usize, String> {
     let log = opened(host, shape).await?;
     let mut store = log.store();
     let owner = store
@@ -420,7 +420,11 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<(), String>
         .store
         .flush()
         .await
-        .map_err(|error| format!("the log does not flush: {error}"))
+        .map_err(|error| format!("the log does not flush: {error}"))?;
+    Ok(stored
+        .log
+        .read(nanocode_turnlog::sim::stored_key_sections_max)
+        .await)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -505,9 +509,57 @@ async fn row_bytes_max(host: &Host) -> Result<u64, String> {
 
 async fn measured(rng: &mut Rng, shape: Shape) -> Result<(Reopen, u64), String> {
     let host = Host::new();
-    written(&host, rng, shape).await?;
+    let sections = written(&host, rng, shape).await?;
+    if sections > 1 {
+        return Err(format!(
+            "a stored key lists {sections} sections after {} turns, where each snapshot writes it whole",
+            shape.turns
+        ));
+    }
     let reopen = reopened(&host, shape, false).await?;
     Ok((reopen, row_bytes_max(&host).await?))
+}
+
+async fn measured_accumulated(rng: &mut Rng, shape: Shape) -> Result<(Reopen, u64), String> {
+    let host = Host::new();
+    nanocode_turnlog::sim::accumulate_stored_keys(true);
+    let wrote = written(&host, rng, shape).await;
+    nanocode_turnlog::sim::accumulate_stored_keys(false);
+    wrote?;
+    let reopen = reopened(&host, shape, false).await?;
+    Ok((reopen, row_bytes_max(&host).await?))
+}
+
+fn accumulated_bounded(rng: &mut Rng, world: &World, shape: Shape) {
+    let longer = Shape {
+        turns: shape.turns * LONGER,
+        ..shape
+    };
+    let mut writes = Rng::derive(rng.below(u64::MAX), "warm-accumulated-short");
+    let short = driven(
+        world,
+        "a short accumulated log",
+        measured_accumulated(&mut writes, shape),
+    );
+    let mut writes = Rng::derive(rng.below(u64::MAX), "warm-accumulated-long");
+    let long = driven(
+        world,
+        "a long accumulated log",
+        measured_accumulated(&mut writes, longer),
+    );
+    match (short, long) {
+        (Some(Ok((short, _))), Some(Ok(long))) => bounded(
+            world,
+            "a reopen of a log whose stored keys list every past section",
+            shape,
+            short,
+            long,
+        ),
+        (Some(Err(error)), _) | (_, Some(Err(error))) => {
+            flag(&world.wrong, format!("warm: {error}"));
+        }
+        _ => {}
+    }
 }
 
 fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen, u64)) {
@@ -599,6 +651,9 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
             flag(&world.wrong, format!("warm: {error}"));
         }
         _ => {}
+    }
+    if world.wrong.read(Option::is_none) {
+        accumulated_bounded(rng, world, shape);
     }
     if world.wrong.read(Option::is_none) {
         live_flat(rng, world, shape);
@@ -822,10 +877,17 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
     Ok((reopen, row_bytes_max(&host).await?))
 }
 
-async fn stored_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> {
+async fn stored_reopen(
+    seed: u64,
+    shape: Shape,
+    accumulated: bool,
+) -> Result<(Reopen, u64), String> {
     let host = Host::new();
     let mut rng = Rng::derive(seed, "warm-stored");
-    written(&host, &mut rng, shape).await?;
+    nanocode_turnlog::sim::accumulate_stored_keys(accumulated);
+    let wrote = written(&host, &mut rng, shape).await;
+    nanocode_turnlog::sim::accumulate_stored_keys(false);
+    wrote?;
     let reopen = reopened(&host, shape, true).await?;
     Ok((reopen, row_bytes_max(&host).await?))
 }
@@ -833,6 +895,7 @@ async fn stored_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String>
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Stored,
+    Accumulated,
     Agent,
     Cells,
 }
@@ -848,7 +911,8 @@ fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
     crate::host::entered(seed, &clock, || {
         let measured = match mode {
             Mode::Agent => executed(seed, &clock, agent_reopen(seed, shape)),
-            Mode::Stored => executed(seed, &clock, stored_reopen(seed, shape)),
+            Mode::Stored => executed(seed, &clock, stored_reopen(seed, shape, false)),
+            Mode::Accumulated => executed(seed, &clock, stored_reopen(seed, shape, true)),
             Mode::Cells => executed(seed, &clock, cells::reopen(seed, shape)),
         };
         measured.map(|(reopen, _)| reopen)
@@ -906,6 +970,8 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
         Mode::Agent
     } else if args.iter().any(|arg| arg == "--cells") {
         Mode::Cells
+    } else if args.iter().any(|arg| arg == "--accumulated") {
+        Mode::Accumulated
     } else {
         Mode::Stored
     };

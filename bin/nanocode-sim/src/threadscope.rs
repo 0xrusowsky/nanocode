@@ -98,7 +98,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 4] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 5] = [
     (
         "snapshot_resets_recovery",
         TurnLogMutation::SnapshotResetsRecovery,
@@ -108,6 +108,10 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 4] = [
     (
         "stored_key_sections_accumulate",
         TurnLogMutation::StoredKeySectionsAccumulate,
+    ),
+    (
+        "stored_key_reads_old_sections",
+        TurnLogMutation::StoredKeyReadsOldSections,
     ),
 ];
 

@@ -1133,10 +1133,42 @@ impl Fold {
     }
 
     pub(crate) fn delta_whole(&self, owner: &str, base: &Entry) -> bool {
-        if crate::sim::mutated(crate::sim::Mutation::StoredKeySectionsAccumulate) {
+        if crate::sim::mutated(crate::sim::Mutation::StoredKeySectionsAccumulate)
+            || crate::sim::accumulated()
+        {
             return false;
         }
         owner.contains('\n') && !base.legacy && !self.waits(owner)
+    }
+
+    pub(crate) fn newest(&self, owner: &str) -> Option<Vec<Section>> {
+        let sections = self.cold(owner)?;
+        let whole = owner.contains('\n')
+            && !self.is_legacy(owner)
+            && !crate::sim::mutated(crate::sim::Mutation::StoredKeyReadsOldSections);
+        let needed = match (whole, sections.last()) {
+            (true, Some(last)) => vec![*last],
+            _ => sections.to_vec(),
+        };
+        assert!(
+            needed.len() <= sections.len(),
+            "an owner reads no section it does not list"
+        );
+        Some(needed)
+    }
+
+    pub(crate) fn stored_key_sections_max(&self) -> usize {
+        self.owners
+            .iter()
+            .filter(|(owner, _)| owner.contains('\n'))
+            .filter_map(|(_, state)| match state {
+                Owner::Cold { entry, .. } | Owner::Warm { entry, .. } if !entry.legacy => {
+                    Some(entry.sections.len())
+                }
+                Owner::Cold { .. } | Owner::Warm { .. } | Owner::Waiting { .. } => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn loaded(&self, owner: &str) -> bool {
