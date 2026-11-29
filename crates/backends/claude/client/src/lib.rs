@@ -47,8 +47,7 @@ pub use thread::{
     CreateReason, MESSAGE_THREADS_BETA, MessageThread, THREAD_IDLE_EXPIRY, ThreadErrorCode,
     ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
 };
-use wire_cache::Assembled;
-pub use wire_cache::{KeptBody, WireCache};
+pub use wire_cache::WireCache;
 
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 
@@ -3647,15 +3646,6 @@ fn api_body<M: WireMessage>(
         system_raw.map_or("", serde_json::value::RawValue::get),
     ];
     let start = opening.iter().map(|part| part.len()).sum::<usize>() + OPEN.len();
-    let opens = |body: &str| {
-        let mut remaining = body.as_bytes();
-        opening.iter().all(|part| {
-            remaining
-                .strip_prefix(part.as_bytes())
-                .map(|after| remaining = after)
-                .is_some()
-        })
-    };
     let tail = [
         container.as_ref().map_or("", |_| CONTAINER),
         container.as_deref().unwrap_or(""),
@@ -3666,10 +3656,6 @@ fn api_body<M: WireMessage>(
         &rest[1..],
     ];
     let cache = cache.filter(|_| streaming && thread.is_none());
-    let kept = cache
-        .and_then(WireCache::assembled)
-        .filter(|kept| kept.start == start && opens(&kept.body))
-        .and_then(|kept| Some((Arc::try_unwrap(kept.body).ok()?, kept.ends)));
     let previous = cache.and_then(WireCache::hashed).unwrap_or_default();
     let known = previous.known(messages);
     let fresh = messages[known..]
@@ -3677,8 +3663,7 @@ fn api_body<M: WireMessage>(
         .map(|message| message.digests(&encode))
         .collect::<Result<Vec<_>, _>>()?;
     let shared = previous.shared(known, &fresh);
-    let reused = kept.as_ref().map_or(0, |(_, ends)| shared.min(ends.len()));
-    let encoded = messages[reused..]
+    let encoded = messages
         .iter()
         .map(|message| {
             message.encoded(false, &encode).map(|json| match json {
@@ -3693,35 +3678,23 @@ fn api_body<M: WireMessage>(
             .iter()
             .map(|json| json.as_ref().map_or_else(|len| *len, |json| json.len()) + 1)
             .sum::<usize>();
-    let (mut body, mut ends) = match kept {
-        Some((mut body, mut ends)) => {
-            body.truncate(reused.checked_sub(1).map_or(start, |last| ends[last]));
-            ends.truncate(reused);
-            body.reserve_exact(added);
-            (body, ends)
-        }
-        None => {
-            let mut body = String::with_capacity(start + added);
-            opening.iter().for_each(|part| body.push_str(part));
-            body.push_str(OPEN);
-            (body, Vec::with_capacity(messages.len()))
-        }
-    };
+    let mut body = String::with_capacity(start + added);
+    opening.iter().for_each(|part| body.push_str(part));
+    body.push_str(OPEN);
     let hashed = previous.resume(
         shared,
         known,
         messages[known..].iter().map(WireMessage::wire_id),
         fresh,
     );
-    for (message, json) in messages[reused..].iter().zip(&encoded) {
-        if !ends.is_empty() {
+    for (index, (message, json)) in messages.iter().zip(&encoded).enumerate() {
+        if index > 0 {
             body.push(',');
         }
         match json {
             Ok(json) => body.push_str(json),
             Err(_) => body.push_str(&message.encoded(false, &encode)?),
         }
-        ends.push(body.len());
     }
     let end = body.len();
     body.push_str("],");
@@ -3742,11 +3715,6 @@ fn api_body<M: WireMessage>(
     drop(encoded);
     let body = Arc::new(body);
     if let Some(cache) = cache {
-        cache.assemble(Assembled {
-            body: Arc::clone(&body),
-            start,
-            ends,
-        });
         cache.keep_hashed(hashed);
     }
     Ok(WireBody {
