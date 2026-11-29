@@ -95,10 +95,11 @@ pub enum TurnMutation {
     TakeoverOpens,
     TickNotAtomic,
     ScansUnbatched,
+    DeclinedTrialWarms,
 }
 
 impl TurnMutation {
-    const ALL: [Self; 41] = [
+    const ALL: [Self; 42] = [
         Self::None,
         Self::AckBufferedAdmission,
         Self::AckBufferedResult,
@@ -140,6 +141,7 @@ impl TurnMutation {
         Self::TakeoverOpens,
         Self::TickNotAtomic,
         Self::ScansUnbatched,
+        Self::DeclinedTrialWarms,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -191,6 +193,7 @@ impl TurnMutation {
             Self::TakeoverOpens => "takeover_opens",
             Self::TickNotAtomic => "tick_not_atomic",
             Self::ScansUnbatched => "scans_unbatched",
+            Self::DeclinedTrialWarms => "declined_trial_warms",
         }
     }
 
@@ -1282,6 +1285,7 @@ impl Sim {
                 nanocode_turnlog::sim::Mutation::FinishedKeepsPrompt
             }
             TurnMutation::ScansUnbatched => nanocode_turnlog::sim::Mutation::ScansUnbatched,
+            TurnMutation::DeclinedTrialWarms => nanocode_turnlog::sim::Mutation::DeclinedTrialWarms,
             _ => nanocode_turnlog::sim::Mutation::None,
         });
         let policy: Box<dyn TurnDurability> = match self.options.policy {

@@ -1125,6 +1125,19 @@ impl Fold {
             .collect()
     }
 
+    pub(crate) fn written_pages(&self) -> usize {
+        let pages = self
+            .writes()
+            .into_iter()
+            .filter_map(|owner| self.page_of(owner).map(|(first, _)| first))
+            .collect::<BTreeSet<_>>();
+        assert!(
+            pages.len() <= self.pages.len(),
+            "written owners lie in listed pages"
+        );
+        pages.len()
+    }
+
     pub(crate) fn entry(&self, owner: &str) -> Option<&Entry> {
         match self.owners.get(owner) {
             Some(Owner::Cold { entry, .. } | Owner::Warm { entry, .. }) => Some(entry),

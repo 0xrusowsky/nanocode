@@ -1735,6 +1735,7 @@ impl Follower {
             tail_rows,
             tails: BTreeMap::new(),
             tried: None,
+            measured: None,
             attempts: Vec::new(),
             stamps: Stamps::new(0),
         })
@@ -1789,7 +1790,96 @@ impl Follower {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Measured {
+    packed: usize,
+    pages: usize,
+    plain: usize,
+    rewrite: usize,
+}
+
+impl Measured {
+    fn size(self, plain: usize, rewrite: usize) -> usize {
+        let scaled = (plain as u128 * self.packed as u128)
+            .checked_div(self.plain as u128)
+            .map_or(plain, |scaled| {
+                usize::try_from(scaled).unwrap_or(usize::MAX)
+            });
+        scaled.saturating_add(rewrite)
+    }
+
+    fn rewrite(self, pages: usize) -> usize {
+        let scaled = (self.rewrite as u128 * pages.max(self.pages) as u128)
+            .checked_div(self.pages as u128)
+            .map_or(self.rewrite, |scaled| {
+                usize::try_from(scaled).unwrap_or(usize::MAX)
+            });
+        assert!(
+            scaled >= self.rewrite,
+            "a rewrite estimate never falls below its measurement"
+        );
+        scaled
+    }
+}
+
+fn inline_bytes(buffer: &[Record]) -> Result<usize, StoreError> {
+    let mut line = Vec::new();
+    let mut inline = 0;
+    for record in buffer {
+        if matches!(record, Record::Event { .. }) {
+            crate::record::write(record, &mut line)?;
+            inline += line.len() + 1;
+            line.clear();
+        }
+    }
+    Ok(inline)
+}
+
 impl Writer {
+    fn estimate(
+        &mut self,
+        basis: Measured,
+        keep: u64,
+        keep_fact: u64,
+    ) -> Result<(usize, usize), StoreError> {
+        let plain = measured(&self.fold, keep, keep_fact)?;
+        let inline = inline_bytes(&self.buffer)?;
+        let rewrite = basis.rewrite(self.fold.written_pages());
+        let size = basis.size(plain - inline.min(plain), rewrite);
+        assert!(size >= rewrite, "a snapshot's size holds its rewrite");
+        self.state = plain;
+        Ok((size, rewrite))
+    }
+
+    fn decide(&mut self, ratio: usize, tail: usize, size: usize, rewrite: usize) -> bool {
+        if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite {
+            return true;
+        }
+        let due = (ratio * size).saturating_sub(self.snapshot);
+        let projected = match self.tried {
+            Some((before, size_before)) if tail > before && size > size_before => {
+                let gap = (tail - before) as u128;
+                let grown = (ratio * (size - size_before)) as u128;
+                if grown >= gap {
+                    ratio * tail
+                } else {
+                    let reach = gap * due as u128;
+                    let rise = grown * tail as u128;
+                    usize::try_from(reach.saturating_sub(rise) / (gap - grown))
+                        .unwrap_or(usize::MAX)
+                }
+            }
+            _ => due,
+        };
+        self.tried = Some((tail, size));
+        self.check = self.snapshot.max(due).max(projected).max(ratio * rewrite);
+        assert!(
+            self.check >= self.snapshot,
+            "a declined snapshot keeps its check"
+        );
+        false
+    }
+
     fn snapshotted(&mut self, part: Partitioned, sealing: &Sealing) {
         let Sealing {
             seq,
@@ -1889,6 +1979,7 @@ struct Writer {
     tail_rows: usize,
     tails: BTreeMap<String, u64>,
     tried: Option<(usize, usize)>,
+    measured: Option<Measured>,
     attempts: Vec<Attempt>,
     stamps: Stamps,
 }
@@ -3726,7 +3817,20 @@ impl Writing {
         let held = self
             .tail_min
             .is_some_and(|min| writer.tail + body.len() < min);
-        if due || bound || (!held && writer.tail + body.len() >= writer.check) {
+        let tail = writer.tail + body.len();
+        let trial = due || bound || (!held && tail >= writer.check);
+        let estimate = match writer.measured {
+            Some(measured) if trial && !due && !bound => {
+                Some(writer.estimate(measured, keep, keep_fact)?)
+            }
+            _ => None,
+        };
+        let written = match estimate {
+            Some((size, rewrite)) => writer.decide(self.ratio, tail, size, rewrite),
+            None => due || bound,
+        };
+        let declined = estimate.is_some() && !written;
+        if trial && (!declined || crate::sim::mutated(crate::sim::Mutation::DeclinedTrialWarms)) {
             let forgetting = writer.fold.forgetting();
             warm(
                 &*self.host,
@@ -3794,28 +3898,16 @@ impl Writing {
                 .map_err(|error| {
                     StoreError::NotCommitted(format!("turn log rewrite size: {error}"))
                 })?;
-            let mut line = Vec::new();
-            let mut inline = 0;
-            for record in &writer.buffer {
-                if matches!(record, Record::Event { .. }) {
-                    crate::record::write(record, &mut line)?;
-                    inline += line.len() + 1;
-                    line.clear();
-                }
-            }
-            let inline = usize::try_from(
-                (inline.min(packed.plain) as u128 * packed.packed.len() as u128)
-                    .checked_div(packed.plain as u128)
-                    .unwrap_or(0),
-            )
-            .unwrap_or(usize::MAX);
-            let size = packed.packed.len() - inline.min(packed.packed.len()) + rewrite;
-            let tail = writer.tail + body.len();
-            if due
-                || bound
-                || (writer.snapshot + writer.tail > self.ratio * size
-                    && tail >= self.ratio * rewrite)
-            {
+            let measured = Measured {
+                packed: packed.packed.len(),
+                pages: writer.fold.written_pages(),
+                plain: packed.plain,
+                rewrite,
+            };
+            writer.measured = Some(measured);
+            let inline = inline_bytes(&writer.buffer)?;
+            let size = measured.size(packed.plain - inline.min(packed.plain), rewrite);
+            if written || (!declined && writer.decide(self.ratio, tail, size, rewrite)) {
                 snapshot = Some(Partitioned {
                     head: packed,
                     index,
@@ -3823,30 +3915,6 @@ impl Writing {
                     sections,
                     seq: head,
                 });
-            } else {
-                let packed = size;
-                let due = (self.ratio * packed).saturating_sub(writer.snapshot);
-                let projected = match writer.tried {
-                    Some((before, packed_before)) if tail > before && packed > packed_before => {
-                        let gap = (tail - before) as u128;
-                        let grown = (self.ratio * (packed - packed_before)) as u128;
-                        if grown >= gap {
-                            self.ratio * tail
-                        } else {
-                            let reach = gap * due as u128;
-                            let rise = grown * tail as u128;
-                            usize::try_from(reach.saturating_sub(rise) / (gap - grown))
-                                .unwrap_or(usize::MAX)
-                        }
-                    }
-                    _ => due,
-                };
-                writer.tried = Some((tail, packed));
-                writer.check = writer
-                    .snapshot
-                    .max(due)
-                    .max(projected)
-                    .max(self.ratio * rewrite);
             }
         }
         if snapshot.is_some() {

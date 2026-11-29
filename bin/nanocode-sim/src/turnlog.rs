@@ -583,6 +583,7 @@ pub struct TurnLogPolicy {
     logs: BTreeMap<String, TurnLog>,
     opens: u64,
     owners: Option<u64>,
+    probed: BTreeSet<String>,
     ratio: usize,
     ratio_ignored: bool,
     protections: Protections,
@@ -633,6 +634,7 @@ impl TurnLogPolicy {
             logs: BTreeMap::new(),
             opens: 0,
             owners: None,
+            probed: BTreeSet::new(),
             ratio,
             ratio_ignored: false,
             protections,
@@ -1402,6 +1404,9 @@ impl TurnDurability for TurnLogPolicy {
             let stored = self.disk.with(|rows| rows.view(scope));
             crate::stall::bounded(scope, &stored, seq);
             crate::resident::probe(scope, &stored, seq, self.limit, self.ratio);
+            if self.probed.insert(scope.to_owned()) {
+                crate::trials::probe(scope, self.limit, self.ratio);
+            }
             crate::scans::probe(scope, &stored, seq);
             let referenced = referenced(&stored);
             for (row, body) in &stored {

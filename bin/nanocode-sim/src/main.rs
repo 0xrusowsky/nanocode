@@ -103,6 +103,7 @@ mod threadscope;
 mod threadsessions;
 mod threadstamps;
 mod threadstore;
+mod trials;
 mod threadtail;
 mod threadturns;
 mod threadwakes;
