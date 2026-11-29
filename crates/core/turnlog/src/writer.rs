@@ -25,13 +25,14 @@ use nanocode_trace::Instrument as _;
 use serde_json::value::RawValue;
 
 use crate::{
-    Checkpoint, Compaction, Event, Extension, Fold, LogHost, Record, Rider, Segment, Write,
+    Checkpoint, Compaction, Event, Extension, Floor, Fold, Layout, LogHost, Pinned, Record, Rider,
+    Segment, Write,
     codec::{
         self, ARCHIVE, BOUNDARY, History, LINKED, PART, RECORDS, SEAL, SECTION, SNAPSHOT, Stream,
         WINDOW,
     },
     fold::{CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, Page, Section, legacy_name},
-    formats::{self, Stamp},
+    formats::{self, Formats, Stamp},
     stamps::{self, Landed, Stamps},
 };
 
@@ -1124,6 +1125,178 @@ async fn forgetting(
     index_pages(host, scope, fold, stats, chains, pages).await?;
     fold.unshelve_all();
     Ok(fold.cold_owners())
+}
+
+struct Planned {
+    dropped: Vec<Range<u64>>,
+    floor: Floor,
+}
+
+fn subtract(from: Vec<Range<u64>>, kept: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut left = Vec::new();
+    for range in from {
+        let mut start = range.start;
+        for keep in kept {
+            if keep.end <= start || keep.start >= range.end {
+                continue;
+            }
+            if keep.start > start {
+                left.push(start..keep.start);
+            }
+            start = start.max(keep.end);
+        }
+        if start < range.end {
+            left.push(start..range.end);
+        }
+    }
+    left
+}
+
+async fn cached_seq(
+    host: &dyn LogHost,
+    scope: &str,
+    (fold, stats): (&Fold, &mut Stats),
+    state: &str,
+) -> Result<(Option<u64>, Option<Digest>), StoreError> {
+    match fold.cached_state(state)? {
+        None => Ok((None, None)),
+        Some(CachedFold::Inline(snapshot)) => Ok((Some(snapshot.seq), None)),
+        Some(CachedFold::At(at)) => {
+            let found = blobs(host, scope, (fold, stats), &[at.blob]).await?;
+            let json = found
+                .get(&at.blob)
+                .ok_or(FoldError::MissingBlob { digest: at.blob })?;
+            let snapshot: FoldSnapshot = serde_json::from_str(json.get()).map_err(|error| {
+                StoreError::Backend(format!("cached fold of {state} does not decode: {error}"))
+            })?;
+            Ok((Some(snapshot.seq), Some(at.blob)))
+        }
+    }
+}
+
+async fn planned(
+    host: &dyn LogHost,
+    scope: &str,
+    (fold, stats): (&Fold, &mut Stats),
+    previous: Option<Range<u64>>,
+) -> Result<Option<Planned>, StoreError> {
+    let old = fold.floor().clone();
+    let first_event = fold
+        .turns()
+        .iter()
+        .map(|turn| turn.first)
+        .min()
+        .unwrap_or(fold.last_event() + 1);
+    let mut first_fact = fold.next_fact();
+    let mut wanted = BTreeSet::new();
+    for state in fold.compacted_states() {
+        let (seq, blob) = cached_seq(host, scope, (fold, &mut *stats), &state).await?;
+        first_fact = first_fact.min(seq.map_or(1, |seq| seq + 1));
+        wanted.extend(blob);
+    }
+    let events = fold
+        .segments()
+        .iter()
+        .take_while(|segment| segment.last < first_event)
+        .last()
+        .map_or(old.events, |segment| segment.last.max(old.events));
+    let facts = fold
+        .fact_segments()
+        .iter()
+        .take_while(|segment| segment.last < first_fact)
+        .last()
+        .map_or(old.facts, |segment| segment.last.max(old.facts));
+    if events == old.events && facts == old.facts {
+        return Ok(None);
+    }
+    let row = fold
+        .segments()
+        .iter()
+        .find(|segment| segment.last > events)
+        .map_or(fold.segment_row(), |segment| segment.row)
+        .min(
+            fold.fact_segments()
+                .iter()
+                .find(|segment| segment.last > facts)
+                .map_or(fold.fact_row(), |segment| segment.row),
+        );
+    facts_from(
+        host,
+        scope,
+        (fold, stats),
+        (FactsSite::Load, facts),
+        |_, _, fact| {
+            let named: Result<_, std::convert::Infallible> = fact.try_map(
+                |value| {
+                    if let Value::Blob(blob) = value
+                        && let Some(digest) = fold.values().digest(*blob)
+                    {
+                        wanted.insert(*digest);
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            let Ok(_) = named;
+        },
+    )
+    .await?;
+    let candidates = fold
+        .fact_segments()
+        .iter()
+        .take_while(|segment| segment.last <= facts)
+        .map(|segment| Pinned {
+            end: fold.segment_end(*segment),
+            segment: *segment,
+        })
+        .chain(old.blobs.iter().copied())
+        .collect::<Vec<_>>();
+    let mut blobs = Vec::new();
+    for digest in &wanted {
+        if fold.blob_resident(digest) {
+            continue;
+        }
+        let Some(seq) = fold.blob_seq(digest).filter(|seq| *seq <= facts) else {
+            continue;
+        };
+        let pinned = candidates
+            .iter()
+            .find(|pinned| pinned.segment.first <= seq && seq <= pinned.segment.last)
+            .ok_or(FoldError::MissingBlob { digest: *digest })?;
+        if !blobs.contains(pinned) {
+            blobs.push(*pinned);
+        }
+    }
+    blobs.sort_by_key(|pinned| pinned.segment.row);
+    let mut kept = fold.pinned_rows();
+    kept.extend(blobs.iter().map(|pinned| pinned.segment.row..pinned.end));
+    kept.extend(previous);
+    kept.sort_by_key(|range| range.start);
+    let lowest = if old.row == 0 { FIRST_ROW } else { old.row };
+    let released = old
+        .blobs
+        .iter()
+        .filter(|pinned| !blobs.contains(pinned))
+        .map(|pinned| pinned.segment.row..pinned.end);
+    let mut from = std::iter::once(lowest..row.max(lowest))
+        .chain(released)
+        .filter(|range| !range.is_empty())
+        .collect::<Vec<_>>();
+    from.sort_by_key(|range| range.start);
+    let dropped = if crate::sim::mutated(crate::sim::Mutation::CompactionSkipsDrop) {
+        Vec::new()
+    } else {
+        subtract(from, &kept)
+    };
+    Ok(Some(Planned {
+        dropped,
+        floor: Floor {
+            blobs,
+            events,
+            facts,
+            row: row.max(lowest),
+        },
+    }))
 }
 
 async fn warm_state(
@@ -2830,6 +3003,10 @@ impl Writing {
     ) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
+        let floor = writer.fold.floor().events;
+        if after < floor && !crate::sim::mutated(crate::sim::Mutation::CompactedReadsEmpty) {
+            return Err(StoreError::Compacted { after, floor });
+        }
         let unsealed = writer.fold.unsealed();
         let end = match unsealed {
             Some(_) => writer.next,
@@ -2891,11 +3068,7 @@ async fn blobs(
     let (mut scanned, mut rows, mut plain) = (0_u64, 0_u64, 0_u64);
     let looked = digests.len() as u64;
     for (segment, wanted) in sealed.into_values() {
-        let end = fold
-            .fact_segments()
-            .iter()
-            .find(|later| later.row > segment.row)
-            .map_or(fold.fact_row(), |later| later.row);
+        let end = fold.segment_end(segment);
         let stored = unsectioned(host.scan(scope, segment.row, end).await?);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
@@ -2969,6 +3142,7 @@ fn facts_scanned(site: FactsSite, scanned: u64, rows: u64, total: u64) {
 struct Sealed {
     segments: Vec<Segment>,
     end: u64,
+    floor: u64,
 }
 
 impl Sealed {
@@ -2976,6 +3150,7 @@ impl Sealed {
         Self {
             segments: fold.fact_segments().to_vec(),
             end: fold.fact_row(),
+            floor: fold.floor().facts,
         }
     }
 }
@@ -3003,6 +3178,12 @@ async fn sealed_facts(
     (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
 ) -> Result<u64, StoreError> {
+    if after < sealed.floor && !crate::sim::mutated(crate::sim::Mutation::CompactedReadsEmpty) {
+        return Err(StoreError::Compacted {
+            after,
+            floor: sealed.floor,
+        });
+    }
     let segments = &sealed.segments;
     let ends = segments
         .iter()
@@ -3836,6 +4017,7 @@ impl Writing {
             writer.fold.start_segment(seq);
         }
         let mut snapshot = None;
+        let mut dropping = Vec::new();
         let placed_rows = placing
             .as_ref()
             .map_or(0, |placing| placing.section.rows as usize);
@@ -3909,6 +4091,24 @@ impl Writing {
             for turn in &recovered {
                 writer.fold.recovered_at(turn, head);
             }
+            let planned = match self.retain {
+                Some(_) if Formats::writes(Layout::Compacted) => {
+                    planned(
+                        &*self.host,
+                        &self.scope,
+                        (&writer.fold, &mut writer.stats),
+                        writer
+                            .previous
+                            .as_ref()
+                            .map(|previous| previous.seq..previous.seq + previous.parts as u64),
+                    )
+                    .await?
+                }
+                _ => None,
+            };
+            let compacted = planned
+                .as_ref()
+                .map(|planned| writer.fold.compact(planned.floor.clone()));
             writer.fold.committed(head);
             let packed = packed(
                 &mut spare,
@@ -3918,7 +4118,15 @@ impl Writing {
                 index.root,
             );
             writer.fold.committed(previous);
-            let packed = packed?;
+            let packed = match packed {
+                Ok(packed) => packed,
+                Err(error) => {
+                    if let Some(compacted) = compacted {
+                        writer.fold.uncompact(compacted);
+                    }
+                    return Err(error);
+                }
+            };
             writer.state = packed.plain;
             let rewrite = index.bytes
                 + usize::try_from(
@@ -3946,6 +4154,11 @@ impl Writing {
                     sections,
                     seq: head,
                 });
+                if let Some(planned) = planned {
+                    dropping = planned.dropped;
+                }
+            } else if let Some(compacted) = compacted {
+                writer.fold.uncompact(compacted);
             }
         }
         if snapshot.is_some() {
@@ -4012,7 +4225,10 @@ impl Writing {
             Some(part) => {
                 let mut rows = std::mem::take(&mut part.sections.rows);
                 rows.append(&mut part.index.rows);
-                (rows, std::mem::take(&mut part.index.superseded))
+                let mut superseded = std::mem::take(&mut part.index.superseded);
+                superseded.append(&mut dropping);
+                superseded.sort_by_key(|range| range.start);
+                (rows, superseded)
             }
             None => (
                 placing

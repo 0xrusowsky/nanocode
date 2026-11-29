@@ -104,6 +104,13 @@ const fn point_of(fact: &StoredFact) -> Point {
     }
 }
 
+fn unseen(fold: &Fold, scope: &Scope) -> u64 {
+    if scope.turns || fold.logs_facts(&scope.state) {
+        return 0;
+    }
+    fold.floor().facts
+}
+
 pub(crate) fn in_scope(scope: &Scope, held: Option<&str>, fact: &StoredFact) -> bool {
     if sim::mutated(sim::Mutation::ScopeLeaks) {
         return true;
@@ -302,6 +309,10 @@ impl OneLog {
         if snapshot.is_some() && sim::mutated(sim::Mutation::CacheGap) {
             after += 1;
         }
+        if snapshot.is_none() {
+            let held = scope.clone();
+            after = after.max(self.log.read(move |fold| unseen(fold, &held)).await);
+        }
         let held = scope.clone();
         let (facts, head) = self
             .log
@@ -334,6 +345,7 @@ impl OneLog {
                 let scope = &scope;
                 writing.secure().await?;
                 let mut facts = Vec::new();
+                let after = after.max(unseen(writing.fold(), scope));
                 if after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped) {
                     writing
                         .facts_from(after, |seq, held, fact| {

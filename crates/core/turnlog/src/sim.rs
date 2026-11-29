@@ -51,12 +51,16 @@ pub enum Mutation {
     StoredKeySectionsAccumulate,
     StoredKeyReadsOldSections,
     DeclinedTrialWarms,
+    CompactionSkipsDrop,
+    CompactionDropsRetired,
+    CompactedReadsEmpty,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 thread_local! {
     static FORCED: std::cell::Cell<Option<crate::Format>> = const { std::cell::Cell::new(None) };
     static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COMPACTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -108,12 +112,24 @@ pub fn release_layouts(released: bool) {
     );
 }
 
+pub fn release_compaction(released: bool) {
+    COMPACTING.set(released);
+    assert_eq!(
+        COMPACTING.get(),
+        released,
+        "a seed's thread holds the compaction it released"
+    );
+}
+
 pub(crate) fn released(layout: crate::Layout) -> bool {
     assert!(
         crate::Layout::ALL.contains(&layout),
         "a released layout is registered"
     );
-    RELEASED.get()
+    match layout {
+        crate::Layout::ChildScopes => RELEASED.get(),
+        crate::Layout::Compacted => COMPACTING.get(),
+    }
 }
 
 pub async fn open(

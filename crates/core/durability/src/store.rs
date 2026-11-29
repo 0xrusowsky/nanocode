@@ -105,6 +105,11 @@ pub enum StoreError {
     },
 
     Backend(String),
+
+    Compacted {
+        after: u64,
+        floor: u64,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -151,6 +156,10 @@ impl std::fmt::Display for StoreError {
                 "{component} storage format {stored} is older than this release's format {known}; run its migrate step before serving"
             ),
             Self::Backend(value) => write!(formatter, "durability store failed: {value}"),
+            Self::Compacted { after, floor } => write!(
+                formatter,
+                "the read starts after {after}, but retention discarded everything through {floor}"
+            ),
         }
     }
 }

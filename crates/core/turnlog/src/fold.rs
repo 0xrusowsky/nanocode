@@ -36,11 +36,33 @@ pub struct OpenCall {
     pub turn: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Segment {
     pub first: u64,
     pub last: u64,
     pub row: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub struct Pinned {
+    pub end: u64,
+    pub segment: Segment,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Floor {
+    pub blobs: Vec<Pinned>,
+    pub events: u64,
+    pub facts: u64,
+    pub row: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct Compacted {
+    pub(crate) events: Vec<Segment>,
+    pub(crate) facts: Vec<Segment>,
+    pub(crate) floor: Floor,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -190,6 +212,7 @@ pub struct Retired {
 
 pub const RETIRED_KEY: &str = "$turnlog_retired";
 pub const FOLD_SNAPSHOT_KEY: &str = "$fold_snapshot";
+pub const FLOOR_KEY: &str = "$turnlog_floor";
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -279,6 +302,7 @@ pub struct Fold {
     fact_base: u64,
     fact_row: u64,
     fact_segments: Vec<Segment>,
+    floor: Floor,
     folded_through: u64,
     uncached: BTreeMap<String, u64>,
     warmed: Vec<String>,
@@ -1920,7 +1944,113 @@ impl Fold {
         self.fact_segments
             .iter()
             .copied()
+            .chain(self.floor.blobs.iter().map(|pinned| pinned.segment))
             .find(|segment| segment.first <= seq && seq <= segment.last)
+    }
+
+    #[must_use]
+    pub fn blob_seq(&self, digest: &Digest) -> Option<u64> {
+        let index = self
+            .values
+            .blob(digest)?
+            .index()
+            .checked_sub(self.unsequenced_blobs)?;
+        self.blob_seqs.get(index as usize).copied()
+    }
+
+    #[must_use]
+    pub fn segment_end(&self, segment: Segment) -> u64 {
+        if let Some(pinned) = self
+            .floor
+            .blobs
+            .iter()
+            .find(|pinned| pinned.segment == segment)
+        {
+            return pinned.end;
+        }
+        self.fact_segments
+            .iter()
+            .find(|later| later.row > segment.row)
+            .map_or(self.fact_row, |later| later.row)
+    }
+
+    #[must_use]
+    pub const fn floor(&self) -> &Floor {
+        &self.floor
+    }
+
+    pub fn compacted_states(&self) -> Vec<String> {
+        let mut states = self
+            .state_names
+            .iter()
+            .map(String::as_str)
+            .chain(self.hosts.keys().filter_map(|key| cached_state_of(key)))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        states.sort_unstable();
+        states.dedup();
+        states
+    }
+
+    pub(crate) fn pinned_rows(&self) -> Vec<std::ops::Range<u64>> {
+        let mut rows = self
+            .groups
+            .iter()
+            .map(|(row, (rows, _))| *row..*row + *rows)
+            .chain(
+                self.placed
+                    .iter()
+                    .map(|(row, (rows, _))| *row..*row + *rows),
+            )
+            .chain(
+                self.pages
+                    .values()
+                    .chain(self.root.iter())
+                    .map(|page| page.section())
+                    .map(|section| section.row..section.row + section.rows),
+            )
+            .chain(
+                self.chains
+                    .values()
+                    .map(|keyframe| *keyframe..*keyframe + 1),
+            )
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|range| range.start);
+        rows
+    }
+
+    pub(crate) fn compact(&mut self, floor: Floor) -> Compacted {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionDropsRetired) {
+            self.retired.clear();
+        }
+        let events = self
+            .segments
+            .iter()
+            .take_while(|segment| segment.last <= floor.events)
+            .count();
+        let facts = self
+            .fact_segments
+            .iter()
+            .take_while(|segment| segment.last <= floor.facts)
+            .count();
+        Compacted {
+            events: self.segments.drain(..events).collect(),
+            facts: self.fact_segments.drain(..facts).collect(),
+            floor: std::mem::replace(&mut self.floor, floor),
+        }
+    }
+
+    pub(crate) fn uncompact(&mut self, compacted: Compacted) {
+        let Compacted {
+            mut events,
+            mut facts,
+            floor,
+        } = compacted;
+        events.append(&mut self.segments);
+        self.segments = events;
+        facts.append(&mut self.fact_segments);
+        self.fact_segments = facts;
+        self.floor = floor;
     }
 
     #[must_use]
@@ -2973,6 +3103,23 @@ impl Fold {
                     self.holds.insert(key.clone(), hold.clone());
                 }
             }
+            Record::Host { key, value } if key == FLOOR_KEY => {
+                let floor: Floor = serde_json::from_str(value.get())
+                    .map_err(|error| invalid(format!("turn log floor does not decode: {error}")))?;
+                if !self.facts.is_empty()
+                    || !self.fact_segments.is_empty()
+                    || !self.segments.is_empty()
+                    || floor.facts < self.fact_base
+                {
+                    return Err(invalid(format!(
+                        "turn log floor at fact {} follows sealed fact {}",
+                        floor.facts, self.fact_base
+                    )));
+                }
+                self.fact_base = floor.facts;
+                self.folded_through = self.folded_through.max(floor.facts);
+                self.floor = floor;
+            }
             Record::Host { key, value } if key == RETIRED_KEY => {
                 self.retired_from(value)?;
                 let gone: BTreeSet<String> = self
@@ -3223,6 +3370,13 @@ impl Fold {
         owned: bool,
         mut take: impl FnMut(Record) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
+        if self.floor != Floor::default() {
+            take(Record::Host {
+                key: FLOOR_KEY.to_owned(),
+                value: serde_json::value::to_raw_value(&self.floor)
+                    .map_err(|error| invalid(format!("turn log floor does not encode: {error}")))?,
+            })?;
+        }
         for segment in self.segments.iter().copied().chain(self.sealed(keep)) {
             take(Record::Segment {
                 first: segment.first,
@@ -3436,7 +3590,10 @@ impl Fold {
 
 #[must_use]
 pub fn internal_host(key: &str) -> bool {
-    key == RETIRED_KEY || key == FOLD_SNAPSHOT_KEY || cached_state_of(key).is_some()
+    key == RETIRED_KEY
+        || key == FLOOR_KEY
+        || key == FOLD_SNAPSHOT_KEY
+        || cached_state_of(key).is_some()
 }
 
 #[must_use]

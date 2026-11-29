@@ -25,8 +25,9 @@ pub use effect::{EffectClass, Effects};
 #[cfg(not(target_family = "wasm"))]
 pub use file::{FileLog, FileOptions};
 pub use fold::{
-    CachedAt, CachedFold, Checkpoint, Event, FOLD_SNAPSHOT_KEY, Fold, OpenCall, Phase, RETIRED_KEY,
-    Recovered, Retired, Retry, Segment, Turn, cache_key, input_digest, internal_host, tag,
+    CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY, FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall,
+    Phase, Pinned, RETIRED_KEY, Recovered, Retired, Retry, Segment, Turn, cache_key, input_digest,
+    internal_host, tag,
 };
 pub use formats::{Encoder, Format, FormatError, Formats, Release, Stamp};
 pub use hold::{Answer, Answered, HeldCall, Hold, HoldError, Resumption};
