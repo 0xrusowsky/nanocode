@@ -184,6 +184,7 @@ const SCAN: Dialects = [
     "SELECT CAST(seq AS TEXT), body FROM nanocode_log WHERE scope = ?1 AND seq >= CAST(?2 AS INTEGER) AND seq < CAST(?3 AS INTEGER) ORDER BY seq",
     "SELECT CAST(seq AS TEXT), CASE WHEN data IS NULL THEN body ELSE body || rtrim(translate(encode(data, 'base64'), chr(10), ''), '=') END FROM nanocode_log WHERE scope = $1::text AND seq >= CAST($2::text AS BIGINT) AND seq < CAST($3::text AS BIGINT) ORDER BY nanocode_log.seq",
 ];
+const RANGES: &str = "SELECT CAST(seq AS TEXT), CASE WHEN data IS NULL THEN body ELSE body || rtrim(translate(encode(data, 'base64'), chr(10), ''), '=') END FROM nanocode_log WHERE scope = $1::text AND seq = ANY(ARRAY(SELECT generate_series(r.lo, LEAST(r.hi, (SELECT max(seq) + 1 FROM nanocode_log WHERE scope = $1::text)) - 1) FROM unnest(CAST($2::text AS BIGINT[]), CAST($3::text AS BIGINT[])) AS r(lo, hi))) ORDER BY seq";
 const APPEND: Dialects = [
     "INSERT INTO nanocode_log (scope, seq, body) VALUES (?1, CAST(?2 AS INTEGER), ?3)",
     "INSERT INTO nanocode_log (scope, seq, body) VALUES ($1::text, CAST($2::text AS BIGINT), $3::text) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)",
@@ -377,6 +378,47 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         Err(StoreError::Fenced)
     }
 
+    async fn ranged(
+        &self,
+        scope: &str,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<ScopeRows>, StoreError> {
+        let list = |bound: fn(&Range<u64>) -> u64| {
+            let bounds = ranges
+                .iter()
+                .map(|range| bound(range).to_string())
+                .collect::<Vec<_>>();
+            format!("{{{}}}", bounds.join(","))
+        };
+        let (from, to) = (list(|range| range.start), list(|range| range.end));
+        let statements = [SqlStatement {
+            sql: RANGES,
+            params: vec![scope, &from, &to],
+        }];
+        let answered = self
+            .host
+            .run(SqlAccess::Read, "turn_log_ranges", &statements)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("range scan returned no result"))?;
+        let mut rows: Vec<ScopeRows> = vec![Vec::new(); ranges.len()];
+        for cells in answered {
+            let (seq, body) = row(cells)?;
+            let mut held = false;
+            for (range, found) in ranges.iter().zip(rows.iter_mut()) {
+                if range.contains(&seq) {
+                    found.push((seq, body.clone()));
+                    held = true;
+                }
+            }
+            if !held {
+                return Err(invalid(format!("row {seq} is in none of the ranges read")));
+            }
+        }
+        Ok(rows)
+    }
+
     async fn scanned(
         &self,
         scope: &str,
@@ -529,6 +571,9 @@ impl<H: Sql + Send + Sync + ?Sized> LogHost for SqlLog<H> {
                 return Ok(Vec::new());
             }
             self.prepare().await?;
+            if self.binary() && !crate::sim::mutated(crate::sim::Mutation::RangesPerStatement) {
+                return self.ranged(scope, ranges).await;
+            }
             let bounds: Vec<(String, String)> = ranges
                 .iter()
                 .map(|range| (range.start.to_string(), range.end.to_string()))

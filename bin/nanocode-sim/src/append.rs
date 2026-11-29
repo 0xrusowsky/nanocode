@@ -36,12 +36,14 @@ const AFTER_RETRY_PPM: u64 = 300_000;
 const READ_BACK_CALLS: u8 = 1;
 const RETRY_CALLS: u8 = 2;
 const SNAPSHOT_RATIO_NEVER: usize = u32::MAX as usize;
+const RANGE_CUTS: Range<u64> = 2..9;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 const LOG_INSERT: &str = "INSERT INTO nanocode_log (scope, seq, body";
 const LOG_INSERT_DATA: &str = "INSERT INTO nanocode_log (scope, seq, body, data)";
 const ON_CONFLICT: &str = "ON CONFLICT (scope, seq) DO NOTHING";
 const INSERTED_GUARD: &str = "SELECT CAST(concat(";
 const ROWS_READ: &str = "SELECT CAST(seq AS TEXT)";
+const RANGES_READ: &str = "AND seq = ANY(ARRAY(SELECT generate_series(";
 const SCAN_BOUND: &str = "seq < CAST($3";
 const LOAD_SNAPSHOT: &str = "COALESCE(";
 const ARCHIVE_PLAIN: &str = "UPDATE nanocode_log SET body = $3::text, data = NULL";
@@ -66,10 +68,11 @@ pub enum AppendMutation {
     QueuedUntyped,
     QueueDepthUncounted,
     SettleReloadsLog,
+    RangesPerStatement,
 }
 
 impl AppendMutation {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::None,
         Self::RetrySkipsReadBack,
         Self::ConflictSkipsReadBack,
@@ -81,6 +84,7 @@ impl AppendMutation {
         Self::QueuedUntyped,
         Self::QueueDepthUncounted,
         Self::SettleReloadsLog,
+        Self::RangesPerStatement,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -102,6 +106,7 @@ impl AppendMutation {
             Self::QueuedUntyped => "queued_untyped",
             Self::QueueDepthUncounted => "queue_depth_uncounted",
             Self::SettleReloadsLog => "settle_reloads_log",
+            Self::RangesPerStatement => "ranges_per_statement",
         }
     }
 
@@ -126,6 +131,7 @@ impl AppendMutation {
             Self::QueuedUntyped => Rule::QueuedUntyped,
             Self::QueueDepthUncounted => Rule::QueueDepthUncounted,
             Self::SettleReloadsLog => Rule::SettleReloadsLog,
+            Self::RangesPerStatement => Rule::RangesPerStatement,
         }
     }
 }
@@ -144,6 +150,7 @@ pub struct AppendStats {
     pub refused_conflicts: u64,
     pub abandoned_in_flight: u64,
     pub multi_row_appends: u64,
+    pub ranged_reads: u64,
     pub grouped_appends: u64,
     pub queued_refusals: u64,
     pub settles: u64,
@@ -164,6 +171,7 @@ impl AppendStats {
         self.refused_conflicts += other.refused_conflicts;
         self.abandoned_in_flight += other.abandoned_in_flight;
         self.multi_row_appends += other.multi_row_appends;
+        self.ranged_reads += other.ranged_reads;
         self.grouped_appends += other.grouped_appends;
         self.queued_refusals += other.queued_refusals;
         self.settles += other.settles;
@@ -212,6 +220,7 @@ struct Database {
     duplicates: u64,
     conflicts: u64,
     loads: u64,
+    reads: u64,
     scanned: Option<Scanned>,
 }
 
@@ -317,6 +326,29 @@ impl Database {
             return Err(unknown());
         }
         let scope = param(statement, 0);
+        if statement.sql.contains(RANGES_READ) {
+            let bounds = |at: usize| {
+                param(statement, at)
+                    .trim_matches(|c| c == '{' || c == '}')
+                    .split(',')
+                    .map(number)
+                    .collect::<Vec<_>>()
+            };
+            let wanted = bounds(1).into_iter().zip(bounds(2)).collect::<Vec<_>>();
+            let rows = scope_rows(&self.rows, scope, 0, u64::MAX)
+                .into_iter()
+                .filter(|cells| {
+                    let seq = cells[0].as_deref().map_or(0, number);
+                    wanted.iter().any(|(from, to)| (*from..*to).contains(&seq))
+                })
+                .collect::<Vec<_>>();
+            if let Some(scanned) = &mut self.scanned {
+                let from = wanted.iter().map(|(from, _)| *from).min().unwrap_or(0);
+                scanned.from = scanned.from.min(from);
+                scanned.rows += rows.len() as u64;
+            }
+            return Ok(rows);
+        }
         if statement.sql.contains(SCAN_BOUND) {
             let (from, to) = (number(param(statement, 1)), number(param(statement, 2)));
             let rows = scope_rows(&self.rows, scope, from, to);
@@ -418,6 +450,7 @@ impl Database {
             .iter()
             .all(|statement| statement.sql.starts_with(ROWS_READ))
         {
+            self.reads += statements.len() as u64;
             return statements
                 .iter()
                 .map(|statement| self.read(statement))
@@ -951,6 +984,73 @@ impl World {
     }
 }
 
+impl World {
+    async fn ranged(&mut self, rng: &mut Rng) -> Result<(), String> {
+        let Some(scope) = self.model.database.read(|database| {
+            database
+                .rows
+                .keys()
+                .next_back()
+                .map(|(scope, _)| scope.clone())
+        }) else {
+            return Ok(());
+        };
+        self.faults(&VecDeque::new());
+        let end = self.next_seq(&scope);
+        let mut cuts = (0..rng.range(RANGE_CUTS.start, RANGE_CUTS.end))
+            .map(|_| rng.below(end + 1))
+            .collect::<Vec<_>>();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let ranges = cuts
+            .chunks_exact(2)
+            .map(|pair| pair[0]..pair[1])
+            .collect::<Vec<_>>();
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let before = self.model.database.read(|database| database.reads);
+        let answered = self
+            .host
+            .scan_ranges(&scope, &ranges)
+            .await
+            .map_err(|error| format!("a read of {} ranges of {scope}: {error}", ranges.len()))?;
+        let statements = self.model.database.read(|database| database.reads) - before;
+        if statements != 1 {
+            return Err(format!(
+                "a read of {} ranges of {scope} took {statements} statements",
+                ranges.len()
+            ));
+        }
+        if answered.len() != ranges.len() {
+            return Err(format!(
+                "a read of {} ranges of {scope} answered {}",
+                ranges.len(),
+                answered.len()
+            ));
+        }
+        let stored = self.stored(&scope);
+        for (range, rows) in ranges.iter().zip(&answered) {
+            let expected = stored
+                .iter()
+                .filter(|(seq, _)| range.contains(seq))
+                .cloned()
+                .collect::<Vec<_>>();
+            if *rows != expected {
+                return Err(format!(
+                    "the read of rows {}..{} of {scope} answered {} rows, not its {}",
+                    range.start,
+                    range.end,
+                    rows.len(),
+                    expected.len()
+                ));
+            }
+        }
+        self.stats.ranged_reads += 1;
+        Ok(())
+    }
+}
+
 struct Outcome {
     digest: u64,
     wrong: Option<String>,
@@ -982,7 +1082,10 @@ async fn world(
     let wrong = match world.lost_answers(rng).await {
         Ok(()) => match world.abandoned_in_flight(rng).await {
             Ok(()) => match world.conflicting(rng).await {
-                Ok(()) => world.queue(clock, rng).await.err(),
+                Ok(()) => match world.queue(clock, rng).await {
+                    Ok(()) => world.ranged(rng).await.err(),
+                    Err(wrong) => Some(wrong),
+                },
                 Err(wrong) => Some(wrong),
             },
             Err(wrong) => Some(wrong),
