@@ -40,6 +40,7 @@ mod formats;
 mod gcunwind;
 mod gitremote;
 mod handauto;
+mod handover;
 mod handrouter;
 mod hands;
 mod heldawait;

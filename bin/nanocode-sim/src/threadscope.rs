@@ -266,6 +266,12 @@ pub struct ThreadScopeStats {
     pub stamps_uncertain: u64,
     pub stamps_dropped: u64,
     pub stamps_fenced: u64,
+    pub handover_turns: u64,
+    pub handover_overlaps: u64,
+    pub handover_shared: u64,
+    pub handover_queued: u64,
+    pub handover_crashes: u64,
+    pub handover_acked: u64,
 }
 
 impl ThreadScopeStats {
@@ -342,6 +348,12 @@ impl ThreadScopeStats {
         self.stamps_uncertain += other.stamps_uncertain;
         self.stamps_dropped += other.stamps_dropped;
         self.stamps_fenced += other.stamps_fenced;
+        self.handover_turns += other.handover_turns;
+        self.handover_overlaps += other.handover_overlaps;
+        self.handover_shared += other.handover_shared;
+        self.handover_queued += other.handover_queued;
+        self.handover_crashes += other.handover_crashes;
+        self.handover_acked += other.handover_acked;
     }
 }
 
@@ -2133,6 +2145,14 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>) -> Outcom
         crate::threadopens::run(&mut rng, &opens);
         opens.net.nodes.set(Vec::new());
         if let Some(wrong) = opens.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
+    if world.wrong.read(Option::is_none) {
+        let handover = self::world(&mut rng, time);
+        crate::handover::run(&mut rng, &handover, &mut stats);
+        handover.net.nodes.set(Vec::new());
+        if let Some(wrong) = handover.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
     }

@@ -377,7 +377,7 @@ impl OneLogOver {
         {
             let mut reopened = old.adopting(old.adopting);
             reopened.log =
-                legacy::writer(&self.logs, &self.thread, &self.policy, &self.effects).await?;
+                legacy::cold(&self.logs, &self.thread, &self.policy, &self.effects).await?;
             return Ok(Serving::Legacy(Arc::new(reopened)));
         }
         if self.serves(&serving) {
@@ -388,6 +388,7 @@ impl OneLogOver {
 
     fn serves(&self, serving: &Serving) -> bool {
         match (serving, self.logs.path(&self.thread)) {
+            (Serving::Legacy(old), _) if old.log.superseded() => false,
             (Serving::Legacy(old), ThreadPath::Legacy) => !old.adopting,
             (Serving::Resident(bound), ThreadPath::Resident) => self
                 .binding
@@ -404,6 +405,13 @@ impl OneLogOver {
 
     async fn switched(&self) -> Result<Serving, StoreError> {
         let serving = self.current();
+        if let Serving::Legacy(old) = &serving
+            && old.log.superseded()
+        {
+            let renewed = self.old(old.resident.as_ref()).await?;
+            let fresh = Serving::Legacy(Arc::new(renewed.adopting(old.adopting)));
+            return Ok(self.settled(&serving, fresh));
+        }
         let path = self.logs.path(&self.thread);
         let flipped = match &serving {
             Serving::Legacy(old) if old.adopting => path == ThreadPath::Legacy,
@@ -590,6 +598,9 @@ impl OneLogOver {
                 command(self.fresh().await.map_err(E::of)?).await
             }
             Err(error) if error.lost() && !sim::mutated(sim::Mutation::LostUnretried) => {
+                if let Serving::Legacy(old) = &serving {
+                    old.log.supersede();
+                }
                 let serving = self.again(&serving).await.map_err(E::of)?;
                 command(serving).await
             }

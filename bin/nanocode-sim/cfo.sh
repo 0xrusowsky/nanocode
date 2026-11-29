@@ -606,6 +606,9 @@ default_table='
 1 canary_thread_scope_first_turn_restores_history canary:16 --scenario thread_scope --mutation first_turn_restores_history
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
+1 canary_thread_scope_second_claim_cold canary:16 --scenario thread_scope --mutation second_claim_cold
+1 thread_scope_pinned_handover pass --scenario thread_scope --seed 0
+1 thread_scope_pinned_handover_queued pass --scenario thread_scope --seed 17
 4 flips pass:1024 --scenario flips
 1 flips_twice pass --scenario flips --twice
 1 canary_flips_flip_off_unreadable canary:16 --scenario flips --mutation flip_off_unreadable

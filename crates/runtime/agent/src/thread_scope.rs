@@ -20,7 +20,7 @@ use crate::{
             Fact, Input, InputKind, Marker, OwnedFact, StoredFact, TurnStatus, Value as Stored,
         },
     },
-    one_log::{Finished, Lifecycle, fact_outcome, logged, outcome, raw, record_of},
+    one_log::{Finished, Handles, Lifecycle, fact_outcome, logged, outcome, raw, record_of},
     session_log::{
         LogEntry, LogPage, LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
         submission_digest,
@@ -818,6 +818,7 @@ pub struct ThreadLogs {
     policy: ThreadPolicy,
     fold: Arc<ThreadFold>,
     paths: Option<Arc<dyn ThreadPaths>>,
+    handles: Arc<Handles>,
 }
 
 impl ThreadLogs {
@@ -836,6 +837,7 @@ impl ThreadLogs {
             fold,
             paths: None,
             scopes,
+            handles: Arc::default(),
         }
     }
 
@@ -868,6 +870,10 @@ impl ThreadLogs {
     #[must_use]
     pub const fn scopes(&self) -> &Scopes<ThreadFold> {
         &self.scopes
+    }
+
+    pub(crate) const fn handles(&self) -> &Arc<Handles> {
+        &self.handles
     }
 
     pub async fn get(&self, thread: &str) -> Result<ThreadLog, ScopeError> {

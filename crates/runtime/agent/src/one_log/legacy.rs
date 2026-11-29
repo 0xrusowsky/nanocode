@@ -17,6 +17,32 @@ pub(crate) async fn writer(
 ) -> Result<Arc<OneLog>, StoreError> {
     let mut policy = policy.clone();
     policy.effects = effects.read(Clone::clone);
+    let host = logs.scopes().legacy();
+    let within = policy.host_call_bound.or_else(|| host.call_bound());
+    let declared = policy.effects.clone();
+    let log = logs
+        .handles()
+        .writer(thread, within, || {
+            opening(Arc::clone(&host), thread, policy.clone(), false)
+        })
+        .await?;
+    log.effects
+        .update(|effects| *effects = effects.clone().merged(declared.clone()));
+    assert!(
+        log.scope() == thread,
+        "a thread's writer writes the thread's own scope"
+    );
+    Ok(log)
+}
+
+pub(crate) async fn cold(
+    logs: &ThreadLogs,
+    thread: &str,
+    policy: &Policy,
+    effects: &Atom<Effects>,
+) -> Result<Arc<OneLog>, StoreError> {
+    let mut policy = policy.clone();
+    policy.effects = effects.read(Clone::clone);
     opening(logs.scopes().legacy(), thread, policy, false).await
 }
 

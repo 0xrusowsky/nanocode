@@ -7,7 +7,7 @@ use std::{
 };
 
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Slot};
 use nanocode_tool_host::{
     ToolInput, ToolOutput,
     code_mode::{
@@ -49,6 +49,7 @@ use crate::{
 mod children;
 mod export;
 mod facts;
+mod handles;
 mod import;
 pub(crate) mod legacy;
 mod over;
@@ -59,6 +60,7 @@ pub use children::{ChildScope, child_scope};
 pub use export::Exported;
 pub use facts::sim as facts_sim;
 pub(crate) use facts::{Owners, Scope as FactScope, UNKNOWN_OUTCOME, in_scope, unknown_outcome};
+pub(crate) use handles::Handles;
 pub use import::{Imported, sim as import_sim};
 pub use over::{OneLogOver, ServedStore};
 pub use wakes::{Fire, Heard, WakeError};
@@ -113,9 +115,11 @@ pub struct OneLog {
     owed: Atom<bool>,
     owners: Atom<nanocode_sync::Map<String, OwnerToken>>,
     recovering: Atom<BTreeSet<String>>,
+    registered: Slot<handles::Registration>,
     remembered: Atom<BTreeMap<(String, bool), Arc<crate::durability::facts::Snapshot>>>,
     resolved: Atom<BTreeSet<String>>,
     restarts: u64,
+    superseded: Arc<AtomicBool>,
     this: Weak<Self>,
     unsaved: Atom<BTreeMap<(String, u64), u64>>,
     wake_index: Atom<Option<Arc<dyn WakeRider>>>,
@@ -521,6 +525,12 @@ pub(crate) fn encoded(recording: &Recording<'_>) -> Result<Encoded, String> {
     Ok(encoded)
 }
 
+fn refuses(handed: &AtomicBool, superseded: &AtomicBool) -> bool {
+    let handed = handed.load(Ordering::Acquire)
+        && !thread_scope_sim::mutated(thread_scope_sim::Mutation::HandedOverWrites);
+    handed || superseded.load(Ordering::Acquire)
+}
+
 fn upgraded(this: &Weak<OneLog>) -> Arc<OneLog> {
     this.upgrade()
         .expect("a turn log's writer runs a job only while a caller holds its log")
@@ -584,10 +594,12 @@ impl OneLog {
             owed: Atom::new(false),
             owners: Atom::default(),
             recovering: Atom::new(recovering),
+            registered: Slot::default(),
             remembered: Atom::default(),
             resolved: Atom::default(),
             restarts: policy.restarts,
             retired_max: policy.retired_max,
+            superseded: Arc::new(AtomicBool::new(false)),
             this: Weak::clone(this),
             unsaved: Atom::default(),
             wake_index: Atom::new(None),
@@ -681,6 +693,9 @@ impl OneLog {
     }
 
     pub async fn reclaim(&self) -> Result<(), StoreError> {
+        if self.superseded() {
+            return Err(StoreError::Fenced);
+        }
         self.log.reclaim().await
     }
 
@@ -732,10 +747,9 @@ impl OneLog {
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
     {
         let handed = Arc::clone(&self.handed);
+        let superseded = Arc::clone(&self.superseded);
         self.log.write_within(move |writing| {
-            if handed.load(Ordering::Acquire)
-                && !thread_scope_sim::mutated(thread_scope_sim::Mutation::HandedOverWrites)
-            {
+            if refuses(&handed, &superseded) {
                 let refused: StoreFuture<'_, Result<R, E>> =
                     Box::pin(std::future::ready(Err(E::from(StoreError::Fenced))));
                 return refused;
@@ -751,10 +765,9 @@ impl OneLog {
         J: for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, Result<R, E>> + Send + 'static,
     {
         let handed = Arc::clone(&self.handed);
+        let superseded = Arc::clone(&self.superseded);
         self.log.append_within(move |writing| {
-            if handed.load(Ordering::Acquire)
-                && !thread_scope_sim::mutated(thread_scope_sim::Mutation::HandedOverWrites)
-            {
+            if refuses(&handed, &superseded) {
                 let refused: StoreFuture<'_, Result<R, E>> =
                     Box::pin(std::future::ready(Err(E::from(StoreError::Fenced))));
                 return refused;
@@ -765,6 +778,19 @@ impl OneLog {
 
     pub(crate) fn handed(&self) -> bool {
         self.handed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn supersede(&self) {
+        self.superseded.store(true, Ordering::Release);
+        assert!(self.superseded(), "a superseded writer stays superseded");
+    }
+
+    pub(crate) fn superseded(&self) -> bool {
+        self.superseded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn serves(&self) -> bool {
+        !self.handed() && !self.superseded()
     }
 
     pub(crate) fn owner_tokens(&self) -> Vec<(String, OwnerToken)> {

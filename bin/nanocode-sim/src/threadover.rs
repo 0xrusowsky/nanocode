@@ -51,8 +51,8 @@ fn foreign(world: &World, node: &crate::threadscope::Node, at: u64) -> Option<()
 }
 
 const STATE: &str = "over-state";
-const SESSION: &str = "over-session";
-const TOOL: &str = "over-deploy";
+pub(crate) const SESSION: &str = "over-session";
+pub(crate) const TOOL: &str = "over-deploy";
 
 fn store_crossed(world: &World, node: &crate::threadscope::Node, mut store: ThreadStore, at: u64) {
     store.settle_durably();
@@ -89,7 +89,7 @@ fn store_crossed(world: &World, node: &crate::threadscope::Node, mut store: Thre
     }
 }
 
-fn update(cell: u64) -> CellJournalUpdate {
+pub(crate) fn update(cell: u64) -> CellJournalUpdate {
     let call = JournaledCall {
         id: 0,
         call_id: format!("over-call{cell}"),

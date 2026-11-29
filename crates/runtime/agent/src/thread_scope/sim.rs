@@ -53,10 +53,11 @@ pub enum Mutation {
     ChildSnapshotsEveryRow,
     FacadeOnlyChildScope,
     CellReopenReadsHistory,
+    SecondClaimCold,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -90,6 +91,7 @@ impl Mutation {
         Self::AdoptionReadsHistory,
         Self::ChildSnapshotsEveryRow,
         Self::CellReopenReadsHistory,
+        Self::SecondClaimCold,
     ];
 
     #[must_use]
@@ -143,6 +145,7 @@ impl Mutation {
             Self::MixedChildRouted => "mixed_child_routed",
             Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::CellReopenReadsHistory => "cell_reopen_reads_history",
+            Self::SecondClaimCold => "second_claim_cold",
         }
     }
 
@@ -170,6 +173,11 @@ pub async fn record_child(
 
 pub async fn held(log: &crate::one_log::OneLog, held: std::time::Duration) {
     crate::one_log::legacy::held(log, held).await;
+}
+
+#[must_use]
+pub fn serves(log: &crate::one_log::OneLog) -> bool {
+    log.serves()
 }
 
 pub(crate) fn claim_landed(sealed: bool) {
