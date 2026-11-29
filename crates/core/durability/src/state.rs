@@ -29,11 +29,15 @@ const STEER_FIRST_RELEASE: &str = "build-a0221eb";
 
 const INDEX_FIRST_RELEASE: &str = "build-b9cf33f";
 
+const STEER_INDEX_FIRST_RELEASE: &str = "build-4de86a6";
+
+const DEFAULT_STATE_FORMAT: u8 = INDEX_STATE_FORMAT;
+
 const STATE_RELEASES: [(u8, Option<&str>); 4] = [
     (RECEIPT_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
     (STEER_STATE_FORMAT, Some(STEER_FIRST_RELEASE)),
     (INDEX_STATE_FORMAT, Some(INDEX_FIRST_RELEASE)),
-    (STEER_INDEX_STATE_FORMAT, None),
+    (STEER_INDEX_STATE_FORMAT, Some(STEER_INDEX_FIRST_RELEASE)),
 ];
 
 const RECEIPT_PAGE: usize = 16;
@@ -854,17 +858,15 @@ impl JournalState {
         {
             return Self::NEWEST_FORMAT;
         }
-        let writable = STATE_RELEASES
+        let released = STATE_RELEASES
             .iter()
-            .rev()
-            .find(|(_, release)| release.is_some())
-            .map(|(format, _)| *format)
-            .expect("a registered state format has a release that reads it");
+            .any(|(format, release)| *format == DEFAULT_STATE_FORMAT && release.is_some());
+        assert!(released, "a release reads the default state format");
         assert!(
-            writable <= Self::NEWEST_FORMAT,
-            "the writable format is registered"
+            DEFAULT_STATE_FORMAT <= Self::NEWEST_FORMAT,
+            "the default state format is registered"
         );
-        writable
+        DEFAULT_STATE_FORMAT
     }
 
     pub fn write_format(&mut self, format: u8) -> Result<()> {
@@ -876,7 +878,7 @@ impl JournalState {
         let writable = Self::writable_format();
         if format > writable {
             return Err(Error::InvalidState(format!(
-                "state format {format} is newer than format {writable}, the newest the previous release reads"
+                "state format {format} is newer than the default state format {writable}, which formats.txt records as deployed"
             )));
         }
         self.inline_steers = format < STEER_STATE_FORMAT;

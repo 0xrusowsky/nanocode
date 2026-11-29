@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use nanocode_digest::blake3;
 use nanocode_durability_core::{EncodedPayload, JournalState, Transition};
@@ -17,7 +17,26 @@ const DURABILITY_STATE: &str = "durability_state";
 const WRITTEN: &str = "written";
 const UNWRITTEN: &str = "unwritten";
 const PROBE: &str = "probe";
-const RULE: &str = "a writer writes only what the previous release reads (docs/CONCURRENCY.md rule 11): ship the reader first, then name its release here";
+const READ: &str = "read";
+const DEPLOYED: &str = "deployed";
+const COMMENT: char = '#';
+const DATE_SHAPE: &str = "dddd-dd-dd";
+const RULE: &str = "a writer writes only what the previous release reads (docs/CONCURRENCY.md rule 11): ship the reader first, then record 'read <tag>' on its line";
+const DEPLOY_RULE: &str = "every downstream consumer in the downstream list (NANOCODE_DOWNSTREAM) must run a reader build in production, confirmed by its deployed version, and run it 24 h clean under its own rollout rule; then add 'deployed <YYYY-MM-DD>' after 'read <tag>' on its line (scripts/check --downstream reports which consumers run a reader build)";
+const HEADER: &str = "\
+# Each format line reads '<family> <version> <state>' (a row format line has no family and ends with
+# its encoder digest). A format moves through three states, in order:
+#   unreleased                         no released build reads it
+#   read <tag>                         released build <tag> is the first that reads it
+#   read <tag> deployed <YYYY-MM-DD>   every downstream consumer in the downstream list
+#                                      (NANOCODE_DOWNSTREAM) runs a reader build in production,
+#                                      confirmed by its deployed version, and has run it 24 h clean
+#                                      under its own rollout rule; the date is when the last window ended
+# Only then may a format become a default: name the reader builds, flip the default in code and
+# record it on its default line, then cut a release. --tidy refuses a default whose line is not
+# deployed. nanocode-sim --formats-corpus rewrites this file and keeps each deployed date; add the
+# date by hand once scripts/check --downstream shows every consumer on a reader build.
+";
 pub const DIGEST_NAME_CHARS: usize = 12;
 
 struct Declared {
@@ -70,10 +89,14 @@ fn digest_of(root: &Path, sources: &[&str]) -> std::io::Result<String> {
     Ok(blake3(&bytes).to_hex().as_str().to_owned())
 }
 
-const fn release_name(release: Release) -> &'static str {
+fn state(release: Option<&str>) -> String {
+    release.map_or_else(|| UNRELEASED.to_owned(), |tag| format!("{READ} {tag}"))
+}
+
+const fn release_name(release: Release) -> Option<&'static str> {
     match release {
-        Release::First(name) => name,
-        Release::Unreleased => UNRELEASED,
+        Release::First(name) => Some(name),
+        Release::Unreleased => None,
     }
 }
 
@@ -137,7 +160,7 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
         let line = format!(
             "{} {} {}\n",
             format.version(),
-            release_name(release),
+            state(release_name(release)),
             digest(root, format)?
         );
         text.push_str(&line);
@@ -146,20 +169,21 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
         let line = format!(
             "{} {} {}\n",
             layout.name(),
-            release_name(release),
+            state(release_name(release)),
             digest_of(root, &[LAYOUTS])?
         );
         text.push_str(&line);
     }
     for (format, release) in JournalState::state_formats() {
-        text.push_str(&format!(
-            "{DURABILITY_STATE} {format} {}\n",
-            release.unwrap_or(UNRELEASED)
-        ));
+        text.push_str(&format!("{DURABILITY_STATE} {format} {}\n", state(release)));
     }
     for format in &DECLARED {
         for (value, release) in format.released {
-            text.push_str(&format!("{} {value} {release}\n", format.name));
+            text.push_str(&format!(
+                "{} {value} {}\n",
+                format.name,
+                state(Some(release))
+            ));
         }
     }
     Ok(())
@@ -190,35 +214,106 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn lines(root: &Path) -> std::io::Result<String> {
-    let mut text = String::new();
+fn generated(root: &Path) -> std::io::Result<String> {
+    let mut text = HEADER.to_owned();
     readers(root, &mut text)?;
     defaults(root, &mut text)?;
     assert!(text.ends_with('\n'), "every format line ends");
     Ok(text)
 }
 
-fn reads(lines: &str, family: &str, value: &str) -> bool {
-    let reader = |line: &str| -> Option<bool> {
+fn undeployed(line: &str) -> (String, Option<&str>) {
+    let words: Vec<&str> = line.split(' ').collect();
+    let Some(at) = words.iter().position(|word| *word == DEPLOYED) else {
+        return (line.to_owned(), None);
+    };
+    let date = words.get(at + 1).copied();
+    let kept: Vec<&str> = words
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != at && *index != at + 1)
+        .map(|(_, word)| *word)
+        .collect();
+    (kept.join(" "), date)
+}
+
+fn deployments(recorded: &str) -> BTreeMap<String, String> {
+    recorded
+        .lines()
+        .filter(|line| !line.starts_with(COMMENT) && !line.starts_with(DEFAULT))
+        .filter_map(|line| {
+            let (key, date) = undeployed(line);
+            Some((key, date?.to_owned()))
+        })
+        .collect()
+}
+
+fn with_deployments(generated: &str, deployed: &BTreeMap<String, String>) -> String {
+    let mut text = String::with_capacity(generated.len());
+    for line in generated.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let read = words.iter().position(|word| *word == READ);
+        match (deployed.get(line), read) {
+            (Some(date), Some(at)) if at + 1 < words.len() => {
+                let mut placed = words[..at + 2].to_vec();
+                placed.extend([DEPLOYED, date.as_str()]);
+                placed.extend(&words[at + 2..]);
+                text.push_str(&placed.join(" "));
+            }
+            _ => text.push_str(line),
+        }
+        text.push('\n');
+    }
+    text
+}
+
+pub fn lines(root: &Path) -> std::io::Result<String> {
+    let recorded = std::fs::read_to_string(root.join(FORMATS)).unwrap_or_default();
+    Ok(with_deployments(&generated(root)?, &deployments(&recorded)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Deployed,
+    Read,
+}
+
+enum Stage<'a> {
+    Unreleased,
+    Read(&'a str),
+    Deployed,
+}
+
+fn stage(line: &str) -> Option<Stage<'_>> {
+    let words: Vec<&str> = line.split(' ').collect();
+    if words.contains(&UNRELEASED) {
+        return Some(Stage::Unreleased);
+    }
+    let at = words.iter().position(|word| *word == READ)?;
+    let tag = words.get(at + 1)?;
+    if words.get(at + 2) == Some(&DEPLOYED) {
+        return Some(Stage::Deployed);
+    }
+    Some(Stage::Read(tag))
+}
+
+fn reader<'a>(lines: &'a str, family: &str, value: &str) -> Option<Stage<'a>> {
+    let named = |line: &&str| -> bool {
         let mut words = line.split(' ');
         match family {
-            ROW_FORMAT => (words.next()? == value).then(|| words.next() != Some(UNRELEASED)),
-            _ if value == UNWRITTEN => Some(true),
-            _ if value == WRITTEN => {
-                (words.next()? == family).then(|| words.next() != Some(UNRELEASED))
-            }
-            _ => (words.next()? == family && words.next()? == value)
-                .then(|| words.next() != Some(UNRELEASED)),
+            ROW_FORMAT => words.next() == Some(value),
+            _ if value == WRITTEN => words.next() == Some(family),
+            _ => words.next() == Some(family) && words.next() == Some(value),
         }
     };
     lines
         .lines()
-        .filter(|line| !line.starts_with(DEFAULT))
-        .filter_map(reader)
-        .any(|released| released)
+        .filter(|line| !line.starts_with(DEFAULT) && !line.starts_with(COMMENT))
+        .find(named)
+        .and_then(stage)
 }
 
-fn unreleased_defaults(lines: &str) -> Vec<String> {
+pub fn gate(lines: &str, gate: Gate) -> Vec<String> {
     let layouts: Vec<&str> = Layout::ALL.iter().map(|layout| layout.name()).collect();
     let mut problems = Vec::new();
     for line in lines.lines() {
@@ -237,10 +332,98 @@ fn unreleased_defaults(lines: &str) -> Vec<String> {
             !layout || value == WRITTEN || value == UNWRITTEN,
             "a layout is written or not"
         );
-        if !reads(lines, family, value) {
-            problems.push(format!(
+        if layout && value == UNWRITTEN {
+            continue;
+        }
+        match (reader(lines, family, value), gate) {
+            (Some(Stage::Deployed), _) | (Some(Stage::Read(_)), Gate::Read) => {}
+            (Some(Stage::Read(tag)), Gate::Deployed) => problems.push(format!(
+                "{FORMATS}: the default {family} format is {value}, which {tag} reads but which is not deployed; {DEPLOY_RULE}"
+            )),
+            (Some(Stage::Unreleased) | None, _) => problems.push(format!(
                 "{FORMATS}: the default {family} format is {value}, which no release reads; {RULE}"
+            )),
+        }
+    }
+    problems
+}
+
+fn replaced(text: &str, from: &str, to: &str) -> String {
+    text.lines()
+        .map(|line| if line == from { to } else { line })
+        .fold(String::with_capacity(text.len()), |mut out, line| {
+            out.push_str(line);
+            out.push('\n');
+            out
+        })
+}
+
+fn pointed(text: &str, line: &str, layouts: &[&str]) -> Option<String> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let (family, value) = match words.as_slice() {
+        [layout, ..] if layouts.contains(layout) => (*layout, WRITTEN),
+        [version, READ, ..] => (ROW_FORMAT, *version),
+        [family, value, ..] => (*family, *value),
+        _ => return None,
+    };
+    let prefix = format!("{DEFAULT} {family} ");
+    let current = text.lines().find(|line| line.starts_with(&prefix))?;
+    Some(replaced(text, current, &format!("{prefix}{value}")))
+}
+
+pub fn undeployed_defaults(recorded: &str) -> Vec<String> {
+    let layouts: Vec<&str> = Layout::ALL.iter().map(|layout| layout.name()).collect();
+    let mut variants = Vec::new();
+    for line in recorded
+        .lines()
+        .filter(|line| !line.starts_with(COMMENT) && !line.starts_with(DEFAULT))
+    {
+        let (key, date) = undeployed(line);
+        if date.is_some() {
+            let stripped = replaced(recorded, line, &key);
+            if gate(recorded, Gate::Deployed).len() < gate(&stripped, Gate::Deployed).len() {
+                variants.push(stripped);
+            }
+        } else if matches!(stage(line), Some(Stage::Read(_)))
+            && let Some(variant) = pointed(recorded, line, &layouts)
+        {
+            variants.push(variant);
+        }
+    }
+    variants
+}
+
+fn dated(date: &str) -> bool {
+    date.len() == DATE_SHAPE.len()
+        && date.bytes().zip(DATE_SHAPE.bytes()).all(|(byte, shape)| {
+            if shape == b'd' {
+                byte.is_ascii_digit()
+            } else {
+                byte == shape
+            }
+        })
+}
+
+fn deployed_lines(recorded: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for line in recorded
+        .lines()
+        .filter(|line| !line.starts_with(COMMENT) && !line.starts_with(DEFAULT))
+    {
+        let (key, date) = undeployed(line);
+        let Some(date) = date else {
+            continue;
+        };
+        if !dated(date) {
+            problems.push(format!(
+                "{FORMATS}: '{line}' records deployed '{date}', which is not a YYYY-MM-DD date"
             ));
+        }
+        match stage(&key) {
+            Some(Stage::Read(_)) => {}
+            _ => problems.push(format!(
+                "{FORMATS}: '{line}' records deployed before 'read <tag>'; {RULE}, then {DEPLOY_RULE}"
+            )),
         }
     }
     problems
@@ -264,7 +447,8 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
             wanted.lines().count()
         ));
     }
-    problems.extend(unreleased_defaults(&wanted));
+    problems.extend(deployed_lines(&recorded));
+    problems.extend(gate(&wanted, Gate::Deployed));
     for (format, _) in Formats::all() {
         let digest = digest(root, format)?;
         let sample = format!(

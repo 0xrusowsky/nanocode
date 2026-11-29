@@ -17,7 +17,7 @@ use nanocode_turnlog::{
 use serde_json::value::RawValue;
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
-use crate::tidy_formats::{CORPUS, DIGEST_NAME_CHARS};
+use crate::tidy_formats::{CORPUS, DIGEST_NAME_CHARS, FORMATS, Gate};
 use crate::{threadlegacy, tidy, tidy_formats};
 
 const THREAD: &str = "formats";
@@ -45,13 +45,15 @@ pub enum FormatsMutation {
     None,
     WritesUnreleasedFormat,
     StateFormatUnreleasedDefault,
+    DefaultReadOnlyFormat,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
+        Self::DefaultReadOnlyFormat,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -65,6 +67,7 @@ impl FormatsMutation {
             Self::None => "none",
             Self::WritesUnreleasedFormat => "writes_unreleased_format",
             Self::StateFormatUnreleasedDefault => "state_format_unreleased_default",
+            Self::DefaultReadOnlyFormat => "default_read_only_format",
         }
     }
 
@@ -78,14 +81,27 @@ impl FormatsMutation {
 
     const fn rule(self) -> Rule {
         match self {
-            Self::None | Self::StateFormatUnreleasedDefault => Rule::None,
+            Self::None | Self::StateFormatUnreleasedDefault | Self::DefaultReadOnlyFormat => {
+                Rule::None
+            }
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
+        }
+    }
+
+    const fn gate(self) -> Gate {
+        match self {
+            Self::DefaultReadOnlyFormat => Gate::Read,
+            Self::None | Self::WritesUnreleasedFormat | Self::StateFormatUnreleasedDefault => {
+                Gate::Deployed
+            }
         }
     }
 
     const fn durability(self) -> durability_sim::Mutation {
         match self {
-            Self::None | Self::WritesUnreleasedFormat => durability_sim::Mutation::None,
+            Self::None | Self::WritesUnreleasedFormat | Self::DefaultReadOnlyFormat => {
+                durability_sim::Mutation::None
+            }
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -411,6 +427,35 @@ fn parse_seen(text: &str) -> Option<Vec<Seen>> {
         .collect()
 }
 
+fn defaults_gate(root: &Path, gate: Gate) -> Result<(), String> {
+    let recorded = std::fs::read_to_string(root.join(FORMATS))
+        .map_err(|error| format!("formats: {FORMATS}: {error}"))?;
+    if let Some(refused) = tidy_formats::gate(&recorded, gate).first() {
+        return Err(format!(
+            "formats: the recorded defaults are refused: {refused}"
+        ));
+    }
+    let variants = tidy_formats::undeployed_defaults(&recorded);
+    if variants.is_empty() {
+        return Err(format!(
+            "formats: {FORMATS} gives no default to point at a format that is not deployed"
+        ));
+    }
+    for variant in &variants {
+        let refused = tidy_formats::gate(variant, gate);
+        if !refused
+            .iter()
+            .any(|problem| problem.contains("not deployed"))
+        {
+            return Err(
+                "formats: a default pointing at a format that a release reads but that is not deployed passes the gate"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn refusals() -> Result<(), String> {
     let writable = Formats::writable();
     for (format, _) in Formats::all() {
@@ -603,8 +648,10 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     };
     log_sim::mutate(mutation.rule());
     durability_sim::mutate(mutation.durability());
+    let root = tidy::workspace_root();
     let checked = refusals()
-        .and_then(|()| corpus(&tidy::workspace_root(), &mut stats))
+        .and_then(|()| defaults_gate(&root, mutation.gate()))
+        .and_then(|()| corpus(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
         .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest));
     log_sim::mutate(Rule::None);
