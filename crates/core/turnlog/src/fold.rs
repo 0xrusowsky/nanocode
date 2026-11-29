@@ -63,6 +63,145 @@ pub(crate) struct Compacted {
     pub(crate) events: Vec<Segment>,
     pub(crate) facts: Vec<Segment>,
     pub(crate) floor: Floor,
+    pub(crate) pages: SegmentPages,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Run {
+    Events,
+    Facts,
+}
+
+impl Run {
+    const fn code(self) -> char {
+        match self {
+            Self::Events => 'e',
+            Self::Facts => 'f',
+        }
+    }
+
+    const fn of(code: char) -> Option<Self> {
+        match code {
+            'e' => Some(Self::Events),
+            'f' => Some(Self::Facts),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Span(u64, u64);
+
+impl Span {
+    const fn holds(self, other: Self) -> bool {
+        self.0 <= other.0 && other.1 <= self.1
+    }
+
+    const fn meets(self, from: u64, to: u64) -> bool {
+        self.1 >= from && self.0 <= to
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SegmentPages {
+    events: Vec<Vec<Span>>,
+    facts: Vec<Vec<Span>>,
+}
+
+impl SegmentPages {
+    fn is_empty(&self) -> bool {
+        self.events.iter().chain(&self.facts).all(Vec::is_empty)
+    }
+
+    const fn levels(&self, run: Run) -> &Vec<Vec<Span>> {
+        match run {
+            Run::Events => &self.events,
+            Run::Facts => &self.facts,
+        }
+    }
+
+    const fn levels_mut(&mut self, run: Run) -> &mut Vec<Vec<Span>> {
+        match run {
+            Run::Events => &mut self.events,
+            Run::Facts => &mut self.facts,
+        }
+    }
+
+    fn last(&self, run: Run) -> Option<u64> {
+        self.levels(run).iter().flatten().map(|span| span.1).max()
+    }
+
+    fn holds(&self, run: Run, span: Span) -> bool {
+        self.levels(run)
+            .iter()
+            .flatten()
+            .any(|held| held.holds(span))
+    }
+
+    fn drop_through(&mut self, run: Run, floor: u64) {
+        for level in self.levels_mut(run) {
+            level.retain(|span| span.1 > floor);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Paged(u64, u64, u64, u64, Option<u64>);
+
+impl Paged {
+    pub(crate) const fn segment(self) -> Segment {
+        Segment {
+            first: self.0,
+            last: self.1,
+            row: self.2,
+        }
+    }
+
+    pub(crate) const fn end(self) -> u64 {
+        self.3
+    }
+
+    pub(crate) const fn recorded(self) -> Option<u64> {
+        self.4
+    }
+}
+
+fn segment_page_key(run: Run, level: usize, first: u64) -> String {
+    format!("{SEGMENT_PAGE_PREFIX}{}{level:02x}{first:016x}", run.code())
+}
+
+fn segment_page_of(key: &str) -> Result<Option<(Run, usize)>, StoreError> {
+    let Some(name) = key.strip_prefix(SEGMENT_PAGE_PREFIX) else {
+        return Ok(None);
+    };
+    let mut chars = name.chars();
+    let run = chars
+        .next()
+        .and_then(Run::of)
+        .ok_or_else(|| invalid(format!("segment page {name} names no run")))?;
+    let level = name
+        .get(1..3)
+        .and_then(|level| usize::from_str_radix(level, 16).ok())
+        .ok_or_else(|| invalid(format!("segment page {name} names no level")))?;
+    Ok(Some((run, level)))
+}
+
+fn segment_page_span(level: usize, value: &str) -> Result<Span, StoreError> {
+    let span = if level == 0 {
+        let entries: Vec<Paged> = serde_json::from_str(value).map_err(invalid)?;
+        entries
+            .first()
+            .zip(entries.last())
+            .map(|(first, last)| Span(first.0, last.1))
+    } else {
+        let spans: Vec<Span> = serde_json::from_str(value).map_err(invalid)?;
+        spans
+            .first()
+            .zip(spans.last())
+            .map(|(first, last)| Span(first.0, last.1))
+    };
+    span.ok_or_else(|| invalid("a segment page is empty"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -216,6 +355,8 @@ pub const FLOOR_KEY: &str = "$turnlog_floor";
 pub const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
 pub const RETIRED_PAGES_KEY: &str = "$turnlog_retired_pages";
 pub const RETIRED_PAGE_PREFIX: &str = "$turnlog_retired_page\n";
+pub const SEGMENT_PAGES_KEY: &str = "$turnlog_segment_pages";
+pub const SEGMENT_PAGE_PREFIX: &str = "$turnlog_segment_page\n";
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -447,6 +588,7 @@ pub struct Fold {
     root: Option<Page>,
     segment_row: u64,
     segment_ends: BTreeMap<u64, u64>,
+    segment_pages: SegmentPages,
     ending: Option<u64>,
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
@@ -579,6 +721,7 @@ impl Fold {
         match record {
             Record::Stored { key, value } => {
                 self.page_retired(&key, &value)?;
+                self.page_segments(&key, &value)?;
                 self.dead.remove(&key);
                 self.stored.insert(key, value);
                 Ok(())
@@ -2095,7 +2238,24 @@ impl Fold {
 
     pub(crate) fn paging_due(&self, head: usize) -> bool {
         let resident = self.retired.len() * RETIRED_ROW;
-        resident > 0 && resident >= head.saturating_sub(resident)
+        resident > 0 && resident >= head.saturating_sub(self.pageable())
+    }
+
+    fn pageable(&self) -> usize {
+        let lists = [Run::Events, Run::Facts]
+            .into_iter()
+            .map(|run| {
+                let tail = self.tail_bytes(run);
+                let spans = self
+                    .segment_pages
+                    .levels(run)
+                    .iter()
+                    .map(|spans| serde_json::to_string(spans).map_or(0, |json| json.len()))
+                    .sum::<usize>();
+                tail + spans
+            })
+            .sum::<usize>();
+        self.retired.len() * RETIRED_ROW + lists
     }
 
     pub(crate) fn retired_page(&self) -> Result<Option<Record>, StoreError> {
@@ -2269,6 +2429,183 @@ impl Fold {
     pub(crate) const fn start_segment(&mut self, row: u64) {
         self.segment_row = row;
         self.fact_row = row;
+    }
+
+    const fn run_tail(&self, run: Run) -> &Vec<Segment> {
+        match run {
+            Run::Events => &self.segments,
+            Run::Facts => &self.fact_segments,
+        }
+    }
+
+    const fn run_floor(&self, run: Run) -> u64 {
+        match run {
+            Run::Events => self.floor.events,
+            Run::Facts => self.floor.facts,
+        }
+    }
+
+    const fn run_next_row(&self, run: Run) -> u64 {
+        match run {
+            Run::Events => self.segment_row,
+            Run::Facts => self.fact_row,
+        }
+    }
+
+    fn tail_paged(&self, run: Run) -> Vec<Paged> {
+        let tail = self.run_tail(run);
+        tail.iter()
+            .skip(1)
+            .map(|segment| segment.row)
+            .chain([self.run_next_row(run)])
+            .zip(tail)
+            .map(|(next, segment)| {
+                Paged(
+                    segment.first,
+                    segment.last,
+                    segment.row,
+                    self.scan_end(segment.row, next),
+                    self.recorded_end(segment.row),
+                )
+            })
+            .collect()
+    }
+
+    fn tail_bytes(&self, run: Run) -> usize {
+        self.run_tail(run)
+            .iter()
+            .map(|segment| {
+                let (first, last, row) = (segment.first, segment.last, segment.row);
+                let record = match run {
+                    Run::Events => Record::Segment { first, last, row },
+                    Run::Facts => Record::Facts { first, last, row },
+                };
+                let end = self
+                    .recorded_end(row)
+                    .map_or(0, |end| format!("[{row},{end}],").len());
+                crate::encode(std::slice::from_ref(&record)).map_or(0, |line| line.len()) + end
+            })
+            .sum()
+    }
+
+    pub(crate) fn segment_page(&self, head: usize) -> Result<Option<Record>, StoreError> {
+        if head == 0 {
+            return Ok(None);
+        }
+        let rest = head.saturating_sub(self.pageable());
+        let due = |bytes: usize| bytes >= rest;
+        for run in [Run::Events, Run::Facts] {
+            let tail = self.tail_paged(run);
+            if let Some(first) = tail.first()
+                && due(self.tail_bytes(run))
+            {
+                return Ok(Some(Record::Stored {
+                    key: segment_page_key(run, 0, first.0),
+                    value: serde_json::to_string(&tail).map_err(invalid)?,
+                }));
+            }
+            for (level, spans) in self.segment_pages.levels(run).iter().enumerate() {
+                if spans.len() < 2 {
+                    continue;
+                }
+                let value = serde_json::to_string(spans).map_err(invalid)?;
+                if due(value.len()) {
+                    return Ok(Some(Record::Stored {
+                        key: segment_page_key(run, level + 1, spans[0].0),
+                        value,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn page_segments(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        let Some((run, level)) = segment_page_of(key)? else {
+            return Ok(());
+        };
+        let span = segment_page_span(level, value)?;
+        if span.1 <= self.run_floor(run) || self.segment_pages.holds(run, span) {
+            return Ok(());
+        }
+        if level == 0 {
+            let tail = match run {
+                Run::Events => &mut self.segments,
+                Run::Facts => &mut self.fact_segments,
+            };
+            tail.retain(|segment| !span.holds(Span(segment.first, segment.last)));
+        }
+        let levels = self.segment_pages.levels_mut(run);
+        if levels.len() <= level {
+            levels.resize_with(level + 1, Vec::new);
+        }
+        if let Some(below) = level.checked_sub(1) {
+            levels[below].retain(|held| !span.holds(*held));
+        }
+        let at = levels[level].partition_point(|held| held.0 < span.0);
+        levels[level].insert(at, span);
+        Ok(())
+    }
+
+    pub(crate) fn runs(&self, run: Run, from: u64, to: u64) -> Result<Vec<Paged>, Vec<String>> {
+        let mut queue = BTreeMap::new();
+        for (level, spans) in self.segment_pages.levels(run).iter().enumerate() {
+            for span in spans.iter().filter(|span| span.meets(from, to)) {
+                queue.insert((span.0, level), *span);
+            }
+        }
+        let mut found = Vec::new();
+        let mut cold = Vec::new();
+        while let Some(((first, level), _)) = queue.pop_first() {
+            let key = segment_page_key(run, level, first);
+            let Some(value) = self.stored(&key) else {
+                cold.push(key);
+                continue;
+            };
+            if let Some(below) = level.checked_sub(1) {
+                let spans: Vec<Span> =
+                    serde_json::from_str(value).expect("a stored segment page decodes");
+                for span in spans.into_iter().filter(|span| span.meets(from, to)) {
+                    queue.insert((span.0, below), span);
+                }
+            } else {
+                let entries: Vec<Paged> =
+                    serde_json::from_str(value).expect("a stored segment page decodes");
+                found.extend(entries.into_iter().filter(|entry| Span(entry.0, entry.1).meets(from, to)));
+            }
+        }
+        if !cold.is_empty() {
+            return Err(cold);
+        }
+        found.extend(
+            self.tail_paged(run)
+                .into_iter()
+                .filter(|entry| Span(entry.0, entry.1).meets(from, to)),
+        );
+        found.sort_by_key(|entry| entry.0);
+        Ok(found)
+    }
+
+    pub(crate) fn blob_paged(&self, digest: &Digest) -> Result<Option<Paged>, Vec<String>> {
+        let Some(seq) = self.blob_seq(digest) else {
+            return Ok(None);
+        };
+        if let Some(pinned) = self
+            .floor
+            .blobs
+            .iter()
+            .find(|pinned| pinned.segment.first <= seq && seq <= pinned.segment.last)
+        {
+            let segment = pinned.segment;
+            return Ok(Some(Paged(
+                segment.first,
+                segment.last,
+                segment.row,
+                pinned.end,
+                self.recorded_end(segment.row),
+            )));
+        }
+        Ok(self.runs(Run::Facts, seq, seq)?.into_iter().next())
     }
 
     #[must_use]
@@ -2483,10 +2820,14 @@ impl Fold {
             .iter()
             .take_while(|segment| segment.last <= floor.facts)
             .count();
+        let pages = self.segment_pages.clone();
+        self.segment_pages.drop_through(Run::Events, floor.events);
+        self.segment_pages.drop_through(Run::Facts, floor.facts);
         Compacted {
             events: self.segments.drain(..events).collect(),
             facts: self.fact_segments.drain(..facts).collect(),
             floor: std::mem::replace(&mut self.floor, floor),
+            pages,
         }
     }
 
@@ -2495,7 +2836,9 @@ impl Fold {
             mut events,
             mut facts,
             floor,
+            pages,
         } = compacted;
+        self.segment_pages = pages;
         events.append(&mut self.segments);
         self.segments = events;
         facts.append(&mut self.fact_segments);
@@ -3306,6 +3649,7 @@ impl Fold {
     pub fn apply(&mut self, record: &Record, row: Option<u64>) -> Result<(), StoreError> {
         if let Record::Stored { key, value } = record {
             self.page_retired(key, value)?;
+            self.page_segments(key, value)?;
         }
         if let Some(pending) = self.defer(record) {
             return wait(pending, record.clone());
@@ -3591,6 +3935,22 @@ impl Fold {
                     invalid(format!("turn log retired pages do not decode: {error}"))
                 })?;
             }
+            Record::Host { key, value } if key == SEGMENT_PAGES_KEY => {
+                if !self.segment_pages.is_empty() {
+                    return Err(invalid("turn log segment pages are listed twice"));
+                }
+                let pages: SegmentPages = serde_json::from_str(value.get()).map_err(|error| {
+                    invalid(format!("turn log segment pages do not decode: {error}"))
+                })?;
+                if let Some(last) = pages.last(Run::Events) {
+                    self.ends = self.ends.max(last);
+                }
+                if let Some(last) = pages.last(Run::Facts) {
+                    self.fact_base = self.fact_base.max(last);
+                    self.folded_through = self.folded_through.max(last);
+                }
+                self.segment_pages = pages;
+            }
             Record::Host { key, value } if key == SEGMENT_ENDS_KEY => {
                 let ends: Vec<(u64, u64)> = serde_json::from_str(value.get()).map_err(|error| {
                     invalid(format!("turn log segment ends do not decode: {error}"))
@@ -3871,6 +4231,14 @@ impl Fold {
                     .map_err(|error| invalid(format!("turn log floor does not encode: {error}")))?,
             })?;
         }
+        if !self.segment_pages.is_empty() {
+            take(Record::Host {
+                key: SEGMENT_PAGES_KEY.to_owned(),
+                value: serde_json::value::to_raw_value(&self.segment_pages).map_err(|error| {
+                    invalid(format!("turn log segment pages do not encode: {error}"))
+                })?,
+            })?;
+        }
         for segment in self.segments.iter().copied().chain(self.sealed(keep)) {
             take(Record::Segment {
                 first: segment.first,
@@ -4102,6 +4470,7 @@ impl Fold {
 #[must_use]
 pub fn internal_host(key: &str) -> bool {
     key == RETIRED_KEY
+        || key == SEGMENT_PAGES_KEY
         || key == FLOOR_KEY
         || key == SEGMENT_ENDS_KEY
         || key == RETIRED_PAGES_KEY

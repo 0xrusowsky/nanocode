@@ -31,7 +31,9 @@ use crate::{
         self, ARCHIVE, BOUNDARY, History, LINKED, PART, RECORDS, SEAL, SECTION, SNAPSHOT, Stream,
         WINDOW,
     },
-    fold::{CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, Page, Section, legacy_name},
+    fold::{
+        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, Page, Paged, Run, Section, legacy_name,
+    },
     formats::{self, Formats, Stamp},
     stamps::{self, Landed, Stamps},
 };
@@ -1436,17 +1438,74 @@ fn subtract(from: Vec<Range<u64>>, kept: &[Range<u64>]) -> Vec<Range<u64>> {
     left
 }
 
+async fn runs(
+    host: &dyn LogHost,
+    scope: &str,
+    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
+    (run, from, to): (Run, u64, u64),
+) -> Result<Vec<Paged>, StoreError> {
+    let mut warmed = Vec::new();
+    loop {
+        match fold.runs(run, from, to) {
+            Ok(found) => return Ok(found),
+            Err(cold) => {
+                if let Some(missing) = cold.iter().find(|key| warmed.contains(*key)) {
+                    return Err(StoreError::Backend(format!(
+                        "turn log {scope} lists segment page {missing}, which it does not store"
+                    )));
+                }
+                warm(host, scope, fold, stats, chains, &cold).await?;
+                warmed.extend(cold);
+            }
+        }
+    }
+}
+
+async fn blob_runs(
+    host: &dyn LogHost,
+    scope: &str,
+    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
+    digests: &[Digest],
+) -> Result<BTreeMap<Digest, Paged>, StoreError> {
+    let mut found = BTreeMap::new();
+    for digest in digests {
+        if fold.blob_resident(digest) {
+            continue;
+        }
+        let mut warmed = Vec::new();
+        let paged = loop {
+            match fold.blob_paged(digest) {
+                Ok(paged) => break paged,
+                Err(cold) => {
+                    if let Some(missing) = cold.iter().find(|key| warmed.contains(*key)) {
+                        return Err(StoreError::Backend(format!(
+                            "turn log {scope} lists segment page {missing}, which it does not store"
+                        )));
+                    }
+                    warm(host, scope, fold, stats, chains, &cold).await?;
+                    warmed.extend(cold);
+                }
+            }
+        };
+        found.insert(
+            *digest,
+            paged.ok_or(FoldError::MissingBlob { digest: *digest })?,
+        );
+    }
+    Ok(found)
+}
+
 async fn cached_seq(
     host: &dyn LogHost,
     scope: &str,
-    (fold, stats): (&Fold, &mut Stats),
+    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
     state: &str,
 ) -> Result<(Option<u64>, Option<Digest>), StoreError> {
     match fold.cached_state(state)? {
         None => Ok((None, None)),
         Some(CachedFold::Inline(snapshot)) => Ok((Some(snapshot.seq), None)),
         Some(CachedFold::At(at)) => {
-            let found = blobs(host, scope, (fold, stats), &[at.blob]).await?;
+            let found = blobs(host, scope, (fold, stats, chains), &[at.blob]).await?;
             let json = found
                 .get(&at.blob)
                 .ok_or(FoldError::MissingBlob { digest: at.blob })?;
@@ -1461,7 +1520,7 @@ async fn cached_seq(
 async fn planned(
     host: &dyn LogHost,
     scope: &str,
-    (fold, stats): (&Fold, &mut Stats),
+    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
     previous: Option<Range<u64>>,
 ) -> Result<Option<Planned>, StoreError> {
     let old = fold.floor().clone();
@@ -1474,64 +1533,85 @@ async fn planned(
     let mut first_fact = fold.next_fact();
     let mut wanted = BTreeSet::new();
     for state in fold.compacted_states() {
-        let (seq, blob) = cached_seq(host, scope, (fold, &mut *stats), &state).await?;
+        let (seq, blob) =
+            cached_seq(host, scope, (&mut *fold, &mut *stats, &mut *chains), &state).await?;
         first_fact = first_fact.min(seq.map_or(1, |seq| seq + 1));
         wanted.extend(blob);
     }
-    let events = fold
-        .segments()
+    let event_runs = runs(
+        host,
+        scope,
+        (&mut *fold, &mut *stats, &mut *chains),
+        (Run::Events, 0, first_event),
+    )
+    .await?;
+    let fact_runs = runs(
+        host,
+        scope,
+        (&mut *fold, &mut *stats, &mut *chains),
+        (Run::Facts, 0, first_fact),
+    )
+    .await?;
+    let events = event_runs
         .iter()
+        .map(|paged| paged.segment())
         .take_while(|segment| segment.last < first_event)
         .last()
         .map_or(old.events, |segment| segment.last.max(old.events));
-    let facts = fold
-        .fact_segments()
+    let facts = fact_runs
         .iter()
+        .map(|paged| paged.segment())
         .take_while(|segment| segment.last < first_fact)
         .last()
         .map_or(old.facts, |segment| segment.last.max(old.facts));
     if events == old.events && facts == old.facts {
         return Ok(None);
     }
-    let row = fold
-        .segments()
+    let row = event_runs
         .iter()
+        .map(|paged| paged.segment())
         .find(|segment| segment.last > events)
         .map_or(fold.segment_row(), |segment| segment.row)
         .min(
-            fold.fact_segments()
+            fact_runs
                 .iter()
+                .map(|paged| paged.segment())
                 .find(|segment| segment.last > facts)
                 .map_or(fold.fact_row(), |segment| segment.row),
         );
+    let mut named = Vec::new();
     facts_from(
         host,
         scope,
-        (fold, stats),
+        (&mut *fold, &mut *stats, &mut *chains),
         (FactsSite::Load, facts),
         |_, _, fact| {
-            let named: Result<_, std::convert::Infallible> = fact.try_map(
+            let found: Result<_, std::convert::Infallible> = fact.try_map(
                 |value| {
-                    if let Value::Blob(blob) = value
-                        && let Some(digest) = fold.values().digest(*blob)
-                    {
-                        wanted.insert(*digest);
+                    if let Value::Blob(blob) = value {
+                        named.push(*blob);
                     }
                     Ok(())
                 },
                 |_| Ok(()),
             );
-            let Ok(_) = named;
+            let Ok(_) = found;
         },
     )
     .await?;
-    let candidates = fold
-        .fact_segments()
+    let fold = &*fold;
+    wanted.extend(
+        named
+            .iter()
+            .filter_map(|blob| fold.values().digest(*blob))
+            .copied(),
+    );
+    let candidates = fact_runs
         .iter()
-        .take_while(|segment| segment.last <= facts)
-        .map(|segment| Pinned {
-            end: fold.segment_end(*segment),
-            segment: *segment,
+        .take_while(|paged| paged.segment().last <= facts)
+        .map(|paged| Pinned {
+            end: paged.end(),
+            segment: paged.segment(),
         })
         .chain(old.blobs.iter().copied())
         .collect::<Vec<_>>();
@@ -3158,7 +3238,26 @@ impl TurnLog {
     where
         S: Send + 'static,
     {
-        let sealed = self.read(Sealed::of).await;
+        let sealed = self
+            .bounded(Kind::Plain, true, move |writing| {
+                Box::pin(async move {
+                    drop(writing.writer.fold.take_warmed());
+                    let writer = &mut writing.writer;
+                    let sealed = Sealed::warmed(
+                        &*writing.host,
+                        &writing.scope,
+                        (&mut writer.fold, &mut writer.stats, &mut writer.chains),
+                        after,
+                    )
+                    .await;
+                    let warmed = writer.fold.take_warmed();
+                    if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
+                        writer.fold.cool(&warmed);
+                    }
+                    sealed
+                })
+            })
+            .await??;
         let sealed_last = sealed.segments.last().map_or(0, |segment| segment.last);
         let mut scanned = Stats::default();
         let through = if crate::sim::mutated(crate::sim::Mutation::FactsScanOnWriter) {
@@ -3349,18 +3448,24 @@ impl Writing {
             Some(_) => writer.next,
             None => writer.fold.segment_row(),
         };
-        let mut segments = writer.fold.segments().to_vec();
-        segments.extend(unsealed);
-        let ends = segments
-            .iter()
-            .skip(1)
-            .map(|segment| segment.row)
-            .chain([end])
-            .zip(&segments)
-            .map(|(end, segment)| writer.fold.scan_end(segment.row, end))
-            .collect::<Vec<_>>();
-        for (segment, end) in segments.into_iter().zip(ends) {
-            let recorded = writer.fold.recorded_end(segment.row);
+        let mut segments = runs(
+            &*self.host,
+            &self.scope,
+            (&mut writer.fold, &mut writer.stats, &mut writer.chains),
+            (Run::Events, after.saturating_add(1), u64::MAX),
+        )
+        .await?
+        .into_iter()
+        .map(|paged| (paged.segment(), paged.end(), paged.recorded()))
+        .collect::<Vec<_>>();
+        segments.extend(unsealed.map(|segment| {
+            (
+                segment,
+                writer.fold.scan_end(segment.row, end),
+                writer.fold.recorded_end(segment.row),
+            )
+        }));
+        for (segment, end, recorded) in segments {
             if !scan(
                 &*self.host,
                 &self.scope,
@@ -3386,33 +3491,33 @@ impl Writing {
 async fn blobs(
     host: &dyn LogHost,
     scope: &str,
-    (fold, stats): (&Fold, &mut Stats),
+    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
     digests: &[Digest],
 ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
+    let located = blob_runs(host, scope, (&mut *fold, &mut *stats, &mut *chains), digests).await?;
+    let fold = &*fold;
     let mut found = BTreeMap::new();
-    let mut sealed: BTreeMap<u64, (Segment, Vec<Digest>)> = BTreeMap::new();
+    let mut sealed: BTreeMap<u64, (Paged, Vec<Digest>)> = BTreeMap::new();
     for digest in digests {
         if fold.blob_resident(digest) {
             found.insert(*digest, fold.blob(digest)?.to_owned());
             continue;
         }
-        let segment = fold
-            .sealed_blob(digest)
+        let paged = *located
+            .get(digest)
             .ok_or(FoldError::MissingBlob { digest: *digest })?;
         sealed
-            .entry(segment.row)
-            .or_insert_with(|| (segment, Vec::new()))
+            .entry(paged.segment().row)
+            .or_insert_with(|| (paged, Vec::new()))
             .1
             .push(*digest);
     }
     let (mut scanned, mut rows, mut plain) = (0_u64, 0_u64, 0_u64);
     let looked = digests.len() as u64;
-    for (segment, wanted) in sealed.into_values() {
-        let end = fold.segment_end(segment);
-        let stored = segment_rows(
-            host.scan(scope, segment.row, end).await?,
-            fold.recorded_end(segment.row),
-        );
+    for (paged, wanted) in sealed.into_values() {
+        let segment = paged.segment();
+        let end = paged.end();
+        let stored = segment_rows(host.scan(scope, segment.row, end).await?, paged.recorded());
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
         scanned += 1;
@@ -3490,37 +3595,42 @@ struct Sealed {
 }
 
 impl Sealed {
-    fn of(fold: &Fold) -> Self {
-        let segments = fold.fact_segments().to_vec();
-        let ends = segments
-            .iter()
-            .skip(1)
-            .map(|segment| segment.row)
-            .chain([fold.fact_row()])
-            .zip(&segments)
-            .map(|(end, segment)| fold.scan_end(segment.row, end))
-            .collect();
-        let recorded = segments
-            .iter()
-            .map(|segment| fold.recorded_end(segment.row))
-            .collect();
+    fn of(fold: &Fold, paged: &[Paged]) -> Self {
         Self {
-            segments,
-            ends,
-            recorded,
+            segments: paged.iter().map(|paged| paged.segment()).collect(),
+            ends: paged.iter().map(|paged| paged.end()).collect(),
+            recorded: paged.iter().map(|paged| paged.recorded()).collect(),
             floor: fold.floor().facts,
         }
+    }
+
+    async fn warmed(
+        host: &dyn LogHost,
+        scope: &str,
+        (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
+        after: u64,
+    ) -> Result<Self, StoreError> {
+        let from = after.saturating_add(1).max(fold.floor().facts);
+        let paged = runs(
+            host,
+            scope,
+            (&mut *fold, stats, chains),
+            (Run::Facts, from, u64::MAX),
+        )
+        .await?;
+        Ok(Self::of(fold, &paged))
     }
 }
 
 async fn facts_from(
     host: &dyn LogHost,
     scope: &str,
-    (fold, stats): (&Fold, &mut Stats),
+    (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
     (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
 ) -> Result<(), StoreError> {
-    let sealed = Sealed::of(fold);
+    let sealed = Sealed::warmed(host, scope, (&mut *fold, &mut *stats, &mut *chains), after).await?;
+    let fold = &*fold;
     sealed_facts(host, scope, &sealed, stats, (site, after), &mut take).await?;
     for (seq, state, fact) in fold.resident_facts(after) {
         take(seq, state, fact);
@@ -3610,7 +3720,7 @@ impl Writing {
         blobs(
             &*self.host,
             &self.scope,
-            (&writer.fold, &mut writer.stats),
+            (&mut writer.fold, &mut writer.stats, &mut writer.chains),
             digests,
         )
         .await
@@ -3634,7 +3744,7 @@ impl Writing {
         facts_from(
             &*self.host,
             &self.scope,
-            (&writer.fold, &mut writer.stats),
+            (&mut writer.fold, &mut writer.stats, &mut writer.chains),
             (site, after),
             take,
         )
@@ -4267,6 +4377,12 @@ impl Writing {
             writer.fold.apply(&page, None)?;
             writer.buffer.push(page);
         }
+        if Formats::writes(Layout::PagedRoot) {
+            while let Some(page) = writer.fold.segment_page(writer.state)? {
+                writer.fold.apply(&page, None)?;
+                writer.buffer.push(page);
+            }
+        }
         let revived = writer.fold.revive(&writer.buffer);
         writer.buffer.extend(revived);
         let seq = writer.next;
@@ -4484,7 +4600,7 @@ impl Writing {
                     planned(
                         &*self.host,
                         &self.scope,
-                        (&writer.fold, &mut writer.stats),
+                        (&mut writer.fold, &mut writer.stats, &mut writer.chains),
                         writer
                             .previous
                             .as_ref()
