@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use nanocode_turnlog::{Event, LogHost, Record};
 
@@ -6,9 +6,11 @@ use super::{
     adopt,
     state::{Probe, Probing, ThreadState},
 };
-use crate::durability::{StoreError, facts::StoredFact};
+use crate::durability::{BlobKey, StoreError, facts::StoredFact};
 
 pub type HeldFact = (u64, Option<String>, StoredFact);
+
+pub type Bodies = BTreeMap<String, String>;
 
 pub struct Paging {
     turn: Option<String>,
@@ -150,8 +152,19 @@ pub async fn facts(
     after: u64,
     from: Option<u64>,
 ) -> Result<Vec<HeldFact>, StoreError> {
+    Ok(facts_with_bodies(host, scope, state, after, from).await?.0)
+}
+
+pub async fn facts_with_bodies(
+    host: &Arc<dyn LogHost>,
+    scope: &str,
+    state: &ThreadState,
+    after: u64,
+    from: Option<u64>,
+) -> Result<(Vec<HeldFact>, Bodies), StoreError> {
     let base = state.fact_base();
     let mut facts = Vec::new();
+    let mut bodies = Bodies::new();
     if after < base {
         let legacy = state.legacy();
         if let Some(legacy) = legacy
@@ -173,11 +186,14 @@ pub async fn facts(
         };
         for (row, body) in rows {
             for record in super::state::records(row, &body)? {
-                if let Record::Fact { fact, seq, state } = record
-                    && seq > skipped
-                    && seq <= base
-                {
-                    facts.push((seq, state, fact));
+                match record {
+                    Record::Fact { fact, seq, state } if seq > skipped && seq <= base => {
+                        facts.push((seq, state, fact));
+                    }
+                    Record::Stored { key, value } if BlobKey::parse(&key).is_some() => {
+                        bodies.insert(key, value);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -190,7 +206,7 @@ pub async fn facts(
             .facts_after(after)
             .map(|(seq, kept)| (seq, kept.state.clone(), kept.fact.clone())),
     );
-    Ok(facts)
+    Ok((facts, bodies))
 }
 
 fn contiguous(facts: &[HeldFact], after: u64, base: u64) -> Result<(), StoreError> {

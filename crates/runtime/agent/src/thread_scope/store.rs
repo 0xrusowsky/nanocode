@@ -258,13 +258,51 @@ impl Inner {
         }
         let revision = actual + 1;
         put(staged, state_id, records)?;
-        staged.push(Record::Checkpoint {
-            payload: payload.clone(),
-            revision,
-            state: state_id.clone(),
-        })?;
+        let record = checkpoint_record(staged.state(), state_id, actual, payload)?;
+        staged.push(record)?;
+        let held = staged.state().checkpoint(state_id);
+        assert!(
+            held.is_some_and(|held| held.revision == revision),
+            "a replace of {state_id} folds at revision {revision}"
+        );
+        assert!(
+            held.is_some_and(|held| held.payload == *payload),
+            "a replace of {state_id} folds the payload it was given"
+        );
         Ok(revision)
     }
+}
+
+fn checkpoint_record(
+    state: &ThreadState,
+    state_id: &str,
+    base: u64,
+    payload: &str,
+) -> Result<Record, StoreError> {
+    let revision = base + 1;
+    let whole = || Record::Checkpoint {
+        payload: payload.to_owned(),
+        revision,
+        state: state_id.to_owned(),
+    };
+    let held = state.patch_base(state_id, base);
+    if sim::mutated(sim::Mutation::ResidentWriteWholeState) {
+        return Ok(whole());
+    }
+    let Some(held) = held else {
+        return Ok(whole());
+    };
+    Ok(
+        match nanocode_turnlog::diff_patch(&held.payload, payload)? {
+            Some(edits) => Record::Patched {
+                base,
+                edits,
+                revision,
+                state: state_id.to_owned(),
+            },
+            None => whole(),
+        },
+    )
 }
 
 impl StateStore for ThreadStore {

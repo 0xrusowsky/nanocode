@@ -607,6 +607,9 @@ default_table='
 1 canary_thread_scope_agent_reopen_reads_history canary:16 --scenario thread_scope --mutation agent_reopen_reads_history
 1 canary_thread_scope_cell_reopen_reads_history canary:16 --scenario thread_scope --mutation cell_reopen_reads_history
 1 canary_thread_scope_first_turn_restores_history canary:16 --scenario thread_scope --mutation first_turn_restores_history
+1 canary_thread_scope_resident_write_whole_state canary:16 --scenario thread_scope --mutation resident_write_whole_state
+1 canary_thread_scope_stored_never_pruned canary:16 --scenario thread_scope --mutation stored_never_pruned
+1 canary_thread_scope_pruned_before_cached canary:16 --scenario thread_scope --mutation pruned_before_cached
 1 canary_thread_scope_turn_rereads_session canary:16 --scenario thread_scope --mutation turn_rereads_session
 1 canary_thread_scope_stored_key_reads_old_sections canary:16 --scenario thread_scope --mutation stored_key_reads_old_sections
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request

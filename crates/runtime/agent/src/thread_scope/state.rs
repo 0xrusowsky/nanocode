@@ -19,6 +19,7 @@ use crate::durability::{
 };
 
 pub(crate) const RESERVED_KEY: &str = "$thread_reserved";
+pub(crate) const UNSCOPED: &str = "";
 pub(crate) const UNTAGGED: char = '{';
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -180,6 +181,9 @@ pub struct ThreadState {
     pub(crate) cached: OrdMap<Arc<str>, u64>,
     pub(crate) cells: OrdMap<(Arc<str>, u64), Vector<Box<RawValue>>>,
     pub(crate) checkpoints: OrdMap<Arc<str>, Arc<Checkpoint>>,
+    pub(crate) written: OrdSet<Arc<str>>,
+    pub(crate) named: OrdMap<Digest, u32>,
+    pub(crate) pending: OrdMap<Digest, OrdMap<Arc<str>, u64>>,
     pub(crate) stored: OrdMap<Arc<str>, Arc<str>>,
     pub(crate) hosts: OrdMap<Arc<str>, Box<RawValue>>,
     pub(crate) holds: OrdMap<Arc<str>, Arc<Hold>>,
@@ -696,6 +700,11 @@ impl ThreadState {
         for digest in self.cache_only.iter() {
             put("cache_only", digest);
         }
+        for (digest, sessions) in self.pending.iter() {
+            for (session, row) in sessions.iter() {
+                put("pending", &(digest, session.as_ref(), row));
+            }
+        }
         for ((session, cell), updates) in self.cells.iter() {
             put("cell", &(session.as_ref(), cell, updates));
         }
@@ -789,10 +798,138 @@ impl ThreadState {
         while self.events.front().is_some_and(|front| !kept(front.row)) {
             self.events.pop_front();
         }
-        while self.facts.front().is_some_and(|front| !kept(front.row)) {
+        while let Some(front) = self.facts.front().cloned()
+            && !kept(front.row)
+        {
             self.facts.pop_front();
             self.fact_base += 1;
+            self.unname(&front);
         }
+        self.prune();
+    }
+
+    fn blob_names(&self, fact: &StoredFact) -> Vec<Digest> {
+        let mut names = Vec::new();
+        let named: Result<_, std::convert::Infallible> = fact.try_map(
+            |value| {
+                if let Value::Blob(blob) = value
+                    && let Some(digest) = self.blobs.get(blob.index() as usize)
+                {
+                    names.push(*digest);
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        let Ok(_) = named;
+        names
+    }
+
+    fn unname(&mut self, kept: &KeptFact) {
+        let session: Arc<str> = Arc::from(kept.state.as_deref().unwrap_or(UNSCOPED));
+        for digest in self.blob_names(&kept.fact) {
+            let held = self.named.get(&digest).copied().unwrap_or_default();
+            assert!(
+                held > 0,
+                "a fact leaving the thread named a blob it counted"
+            );
+            if held == 1 {
+                self.named.remove(&digest);
+            } else {
+                self.named.insert(digest, held - 1);
+            }
+            let mut sessions = self.pending.get(&digest).cloned().unwrap_or_default();
+            let last = sessions.get(&session).copied().unwrap_or_default();
+            sessions.insert(Arc::clone(&session), last.max(kept.row));
+            self.pending.insert(digest, sessions);
+        }
+    }
+
+    fn covered(&self, sessions: &OrdMap<Arc<str>, u64>) -> bool {
+        sessions.iter().all(|(session, row)| {
+            session.as_ref() != UNSCOPED
+                && self.cached.get(session).is_some_and(|cached| cached > row)
+        })
+    }
+
+    fn prune(&mut self) {
+        if super::sim::mutated(super::sim::Mutation::StoredNeverPruned) {
+            return;
+        }
+        let eager = super::sim::mutated(super::sim::Mutation::PrunedBeforeCached);
+        let pruned: Vec<Digest> = self
+            .pending
+            .iter()
+            .filter(|(digest, sessions)| {
+                !self.named.contains_key(*digest)
+                    && !self.cache_only.contains(*digest)
+                    && !self.folds_name(digest)
+                    && (eager || self.covered(sessions))
+            })
+            .map(|(digest, _)| *digest)
+            .collect();
+        for digest in pruned {
+            self.pending.remove(&digest);
+            self.stored.remove(digest.key().as_str());
+            assert!(
+                self.blob_body(&digest).is_none(),
+                "a pruned blob's body leaves the thread"
+            );
+        }
+    }
+
+    pub(crate) fn renamed(&mut self, pending: Option<Vec<(Digest, Vec<(String, u64)>)>>) {
+        assert!(
+            self.named.is_empty(),
+            "a decoded thread counts its names once"
+        );
+        let facts: Vec<Arc<KeptFact>> = self.facts.iter().cloned().collect();
+        for kept in &facts {
+            for digest in self.blob_names(&kept.fact) {
+                let held = self.named.get(&digest).copied().unwrap_or_default();
+                self.named.insert(digest, held + 1);
+            }
+        }
+        match pending {
+            Some(pending) => {
+                for (digest, sessions) in pending {
+                    let sessions = sessions
+                        .into_iter()
+                        .map(|(session, row)| (Arc::from(session.as_str()), row))
+                        .collect();
+                    self.pending.insert(digest, sessions);
+                }
+            }
+            None => {
+                let sessions: OrdMap<Arc<str>, u64> = self
+                    .logging
+                    .keys()
+                    .map(|session| (Arc::clone(session), self.row))
+                    .collect();
+                let held: Vec<Digest> = self
+                    .blobs
+                    .iter()
+                    .filter(|digest| self.blob_body(digest).is_some())
+                    .copied()
+                    .collect();
+                for digest in held {
+                    self.pending.insert(digest, sessions.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pending_parts(&self) -> Vec<(Digest, Vec<(String, u64)>)> {
+        self.pending
+            .iter()
+            .map(|(digest, sessions)| {
+                let sessions = sessions
+                    .iter()
+                    .map(|(session, row)| (session.as_ref().to_owned(), *row))
+                    .collect();
+                (*digest, sessions)
+            })
+            .collect()
     }
 
     pub(crate) fn weighed(&self) -> usize {
@@ -896,13 +1033,15 @@ impl ThreadState {
                 revision,
                 state,
             } => {
+                let state: Arc<str> = Arc::from(state.as_str());
                 self.checkpoints.insert(
-                    Arc::from(state.as_str()),
+                    Arc::clone(&state),
                     Arc::new(Checkpoint {
                         payload: payload.clone(),
                         revision: *revision,
                     }),
                 );
+                self.written.insert(state);
                 Ok(())
             }
             Record::Patched {
@@ -1043,6 +1182,10 @@ impl ThreadState {
         self.lower(seq, fact, state, row)?;
         self.named_by_values(fact);
         self.index_blob(fact);
+        for digest in self.blob_names(fact) {
+            let held = self.named.get(&digest).copied().unwrap_or_default();
+            self.named.insert(digest, held + 1);
+        }
         if let Some(state) = state {
             self.logged(state, seq);
             let bytes = serde_json::to_string(fact).map_err(invalid)?.len() as u64;
@@ -1239,9 +1382,26 @@ impl ThreadState {
                     "checkpoint {state} patches revision {base}, which the scope does not hold"
                 ))
             })??;
-        self.checkpoints
-            .insert(Arc::from(state), Arc::new(Checkpoint { payload, revision }));
+        let state: Arc<str> = Arc::from(state);
+        self.checkpoints.insert(
+            Arc::clone(&state),
+            Arc::new(Checkpoint { payload, revision }),
+        );
+        self.written.insert(state);
         Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn patch_base(&self, state: &str, revision: u64) -> Option<&Checkpoint> {
+        let held = self.checkpoints.get(state)?;
+        if held.revision != revision || !self.written.contains(state) {
+            return None;
+        }
+        assert!(
+            revision > 0,
+            "a checkpoint a row wrote holds a revision past the empty state"
+        );
+        Some(held)
     }
 
     fn host_field(&mut self, key: &str, value: &RawValue, row: u64) -> Result<(), StoreError> {
@@ -1262,6 +1422,7 @@ impl ThreadState {
             self.cached.insert(Arc::from(state), row);
             let replaced = replaced.as_deref().and_then(Self::cached_blob);
             self.recached(state, replaced, value);
+            self.prune();
         }
         Ok(())
     }

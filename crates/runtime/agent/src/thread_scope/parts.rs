@@ -22,6 +22,8 @@ struct Meta {
     legacy: Option<Legacy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cache_only: Vec<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Vec<(Digest, Vec<(String, u64)>)>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -162,6 +164,7 @@ pub(crate) fn encode(state: &ThreadState, rows: usize) -> Vec<Part> {
             fact_base: state.fact_base,
             legacy: state.legacy,
             cache_only: state.cache_only.iter().copied().collect(),
+            pending: Some(state.pending_parts()),
         }),
     }];
     assert_eq!(
@@ -363,6 +366,7 @@ pub(crate) fn decode(parts: Vec<Part>) -> Result<ThreadState, StoreError> {
         }
         state.admitted.insert(turn.first, Arc::clone(id));
     }
+    state.renamed(meta.pending);
     Ok(state)
 }
 

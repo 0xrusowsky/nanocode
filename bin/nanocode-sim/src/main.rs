@@ -92,6 +92,7 @@ mod streams;
 mod sync;
 mod tasks;
 mod threadcompat;
+mod threadgrowth;
 mod threadholds;
 mod threadimport;
 mod threadjournals;

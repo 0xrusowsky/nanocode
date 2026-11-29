@@ -39,7 +39,7 @@ pub use layouts::{
     CHILD_SCOPE_CHARS, CHILD_SCOPE_DIGEST_BYTES, Layout, LayoutError, child_scope_key,
     child_scope_keyed,
 };
-pub use patch::apply as apply_patch;
+pub use patch::{apply as apply_patch, diff as diff_patch};
 pub use record::{Outcome, Record, Status, decode, encode};
 pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};

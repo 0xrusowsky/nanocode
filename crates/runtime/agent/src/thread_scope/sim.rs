@@ -54,10 +54,13 @@ pub enum Mutation {
     FacadeOnlyChildScope,
     CellReopenReadsHistory,
     SecondClaimCold,
+    ResidentWriteWholeState,
+    StoredNeverPruned,
+    PrunedBeforeCached,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 37] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -92,6 +95,9 @@ impl Mutation {
         Self::ChildSnapshotsEveryRow,
         Self::CellReopenReadsHistory,
         Self::SecondClaimCold,
+        Self::ResidentWriteWholeState,
+        Self::StoredNeverPruned,
+        Self::PrunedBeforeCached,
     ];
 
     #[must_use]
@@ -146,6 +152,9 @@ impl Mutation {
             Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::CellReopenReadsHistory => "cell_reopen_reads_history",
             Self::SecondClaimCold => "second_claim_cold",
+            Self::ResidentWriteWholeState => "resident_write_whole_state",
+            Self::StoredNeverPruned => "stored_never_pruned",
+            Self::PrunedBeforeCached => "pruned_before_cached",
         }
     }
 

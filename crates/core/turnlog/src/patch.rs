@@ -46,7 +46,7 @@ fn common(left: &[u8], right: &[u8]) -> usize {
             .count()
 }
 
-pub(crate) fn diff(base: &str, new: &str) -> Result<Option<Box<RawValue>>, StoreError> {
+pub fn diff(base: &str, new: &str) -> Result<Option<Box<RawValue>>, StoreError> {
     let window = copy_width(base.len());
     let (old, now) = (base.as_bytes(), new.as_bytes());
     if old.len() < window || now.len() < window {

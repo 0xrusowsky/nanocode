@@ -2193,6 +2193,14 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
             flag(&world.wrong, wrong);
         }
     }
+    if !twice && world.wrong.read(Option::is_none) {
+        let growth = self::world(&mut rng, time);
+        crate::threadgrowth::run(&mut rng, &growth);
+        growth.net.nodes.set(Vec::new());
+        if let Some(wrong) = growth.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
     if world.wrong.read(Option::is_none) {
         let handover = self::world(&mut rng, time);
         crate::handover::run(&mut rng, &handover, &mut stats);

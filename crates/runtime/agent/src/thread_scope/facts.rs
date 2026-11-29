@@ -55,9 +55,16 @@ pub(super) fn refused(error: ScopeError) -> StoreError {
     }
 }
 
+struct Older {
+    through: u64,
+    facts: Vec<(u64, StoredFact)>,
+    bodies: history::Bodies,
+}
+
 fn wanted(
     state: &ThreadState,
     facts: &[(u64, StoredFact)],
+    bodies: &history::Bodies,
 ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
     let mut blobs = BTreeMap::new();
     for (seq, fact) in facts {
@@ -72,9 +79,14 @@ fn wanted(
                         blob.index()
                     ))
                 })?;
-                let body = state.blob_body(digest).ok_or_else(|| {
-                    StoreError::Backend(format!("fact {seq} names a blob whose body is missing"))
-                })?;
+                let body = state
+                    .blob_body(digest)
+                    .or_else(|| bodies.get(digest.key().as_str()).map(String::as_str))
+                    .ok_or_else(|| {
+                        StoreError::Backend(format!(
+                            "fact {seq} names a blob whose body is missing"
+                        ))
+                    })?;
                 let json = RawValue::from_string(body.to_owned()).map_err(|error| {
                     StoreError::Backend(format!("the blob fact {seq} names is not JSON: {error}"))
                 })?;
@@ -88,26 +100,28 @@ fn wanted(
     Ok(blobs)
 }
 
-fn behind(state: &ThreadState, older: Option<&(u64, Vec<(u64, StoredFact)>)>, after: u64) -> bool {
-    let through = older.map_or(after, |(through, _)| *through);
+fn behind(state: &ThreadState, older: Option<&Older>, after: u64) -> bool {
+    let through = older.map_or(after, |older| older.through);
     state.fact_base() > through
 }
 
 fn replayed(
     state: &ThreadState,
     scope: &FactScope,
-    older: Option<&(u64, Vec<(u64, StoredFact)>)>,
+    older: Option<&Older>,
     after: u64,
 ) -> Result<Replay, StoreError> {
+    let empty = history::Bodies::new();
+    let bodies = older.map_or(&empty, |older| &older.bodies);
     let (after, mut facts) = match older {
-        Some((through, older)) => {
+        Some(Older { through, facts, .. }) => {
             if state.fact_base() > *through {
                 return Err(StoreError::NotCommitted(format!(
                     "the thread keeps facts from {} on, past the facts up to {through} this append read from its history; replay and append again",
                     state.fact_base() + 1
                 )));
             }
-            (*through, older.clone())
+            (*through, facts.clone())
         }
         None => (after, Vec::new()),
     };
@@ -123,7 +137,7 @@ fn replayed(
             .filter(|(_, kept)| in_scope(scope, kept.state.as_deref(), &kept.fact))
             .map(|(seq, kept)| (seq, kept.fact.clone())),
     );
-    let blobs = wanted(state, &facts)?;
+    let blobs = wanted(state, &facts, bodies)?;
     Ok(Replay {
         snapshot: None,
         facts,
@@ -137,13 +151,15 @@ async fn read(
     scope: &FactScope,
     after: u64,
     from: Option<u64>,
-) -> Result<Vec<(u64, StoredFact)>, StoreError> {
-    Ok(history::facts(&log.host, &log.scope, state, after, from)
-        .await?
+) -> Result<(Vec<(u64, StoredFact)>, history::Bodies), StoreError> {
+    let (facts, bodies) =
+        history::facts_with_bodies(&log.host, &log.scope, state, after, from).await?;
+    let facts = facts
         .into_iter()
         .filter(|(_, held, fact)| in_scope(scope, held.as_deref(), fact))
         .map(|(seq, _, fact)| (seq, fact))
-        .collect())
+        .collect();
+    Ok((facts, bodies))
 }
 
 fn cached(state: &ThreadState, scope: &FactScope) -> Result<Option<Snapshot>, StoreError> {
@@ -190,8 +206,8 @@ impl Scoped {
         let from = snapshot
             .as_ref()
             .and_then(|_| state.cached_row(&self.scope.state));
-        let facts = read(&self.log, state, &self.scope, after, from).await?;
-        let blobs = wanted(state, &facts)?;
+        let (facts, bodies) = read(&self.log, state, &self.scope, after, from).await?;
+        let blobs = wanted(state, &facts, &bodies)?;
         Ok(Replay {
             snapshot,
             facts,
@@ -199,7 +215,7 @@ impl Scoped {
         })
     }
 
-    async fn older(&self, after: u64) -> Result<Option<(u64, Vec<(u64, StoredFact)>)>, StoreError> {
+    async fn older(&self, after: u64) -> Result<Option<Older>, StoreError> {
         let state = self.state()?;
         let through = state.fact_base();
         if after >= through {
@@ -208,9 +224,13 @@ impl Scoped {
         let from = cached(&state, &self.scope)?
             .filter(|snapshot| snapshot.seq <= after)
             .and_then(|_| state.cached_row(&self.scope.state));
-        let mut older = read(&self.log, &state, &self.scope, after, from).await?;
-        older.retain(|(seq, _)| *seq <= through);
-        Ok(Some((through, older)))
+        let (mut facts, bodies) = read(&self.log, &state, &self.scope, after, from).await?;
+        facts.retain(|(seq, _)| *seq <= through);
+        Ok(Some(Older {
+            through,
+            facts,
+            bodies,
+        }))
     }
 }
 
