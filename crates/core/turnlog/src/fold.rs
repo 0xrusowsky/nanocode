@@ -167,6 +167,13 @@ impl Paged {
     }
 }
 
+const fn digits(value: u64) -> usize {
+    match value.checked_ilog10() {
+        Some(log) => log as usize + 1,
+        None => 1,
+    }
+}
+
 fn segment_page_key(run: Run, level: usize, first: u64) -> String {
     format!("{SEGMENT_PAGE_PREFIX}{}{level:02x}{first:016x}", run.code())
 }
@@ -2675,18 +2682,32 @@ impl Fold {
     }
 
     fn tail_bytes(&self, run: Run) -> usize {
+        let zero = match run {
+            Run::Events => Record::Segment {
+                first: 0,
+                last: 0,
+                row: 0,
+            },
+            Run::Facts => Record::Facts {
+                first: 0,
+                last: 0,
+                row: 0,
+            },
+        };
+        let line = crate::encode(std::slice::from_ref(&zero)).map_or(0, |line| line.len());
+        let fields = digits(0) * 3;
+        let pair = format!("[{},{}],", 0, 0).len() - digits(0) * 2;
         self.run_tail(run)
             .iter()
             .map(|segment| {
-                let (first, last, row) = (segment.first, segment.last, segment.row);
-                let record = match run {
-                    Run::Events => Record::Segment { first, last, row },
-                    Run::Facts => Record::Facts { first, last, row },
-                };
                 let end = self
-                    .recorded_end(row)
-                    .map_or(0, |end| format!("[{row},{end}],").len());
-                crate::encode(std::slice::from_ref(&record)).map_or(0, |line| line.len()) + end
+                    .recorded_end(segment.row)
+                    .map_or(0, |end| pair + digits(segment.row) + digits(end));
+                line - fields
+                    + digits(segment.first)
+                    + digits(segment.last)
+                    + digits(segment.row)
+                    + end
             })
             .sum()
     }
