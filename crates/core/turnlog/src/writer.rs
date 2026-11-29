@@ -3411,11 +3411,21 @@ impl Writing {
     }
 
     pub async fn retired(&mut self, id: &str) -> Result<Option<crate::Retired>, StoreError> {
-        let cold = self.writer.fold.retired_cold(id);
-        if !cold.is_empty() {
+        let mut warmed = Vec::new();
+        loop {
+            let cold = self.writer.fold.retired_cold(id);
+            if cold.is_empty() {
+                return Ok(self.writer.fold.retired(id));
+            }
+            if let Some(missing) = cold.iter().find(|key| warmed.contains(*key)) {
+                return Err(StoreError::Backend(format!(
+                    "turn log {} lists retired run page {missing}, which it does not store",
+                    self.scope
+                )));
+            }
             self.warm_owners(&cold).await?;
+            warmed.extend(cold);
         }
-        Ok(self.writer.fold.retired(id))
     }
 
     async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
@@ -4372,10 +4382,29 @@ impl Writing {
         if Formats::writes(Layout::PagedRoot)
             && !crate::sim::mutated(crate::sim::Mutation::RetiredInline)
             && writer.fold.paging_due(writer.state)
-            && let Some(page) = writer.fold.retired_page()?
+            && let Some(pages) = writer.fold.retired_page()?
         {
-            writer.fold.apply(&page, None)?;
-            writer.buffer.push(page);
+            for page in pages {
+                writer.fold.apply(&page, None)?;
+                writer.buffer.push(page);
+            }
+            while let Some(cold) = writer.fold.retired_merge() {
+                if !cold.is_empty() {
+                    warm(
+                        &*self.host,
+                        &self.scope,
+                        &mut writer.fold,
+                        &mut writer.stats,
+                        &mut writer.chains,
+                        &cold,
+                    )
+                    .await?;
+                }
+                for page in writer.fold.retired_merged()? {
+                    writer.fold.apply(&page, None)?;
+                    writer.buffer.push(page);
+                }
+            }
         }
         if Formats::writes(Layout::PagedRoot) {
             while let Some(page) = writer.fold.segment_page(writer.state)? {

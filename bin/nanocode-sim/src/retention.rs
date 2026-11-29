@@ -7,7 +7,7 @@ use nanocode_durability_core::{
 use nanocode_sync::FutureExt;
 use nanocode_turnlog::{
     Event, Floor, LogHost, MemoryLog, Phase, Point, RETIRED_KEY, RETIRED_PAGE_PREFIX,
-    RETIRED_PAGES_KEY, Record, SCAN_END, TurnLog, Writing, cache_key,
+    RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Record, SCAN_END, TurnLog, Writing, cache_key,
     sim::{self as log_sim, Mutation as Rule},
 };
 use serde_json::{json, value::RawValue};
@@ -35,15 +35,19 @@ pub enum RetentionMutation {
     DropsRetired,
     ReadsEmpty,
     RetiredInline,
+    RunsUnmerged,
+    MergeDrops,
 }
 
 impl RetentionMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::None,
         Self::SkipsDrop,
         Self::DropsRetired,
         Self::ReadsEmpty,
         Self::RetiredInline,
+        Self::RunsUnmerged,
+        Self::MergeDrops,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -59,6 +63,8 @@ impl RetentionMutation {
             Self::DropsRetired => "compaction_drops_retired",
             Self::ReadsEmpty => "compacted_reads_empty",
             Self::RetiredInline => "paged_root_retired_inline",
+            Self::RunsUnmerged => "paged_root_runs_unmerged",
+            Self::MergeDrops => "paged_root_merge_drops",
         }
     }
 
@@ -77,6 +83,8 @@ impl RetentionMutation {
             Self::DropsRetired => Rule::CompactionDropsRetired,
             Self::ReadsEmpty => Rule::CompactedReadsEmpty,
             Self::RetiredInline => Rule::RetiredInline,
+            Self::RunsUnmerged => Rule::RetiredRunsUnmerged,
+            Self::MergeDrops => Rule::RetiredMergeDrops,
         }
     }
 }
@@ -330,6 +338,7 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
         if !records.is_empty()
             && records.iter().all(|record| {
                 matches!(record, Record::Stored { key, .. } if key.starts_with(RETIRED_PAGE_PREFIX))
+                    || matches!(record, Record::Host { key, .. } if key == RETIRED_RUN_KEY)
             })
         {
             paged += 1;
@@ -341,6 +350,9 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
                 }
                 Record::Stored { key, value } if key.starts_with(RETIRED_PAGE_PREFIX) => {
                     retired += (key.len() + value.len()) as u64;
+                }
+                Record::Host { key, value } if key == RETIRED_RUN_KEY => {
+                    retired += value.get().len() as u64;
                 }
                 _ => {}
             }
@@ -518,6 +530,7 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
         stats.rows_peak = stats.rows_peak.max(now.rows);
         let plain = now.plain - now.retired;
         let rows = now.rows - now.paged;
+        let (runs, retired) = ready(log.read(|fold| (fold.retired_pages(), fold.retired_turns())));
         if step <= WARMUP {
             rows_warm = rows_warm.max(rows);
             plain_warm = plain_warm.max(plain);
@@ -526,6 +539,11 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
             return Err(format!(
                 "after {step} turns the newest head carries {} bytes of retired turns, more than {ROWS_SLACK} x the {} bytes of everything else in it besides its {} byte retired page filters, with retention {retain}",
                 now.resident, now.head, now.filter
+            ));
+        } else if runs > 1 + retired.max(1).ilog2() as usize {
+            return Err(format!(
+                "after {step} turns the head lists {runs} retired runs ({} bytes) for {retired} retired turns, more than 1 + log2 of them, with retention {retain}",
+                now.filter
             ));
         } else if rows > ROWS_SLACK * rows_warm || plain > ROWS_SLACK * plain_warm {
             return Err(format!(

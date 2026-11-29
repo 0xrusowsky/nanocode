@@ -26,7 +26,7 @@ pub use effect::{EffectClass, Effects};
 pub use file::{FileLog, FileOptions};
 pub use fold::{
     CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY, FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall,
-    Phase, Pinned, RETIRED_KEY, RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, Recovered, Retired, Retry,
+    Phase, Pinned, RETIRED_KEY, RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Retired, Retry,
     SEGMENT_PAGE_PREFIX, SEGMENT_PAGES_KEY, Segment, Turn, cache_key, input_digest, internal_host, tag,
 };
 pub use formats::{Encoder, Format, FormatError, Formats, Release, Stamp};

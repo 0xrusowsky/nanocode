@@ -355,6 +355,7 @@ pub const FLOOR_KEY: &str = "$turnlog_floor";
 pub const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
 pub const RETIRED_PAGES_KEY: &str = "$turnlog_retired_pages";
 pub const RETIRED_PAGE_PREFIX: &str = "$turnlog_retired_page\n";
+pub const RETIRED_RUN_KEY: &str = "$turnlog_retired_run";
 pub const SEGMENT_PAGES_KEY: &str = "$turnlog_segment_pages";
 pub const SEGMENT_PAGE_PREFIX: &str = "$turnlog_segment_page\n";
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
@@ -390,86 +391,64 @@ fn text(row: &[u8], from: usize, to: usize) -> Result<&str, StoreError> {
     std::str::from_utf8(&row[from..to]).map_err(invalid)
 }
 
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+const RETIRED_LEAF: usize = crate::codec::WINDOW / RETIRED_ROW;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+struct RetiredRun(u64, u64, u64);
+
+impl RetiredRun {
+    fn leaf_key(self, leaf: u64) -> String {
+        format!("{RETIRED_PAGE_PREFIX}{:04x}l{leaf:08x}", self.0)
+    }
+
+    fn fence_key(self) -> String {
+        format!("{RETIRED_PAGE_PREFIX}{:04x}f", self.0)
+    }
+
+    fn keys(self) -> impl Iterator<Item = String> {
+        (self.2 > 1)
+            .then(|| self.fence_key())
+            .into_iter()
+            .chain((0..self.2).map(move |leaf| self.leaf_key(leaf)))
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RetiredPage {
-    count: u64,
-    hashes: u32,
-    #[serde(with = "filter_bits")]
-    bits: Vec<u64>,
+struct RetiredRuns {
+    next: u64,
+    runs: Vec<RetiredRun>,
 }
 
-mod filter_bits {
-    use nanocode_sys::base64::URL_SAFE_NO_PAD;
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredChange {
+    change: u64,
+    merged: bool,
+    run: RetiredRun,
+}
 
-    pub(super) fn serialize<S: Serializer>(bits: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
-        let bytes = bits
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<_>>();
-        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(bytes))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u64>, D::Error> {
-        let text = <&str>::deserialize(deserializer)?;
-        let bytes = URL_SAFE_NO_PAD.decode(text).map_err(D::Error::custom)?;
-        if bytes.is_empty() || bytes.len() % size_of::<u64>() != 0 {
-            return Err(D::Error::custom("a retired page filter holds whole words"));
+fn retired_value_of<'a>(
+    entries: impl Iterator<Item = (&'a u128, &'a Retired)>,
+) -> Result<Box<RawValue>, StoreError> {
+    use std::fmt::Write as _;
+    let mut rows = String::new();
+    let mut hands = BTreeMap::new();
+    for (id, entry) in entries {
+        write!(
+            rows,
+            "{id:032x}{:032x}{:016x}{:016x}{}",
+            entry.digest,
+            entry.first,
+            entry.last,
+            outcome_code(entry.outcome)
+        )
+        .map_err(invalid)?;
+        if let Some(hand) = &entry.hand {
+            hands.insert(format!("{id:032x}"), hand.clone());
         }
-        Ok(bytes
-            .chunks_exact(size_of::<u64>())
-            .map(|word| u64::from_le_bytes(word.try_into().expect("a chunk is one word")))
-            .collect())
     }
-}
-
-impl RetiredPage {
-    fn of(tags: &[u128], total: u64) -> Self {
-        assert!(!tags.is_empty(), "a retired page holds a turn");
-        assert!(
-            total >= tags.len() as u64,
-            "a page's turns are among the retired"
-        );
-        let count = tags.len() as f64;
-        let ln2 = std::f64::consts::LN_2;
-        let wanted = (count * (total as f64).ln() / (ln2 * ln2)).ceil();
-        let words = (wanted / f64::from(u64::BITS)).ceil().max(1.0) as usize;
-        let bits = words as f64 * f64::from(u64::BITS);
-        let hashes = (bits / count * ln2).round().max(1.0) as u32;
-        let mut page = Self {
-            count: tags.len() as u64,
-            hashes,
-            bits: vec![0; words],
-        };
-        for tag in tags {
-            for bit in page.positions(*tag).collect::<Vec<_>>() {
-                page.bits[bit / u64::BITS as usize] |= 1 << (bit % u64::BITS as usize);
-            }
-        }
-        page
-    }
-
-    fn positions(&self, tag: u128) -> impl Iterator<Item = usize> + '_ {
-        let width = (self.bits.len() * u64::BITS as usize) as u64;
-        let low = tag as u64;
-        let high = (tag >> u64::BITS) as u64 | 1;
-        (0..u64::from(self.hashes)).map(move |at| {
-            usize::try_from(low.wrapping_add(at.wrapping_mul(high)) % width)
-                .expect("a filter position fits in usize")
-        })
-    }
-
-    fn holds(&self, tag: u128) -> bool {
-        self.positions(tag)
-            .all(|bit| self.bits[bit / u64::BITS as usize] & (1 << (bit % u64::BITS as usize)) != 0)
-    }
-}
-
-fn retired_page_key(page: usize) -> String {
-    format!("{RETIRED_PAGE_PREFIX}{page:016x}")
+    serde_json::value::to_raw_value(&RetiredIndex { hands, rows }).map_err(invalid)
 }
 
 fn retired_entries(value: &str) -> Result<Vec<(u128, Retired)>, StoreError> {
@@ -595,7 +574,7 @@ pub struct Fold {
     seq: u64,
     stored: BTreeMap<String, String>,
     retired: BTreeMap<u128, Retired>,
-    retired_pages: Vec<RetiredPage>,
+    retired_runs: RetiredRuns,
     turns: Vec<Turn>,
     wakes: Wakes,
 }
@@ -720,7 +699,6 @@ impl Fold {
     fn take(&mut self, record: Record, row: Option<u64>) -> Result<(), StoreError> {
         match record {
             Record::Stored { key, value } => {
-                self.page_retired(&key, &value)?;
                 self.page_segments(&key, &value)?;
                 self.dead.remove(&key);
                 self.stored.insert(key, value);
@@ -2197,43 +2175,78 @@ impl Fold {
         if let Some(retired) = self.retired.get(&tag) {
             return Some(retired.clone());
         }
-        self.candidates(tag).find_map(|key| {
-            let value = self.stored(&key).unwrap_or_else(|| {
-                panic!("retired page {key} may hold turn {id} but is cold: warm Fold::retired_cold first")
-            });
-            retired_entries(value)
-                .expect("a stored retired page decodes")
-                .into_iter()
-                .find_map(|(held, retired)| (held == tag).then_some(retired))
+        self.retired_runs.runs.iter().rev().find_map(|run| {
+            self.run_lookup(*run, tag).unwrap_or_else(|key| {
+                panic!("retired run page {key} may hold turn {id} but is cold: warm Fold::retired_cold first")
+            })
         })
     }
 
-    fn candidates(&self, tag: u128) -> impl Iterator<Item = String> + '_ {
-        self.retired_pages
-            .iter()
-            .enumerate()
-            .filter(move |(_, page)| page.holds(tag))
-            .map(|(at, _)| retired_page_key(at))
+    fn run_leaf(&self, run: RetiredRun, tag: u128) -> Result<u64, String> {
+        if run.2 <= 1 {
+            return Ok(0);
+        }
+        let key = run.fence_key();
+        let Some(value) = self.stored(&key) else {
+            return Err(key);
+        };
+        let fences: Vec<String> =
+            serde_json::from_str(value).expect("a stored retired run fence decodes");
+        let at = fences.partition_point(|first| {
+            u128::from_str_radix(first, 16).expect("a retired run fence is a tag") <= tag
+        });
+        Ok(at.saturating_sub(1) as u64)
+    }
+
+    fn run_lookup(&self, run: RetiredRun, tag: u128) -> Result<Option<Retired>, String> {
+        let key = run.leaf_key(self.run_leaf(run, tag)?);
+        let Some(value) = self.stored(&key) else {
+            return Err(key);
+        };
+        Ok(retired_entries(value)
+            .expect("a stored retired run leaf decodes")
+            .into_iter()
+            .find_map(|(held, retired)| (held == tag).then_some(retired)))
+    }
+
+    fn run_entries(&self, run: RetiredRun) -> Result<Vec<(u128, Retired)>, StoreError> {
+        let mut entries = Vec::new();
+        for leaf in 0..run.2 {
+            let key = run.leaf_key(leaf);
+            let value = self
+                .stored(&key)
+                .ok_or_else(|| invalid(format!("retired run page {key} is cold")))?;
+            entries.extend(retired_entries(value)?);
+        }
+        Ok(entries)
     }
 
     #[must_use]
     pub fn retired_cold(&self, id: &str) -> Vec<String> {
-        self.candidates(tag(id))
-            .filter(|key| self.stored(key).is_none())
+        let tag = tag(id);
+        if self.retired.contains_key(&tag) {
+            return Vec::new();
+        }
+        self.retired_runs
+            .runs
+            .iter()
+            .filter_map(|run| self.run_lookup(*run, tag).err())
             .collect()
     }
 
     #[must_use]
     pub fn retired_pages_cold(&self) -> Vec<String> {
-        (0..self.retired_pages.len())
-            .map(retired_page_key)
+        self.retired_runs
+            .runs
+            .iter()
+            .flat_map(|run| run.keys())
             .filter(|key| self.stored(key).is_none())
             .collect()
     }
 
     #[must_use]
     pub fn retired_pages(&self) -> usize {
-        self.retired_pages.len()
+        self.retired_runs.runs.len()
     }
 
     pub(crate) fn paging_due(&self, head: usize) -> bool {
@@ -2258,40 +2271,115 @@ impl Fold {
         self.retired.len() * RETIRED_ROW + lists
     }
 
-    pub(crate) fn retired_page(&self) -> Result<Option<Record>, StoreError> {
+    fn run_records(
+        &self,
+        entries: &[(u128, Retired)],
+        merged: bool,
+    ) -> Result<Vec<Record>, StoreError> {
+        let slot = self.retired_runs.runs.len() - usize::from(merged) * 2;
+        let run = RetiredRun(
+            slot as u64,
+            entries.len() as u64,
+            entries.chunks(RETIRED_LEAF).len() as u64,
+        );
+        let mut records = Vec::new();
+        let mut fences = Vec::new();
+        for (leaf, chunk) in (0..).zip(entries.chunks(RETIRED_LEAF)) {
+            fences.push(format!("{:032x}", chunk[0].0));
+            records.push(Record::Stored {
+                key: run.leaf_key(leaf),
+                value: retired_value_of(chunk.iter().map(|(id, retired)| (id, retired)))?
+                    .get()
+                    .to_owned(),
+            });
+        }
+        if run.2 > 1 {
+            records.push(Record::Stored {
+                key: run.fence_key(),
+                value: serde_json::to_string(&fences).map_err(invalid)?,
+            });
+        }
+        records.push(Record::Host {
+            key: RETIRED_RUN_KEY.to_owned(),
+            value: serde_json::value::to_raw_value(&RetiredChange {
+                change: self.retired_runs.next,
+                merged,
+                run,
+            })
+            .map_err(invalid)?,
+        });
+        Ok(records)
+    }
+
+    pub(crate) fn retired_page(&self) -> Result<Option<Vec<Record>>, StoreError> {
         if self.retired.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Record::Stored {
-            key: retired_page_key(self.retired_pages.len()),
-            value: self.retired_value()?.get().to_owned(),
-        }))
+        let entries = self
+            .retired
+            .iter()
+            .map(|(id, retired)| (*id, retired.clone()))
+            .collect::<Vec<_>>();
+        self.run_records(&entries, false).map(Some)
     }
 
-    fn page_retired(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
-        let Some(at) = key.strip_prefix(RETIRED_PAGE_PREFIX) else {
-            return Ok(());
+    pub(crate) fn retired_merge(&self) -> Option<Vec<String>> {
+        if crate::sim::mutated(crate::sim::Mutation::RetiredRunsUnmerged) {
+            return None;
+        }
+        let [.., older, newer] = self.retired_runs.runs.as_slice() else {
+            return None;
         };
-        let at = usize::from_str_radix(at, 16).map_err(invalid)?;
-        if at < self.retired_pages.len() {
+        (older.1 <= 2 * newer.1).then(|| {
+            older
+                .keys()
+                .chain(newer.keys())
+                .filter(|key| key.contains('l') && self.stored(key).is_none())
+                .collect()
+        })
+    }
+
+    pub(crate) fn retired_merged(&self) -> Result<Vec<Record>, StoreError> {
+        let [.., older, newer] = self.retired_runs.runs.as_slice() else {
+            return Err(invalid("a retired merge needs two runs"));
+        };
+        let mut merged = self
+            .run_entries(*older)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        merged.extend(self.run_entries(*newer)?);
+        if crate::sim::mutated(crate::sim::Mutation::RetiredMergeDrops) {
+            merged.pop_last();
+        }
+        let entries = merged.into_iter().collect::<Vec<_>>();
+        self.run_records(&entries, true)
+    }
+
+    fn change_runs(&mut self, value: &RawValue) -> Result<(), StoreError> {
+        let change: RetiredChange = serde_json::from_str(value.get()).map_err(|error| {
+            invalid(format!("turn log retired run does not decode: {error}"))
+        })?;
+        if change.change < self.retired_runs.next {
             return Ok(());
         }
-        if at > self.retired_pages.len() {
+        let runs = &mut self.retired_runs.runs;
+        let slot = runs.len() - usize::from(change.merged) * 2;
+        if change.change != self.retired_runs.next || change.run.0 != slot as u64 {
             return Err(invalid(format!(
-                "retired page {at} follows {} pages",
-                self.retired_pages.len()
+                "retired run change {} at slot {} does not follow change {} over {} runs",
+                change.change,
+                change.run.0,
+                self.retired_runs.next,
+                runs.len()
             )));
         }
-        let entries = retired_entries(value)?;
-        if entries.is_empty() {
-            return Err(invalid(format!("retired page {at} is empty")));
+        if change.merged {
+            runs.truncate(slot);
+        } else {
+            self.retired.clear();
         }
-        for (id, _) in &entries {
-            self.retired.remove(id);
-        }
-        let tags = entries.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        let total = self.retired_turns() as u64 + tags.len() as u64;
-        self.retired_pages.push(RetiredPage::of(&tags, total));
+        runs.push(change.run);
+        self.retired_runs.next = change.change + 1;
         Ok(())
     }
 
@@ -2306,21 +2394,20 @@ impl Fold {
     #[must_use]
     pub fn retired_turns(&self) -> usize {
         let paged = self
-            .retired_pages
+            .retired_runs
+            .runs
             .iter()
-            .map(|page| usize::try_from(page.count).expect("a page count fits in usize"))
+            .map(|run| usize::try_from(run.1).expect("a run count fits in usize"))
             .sum::<usize>();
         self.retired.len() + paged
     }
 
     pub fn retired_tags(&self) -> impl Iterator<Item = u128> + '_ {
-        let paged = (0..self.retired_pages.len()).flat_map(|at| {
-            let key = retired_page_key(at);
-            let value = self.stored(&key).unwrap_or_else(|| {
-                panic!("retired page {key} is cold: warm Fold::retired_pages_cold first")
-            });
-            retired_entries(value)
-                .expect("a stored retired page decodes")
+        let paged = self.retired_runs.runs.iter().flat_map(|run| {
+            self.run_entries(*run)
+                .unwrap_or_else(|error| {
+                    panic!("retired run {} is cold: warm Fold::retired_pages_cold first ({error})", run.0)
+                })
                 .into_iter()
                 .map(|(id, _)| id)
         });
@@ -2332,24 +2419,7 @@ impl Fold {
     }
 
     fn retired_value(&self) -> Result<Box<RawValue>, StoreError> {
-        use std::fmt::Write as _;
-        let mut rows = String::with_capacity(self.retired.len() * RETIRED_ROW);
-        let mut hands = BTreeMap::new();
-        for (id, entry) in &self.retired {
-            write!(
-                rows,
-                "{id:032x}{:032x}{:016x}{:016x}{}",
-                entry.digest,
-                entry.first,
-                entry.last,
-                outcome_code(entry.outcome)
-            )
-            .map_err(invalid)?;
-            if let Some(hand) = &entry.hand {
-                hands.insert(format!("{id:032x}"), hand.clone());
-            }
-        }
-        serde_json::value::to_raw_value(&RetiredIndex { hands, rows }).map_err(invalid)
+        retired_value_of(self.retired.iter())
     }
 
     fn retired_from(&mut self, value: &RawValue) -> Result<(), StoreError> {
@@ -3487,7 +3557,10 @@ impl Fold {
             Fact::Marker(Marker::Status { turn, status }) => {
                 if self.turn(turn).is_none()
                     && (self.retired.contains_key(&tag(turn))
-                        || self.candidates(tag(turn)).next().is_some())
+                        || self.retired_runs.runs.iter().any(|run| {
+                            self.run_lookup(*run, tag(turn))
+                                .map_or(true, |found| found.is_some())
+                        }))
                 {
                     return Ok(());
                 }
@@ -3648,7 +3721,6 @@ impl Fold {
 
     pub fn apply(&mut self, record: &Record, row: Option<u64>) -> Result<(), StoreError> {
         if let Record::Stored { key, value } = record {
-            self.page_retired(key, value)?;
             self.page_segments(key, value)?;
         }
         if let Some(pending) = self.defer(record) {
@@ -3928,13 +4000,14 @@ impl Fold {
                 self.floor = floor;
             }
             Record::Host { key, value } if key == RETIRED_PAGES_KEY => {
-                if !self.retired_pages.is_empty() {
-                    return Err(invalid("turn log retired pages are listed twice"));
+                if self.retired_runs != RetiredRuns::default() {
+                    return Err(invalid("turn log retired runs are listed twice"));
                 }
-                self.retired_pages = serde_json::from_str(value.get()).map_err(|error| {
-                    invalid(format!("turn log retired pages do not decode: {error}"))
+                self.retired_runs = serde_json::from_str(value.get()).map_err(|error| {
+                    invalid(format!("turn log retired runs do not decode: {error}"))
                 })?;
             }
+            Record::Host { key, value } if key == RETIRED_RUN_KEY => self.change_runs(value)?,
             Record::Host { key, value } if key == SEGMENT_PAGES_KEY => {
                 if !self.segment_pages.is_empty() {
                     return Err(invalid("turn log segment pages are listed twice"));
@@ -4304,11 +4377,11 @@ impl Fold {
                 state: state.clone(),
             })?;
         }
-        if !self.retired_pages.is_empty() {
+        if self.retired_runs != RetiredRuns::default() {
             take(Record::Host {
                 key: RETIRED_PAGES_KEY.to_owned(),
-                value: serde_json::value::to_raw_value(&self.retired_pages).map_err(|error| {
-                    invalid(format!("turn log retired pages do not encode: {error}"))
+                value: serde_json::value::to_raw_value(&self.retired_runs).map_err(|error| {
+                    invalid(format!("turn log retired runs do not encode: {error}"))
                 })?,
             })?;
         }
@@ -4470,6 +4543,7 @@ impl Fold {
 #[must_use]
 pub fn internal_host(key: &str) -> bool {
     key == RETIRED_KEY
+        || key == RETIRED_RUN_KEY
         || key == SEGMENT_PAGES_KEY
         || key == FLOOR_KEY
         || key == SEGMENT_ENDS_KEY
