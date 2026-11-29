@@ -35,10 +35,10 @@ pub use session_log::{
     Submitted, TurnRecord, TurnRetry, TurnState, sim as session_log_sim, submission_digest,
 };
 pub use thread_scope::{
-    Done, FinishedFilter, Found, Job, KeptEvent, KeptFact, Lease, Legacy, Moved, Probe, Probes,
-    Probing, Reserved, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals,
-    ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply, ThreadState,
-    ThreadStore, ThreadTurns, ThreadWakes, Window, history as thread_history,
+    Done, FinishedFilter, Found, Job, KeptEvent, KeptFact, Lease, Legacy, Moved, Paged, Probe,
+    Probes, Probing, Reserved, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds,
+    ThreadJournals, ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply,
+    ThreadState, ThreadStore, ThreadTurns, ThreadWakes, Window, history as thread_history,
     sim as thread_scope_sim,
 };
 pub use turn_inbox::{

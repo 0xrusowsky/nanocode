@@ -60,10 +60,11 @@ pub enum Mutation {
     SharesMovedWriter,
     ProbeScansHistory,
     FilterFixedSize,
+    PagesResident,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -104,6 +105,7 @@ impl Mutation {
         Self::SharesMovedWriter,
         Self::ProbeScansHistory,
         Self::FilterFixedSize,
+        Self::PagesResident,
     ];
 
     #[must_use]
@@ -164,6 +166,7 @@ impl Mutation {
             Self::SharesMovedWriter => "shares_moved_writer",
             Self::ProbeScansHistory => "probe_scans_history",
             Self::FilterFixedSize => "filter_fixed_size",
+            Self::PagesResident => "pages_resident",
         }
     }
 

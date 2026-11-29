@@ -331,6 +331,7 @@ pub struct ThreadScopeStats {
     pub probe_checks: u64,
     pub probe_rows_max: u64,
     pub probe_pages_max: u64,
+    pub probe_paged: u64,
 }
 
 impl ThreadScopeStats {
@@ -417,6 +418,7 @@ impl ThreadScopeStats {
         self.probe_checks += other.probe_checks;
         self.probe_rows_max = self.probe_rows_max.max(other.probe_rows_max);
         self.probe_pages_max = self.probe_pages_max.max(other.probe_pages_max);
+        self.probe_paged += other.probe_paged;
     }
 }
 

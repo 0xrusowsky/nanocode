@@ -12,7 +12,7 @@ use nanocode_turnlog::{
 use serde_json::value::RawValue;
 
 use super::{
-    history::{HeldFact, Paging},
+    history::{self, HeldFact, Paging},
     sim::{self, Mutation},
     state::{FinishedFilter, Legacy, ThreadState, Window, invalid},
 };
@@ -530,23 +530,35 @@ fn unheld(state: &ThreadState, view: &mut View, cached: &BTreeSet<Digest>) {
     view.stored.retain(|(key, _)| !history.contains(key));
 }
 
-fn moved_before(checkpointed: &ThreadState, known: &BTreeSet<String>, turn: &Turn) -> bool {
-    matches!(turn.phase, Phase::Finished { .. })
-        && !known.contains(&turn.id)
-        && checkpointed
-            .moved
-            .as_ref()
-            .is_some_and(|moved| moved.holds(&turn.id))
+fn unknown(known: &BTreeSet<String>, turn: &Turn) -> bool {
+    matches!(turn.phase, Phase::Finished { .. }) && !known.contains(&turn.id)
 }
 
-fn known_turns(view: &mut View, checkpointed: &ThreadState, known: &BTreeSet<String>) {
-    view.turns
-        .retain(|turn| !moved_before(checkpointed, known, turn));
+async fn moved_turns(
+    log: &Arc<dyn LogHost>,
+    scope: &str,
+    view: &View,
+    checkpointed: &ThreadState,
+    known: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, StoreError> {
+    let mut moved = BTreeSet::new();
+    let Some(held) = &checkpointed.moved else {
+        return Ok(moved);
+    };
+    for turn in view.turns.iter().filter(|turn| unknown(known, turn)) {
+        if history::holds(log, scope, held, &turn.id).await? {
+            moved.insert(turn.id.clone());
+        }
+    }
+    Ok(moved)
+}
+
+fn known_turns(view: &mut View, moved: &BTreeSet<String>, known: &BTreeSet<String>) {
+    let moved_before = |turn: &Turn| unknown(known, turn) && moved.contains(&turn.id);
+    view.turns.retain(|turn| !moved_before(turn));
     assert!(
-        view.turns
-            .iter()
-            .all(|turn| !moved_before(checkpointed, known, turn)),
-        "a resumed adoption keeps every turn its checkpoint's filter does not hold"
+        view.turns.iter().all(|turn| !moved_before(turn)),
+        "a resumed adoption keeps every turn its checkpoint's index does not hold"
     );
 }
 
@@ -601,7 +613,8 @@ pub(super) async fn resume(
         .read_retired(move |fold| (View::of(fold, &ids), fold.last_event()))
         .await?;
     seen.checked(last_event)?;
-    known_turns(&mut view, &checkpointed, &known);
+    let moved = moved_turns(log, scope, &view, &checkpointed, &known).await?;
+    known_turns(&mut view, &moved, &known);
     let mut state = ThreadState {
         moved: checkpointed.moved.clone(),
         blobs: checkpointed.blobs.clone(),

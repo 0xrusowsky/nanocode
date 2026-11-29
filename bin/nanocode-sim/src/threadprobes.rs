@@ -4,7 +4,7 @@ use nanocode::{
     backend::Prompt,
     durability::facts::Fact,
     session_host::{Submission, Submitted, TurnState},
-    turnlog::{FinishedFilter, Found, Probes, ThreadLog, ThreadState, thread_history},
+    turnlog::{FinishedFilter, Found, Probes, Probing, ThreadLog, ThreadState, thread_history},
 };
 use nanocode_durability_core::InputKind;
 use nanocode_turnlog::Record;
@@ -159,6 +159,9 @@ fn probed(
         }
         Found::Probe(probing) => probing,
     };
+    let Some(probing) = resolved(world, &probing, stats) else {
+        return;
+    };
     stats.probe_checks += 1;
     stats.probe_rows_max = stats.probe_rows_max.max(probing.to - probing.from);
     if indexed && (probing.from != start || probing.to != end + 1) {
@@ -191,6 +194,26 @@ fn probed(
     }
 }
 
+fn resolved(world: &World, probing: &Probing, stats: &mut ThreadScopeStats) -> Option<Probing> {
+    if probing.paged.is_some() {
+        stats.probe_paged += 1;
+    }
+    match driven(
+        world,
+        "a long thread's page read",
+        thread_history::resolve(&world.host(), THREAD, probing),
+    )? {
+        Ok(resolved) => Some(resolved),
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("a page read for {} answers {error}", probing.request_id),
+            );
+            None
+        }
+    }
+}
+
 fn checked(world: &World, node: &Node, switch: u64, stats: &mut ThreadScopeStats) -> bool {
     let Some(log) = reached(world, node) else {
         return false;
@@ -213,10 +236,22 @@ fn checked(world: &World, node: &Node, switch: u64, stats: &mut ThreadScopeStats
     let filtered = state.moved().is_some_and(|moved| moved.filtered());
     for at in 0..FRESH_IDS {
         let id = format!("fresh-{at}");
-        if !filtered && !matches!(state.found(&id, &Probes::default()), Found::Absent) {
+        let Found::Probe(probing) = state.found(&id, &Probes::default()) else {
+            continue;
+        };
+        if filtered {
+            continue;
+        }
+        let Some(resolved) = resolved(world, &probing, stats) else {
+            return false;
+        };
+        if resolved.from < resolved.to || resolved.legacy.is_some() {
             flag(
                 &world.wrong,
-                format!("{THREAD} probes its history for {id}, which its moved turns do not hold"),
+                format!(
+                    "{THREAD} probes rows {}..{} of its history for {id}, which its moved turns do not hold",
+                    resolved.from, resolved.to
+                ),
             );
         }
     }
