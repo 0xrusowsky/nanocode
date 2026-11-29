@@ -742,6 +742,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     nanocode_durability_core::sim::release_state_formats(true);
     nanocode::claude::sim::release_formats(true);
     nanocode_turnlog::sim::release_segment_ends(true);
+    nanocode_turnlog::sim::release_paged_root(true);
     if world.wrong.read(Option::is_none) {
         agent_bounded(rng, world, shape);
     }
@@ -749,6 +750,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
         cells_bounded(rng, world, shape);
     }
     nanocode_turnlog::sim::release_segment_ends(false);
+    nanocode_turnlog::sim::release_paged_root(false);
     nanocode::claude::sim::release_formats(false);
     nanocode_durability_core::sim::release_state_formats(false);
 }
@@ -1072,6 +1074,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     nanocode_durability_core::sim::release_state_formats(released);
     nanocode::claude::sim::release_formats(released);
     nanocode_turnlog::sim::release_segment_ends(released);
+    nanocode_turnlog::sim::release_paged_root(released);
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
             Ok(Reopen {
