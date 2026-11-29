@@ -151,6 +151,11 @@ pub enum Record {
         row: u64,
         rows: u64,
     },
+    Leaf {
+        first: u64,
+        row: u64,
+        rows: u64,
+    },
     Model {
         response: Box<RawValue>,
         turn: String,

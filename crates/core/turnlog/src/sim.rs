@@ -63,6 +63,8 @@ pub enum Mutation {
     InteriorUnshared,
     RetiredRunsUnmerged,
     RetiredMergeDrops,
+    GroupsUnpaged,
+    GroupLeavesUnread,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -144,7 +146,7 @@ pub fn release_paged_root(released: bool) {
 }
 
 #[must_use]
-pub fn root_index_bytes(stored: &[(u64, String)]) -> u64 {
+pub fn root_bytes(stored: &[(u64, String)]) -> u64 {
     let Some(start) = stored
         .iter()
         .rposition(|(_, body)| body.starts_with(crate::codec::SNAPSHOT))
@@ -184,12 +186,6 @@ pub fn root_index_bytes(stored: &[(u64, String)]) -> u64 {
         .collect::<Vec<_>>();
     records(&root)
         .iter()
-        .filter(|record| {
-            matches!(
-                record,
-                crate::Record::Index { .. } | crate::Record::Interior { .. }
-            )
-        })
         .map(|record| serde_json::to_string(record).map_or(0, |line| line.len() as u64 + 1))
         .sum()
 }

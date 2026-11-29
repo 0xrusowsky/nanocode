@@ -451,7 +451,7 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape) -> Result<usize, Stri
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Reopen {
     pub records_reread: u64,
-    pub root_index: u64,
+    pub root: u64,
     pub open: Cost,
     pub restore: Cost,
     pub read_all: u64,
@@ -536,7 +536,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
     let read_all = log.read(Fold::resident_bytes).await as u64;
     Ok(Reopen {
         records_reread: restore.reread,
-        root_index: root_index_bytes(host).await?,
+        root: root_bytes(host).await?,
         open,
         restore,
         read_all,
@@ -548,13 +548,13 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
     })
 }
 
-async fn root_index_bytes(host: &Host) -> Result<u64, String> {
+async fn root_bytes(host: &Host) -> Result<u64, String> {
     let rows = host
         .log
         .scan(THREAD, 0, nanocode_turnlog::SCAN_END)
         .await
         .map_err(|error| format!("the log scans: {error}"))?;
-    Ok(nanocode_turnlog::sim::root_index_bytes(&rows))
+    Ok(nanocode_turnlog::sim::root_bytes(&rows))
 }
 
 async fn row_bytes_max(host: &Host) -> Result<u64, String> {
@@ -626,14 +626,14 @@ fn accumulated_bounded(rng: &mut Rng, world: &World, shape: Shape) {
 }
 
 fn rooted(world: &World, what: &str, shape: Shape, short: Reopen, long: Reopen) {
-    if long.root_index > 2 * short.root_index {
+    if long.root > 2 * short.root {
         flag(
             &world.wrong,
             format!(
-                "warm: {what} after {} turns lists {} bytes of index pages in its root, past twice the {} after {} turns",
+                "warm: {what} after {} turns holds {} bytes in its index root, past twice the {} after {} turns",
                 shape.turns * LONGER,
-                long.root_index,
-                short.root_index,
+                long.root,
+                short.root,
                 shape.turns
             ),
         );
@@ -991,7 +991,7 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
     drop(agent.runtime.shutdown().await);
     let reopen = Reopen {
         records_reread: 0,
-        root_index: root_index_bytes(&host).await?,
+        root: root_bytes(&host).await?,
         open,
         restore,
         read_all: restore.resident,
@@ -1111,7 +1111,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
             Ok(Reopen {
-                root_index,
+                root,
                 open,
                 restore,
                 first,
@@ -1121,7 +1121,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 past_ends,
                 ..
             }) => println!(
-                "WARM turns={turns} mode={mode:?} root_index={root_index} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
+                "WARM turns={turns} mode={mode:?} root={root} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
                 open.calls,
                 open.rows,
                 open.bytes,

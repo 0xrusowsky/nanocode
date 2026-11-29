@@ -556,6 +556,7 @@ pub struct Fold {
     index: BTreeMap<String, usize>,
     interiors: BTreeMap<String, Page>,
     kept: Option<(u64, u64)>,
+    leaves: BTreeMap<u64, Page>,
     last_event: u64,
     links: HashMap<String, Links>,
     marks: BTreeMap<String, Vec<String>>,
@@ -795,20 +796,121 @@ impl Fold {
         )
     }
 
-    pub(crate) fn compacted_interiors(&self) -> Vec<(String, Section)> {
+    fn leaf_of(&self, row: u64) -> Option<(u64, Page)> {
+        self.leaves
+            .range(..=row)
+            .next_back()
+            .map(|(first, page)| (*first, *page))
+    }
+
+    fn leaf_end(&self, first: u64) -> Option<u64> {
+        self.leaves
+            .range((Bound::Excluded(first), Bound::Unbounded))
+            .next()
+            .map(|(next, _)| *next)
+    }
+
+    fn cold_leaves(&self, rows: impl IntoIterator<Item = u64>) -> Vec<(u64, Section)> {
+        rows.into_iter()
+            .filter_map(|row| match self.leaf_of(row) {
+                Some((first, Page::Cold(section))) => Some((first, section)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub(crate) fn recounted_leaves(
+        &self,
+        written: &BTreeMap<String, Option<Entry>>,
+    ) -> Vec<(u64, Section)> {
+        self.cold_leaves(
+            written
+                .iter()
+                .filter_map(|(owner, entry)| {
+                    let old = self.entry(owner)?;
+                    (!entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.sections.starts_with(&old.sections)))
+                    .then_some(old)
+                })
+                .flat_map(|entry| entry.sections.iter().map(|section| section.row)),
+        )
+    }
+
+    pub(crate) fn compacted_index(&self) -> (Vec<(String, Section)>, Vec<(u64, Section)>) {
         let low = self
             .floor
             .blobs
             .iter()
             .map(|pinned| pinned.segment.row)
             .fold(self.floor.row, u64::min);
-        self.interiors
+        let interiors = self
+            .interiors
             .iter()
             .filter_map(|(first, page)| match page {
                 Page::Cold(section) if section.row >= low => Some((first.clone(), *section)),
                 _ => None,
             })
+            .collect();
+        let leaves = self
+            .leaves
+            .iter()
+            .filter_map(|(first, page)| match page {
+                Page::Cold(section) if section.row >= low => Some((*first, *section)),
+                _ => None,
+            })
+            .collect();
+        (interiors, leaves)
+    }
+
+    pub(crate) const fn leaves(&self) -> &BTreeMap<u64, Page> {
+        &self.leaves
+    }
+
+    pub(crate) fn groups_within(&self, first: u64) -> Vec<(u64, (u64, u64))> {
+        let end = self.leaf_end(first);
+        self.groups
+            .range((
+                Bound::Included(first),
+                end.map_or(Bound::Unbounded, Bound::Excluded),
+            ))
+            .map(|(row, group)| (*row, *group))
             .collect()
+    }
+
+    pub(crate) fn leafed(&mut self, first: u64, records: Vec<Record>) -> Result<(), StoreError> {
+        let Some(Page::Cold(section)) = self.leaves.get(&first).copied() else {
+            return Ok(());
+        };
+        let end = self.leaf_end(first);
+        let within = |row: u64| row >= first && end.is_none_or(|end| row < end);
+        for record in records {
+            let Record::Groups { groups, chains } = record else {
+                return Err(invalid(
+                    "a group leaf holds a record that is not a group list",
+                ));
+            };
+            for (row, rows, count) in groups {
+                if !within(row) {
+                    return Err(invalid(format!(
+                        "group leaf {first} lists row {row} outside its range"
+                    )));
+                }
+                self.groups.insert(row, (rows, count));
+            }
+            for (row, keyframe) in chains {
+                if !within(keyframe) || keyframe > row {
+                    return Err(invalid(format!(
+                        "group leaf {first} chains row {row} to {keyframe} outside its range"
+                    )));
+                }
+                self.chains.insert(row, keyframe);
+            }
+        }
+        self.leaves.insert(first, Page::Loaded(section));
+        Ok(())
     }
 
     pub(crate) const fn interiors(&self) -> &BTreeMap<String, Page> {
@@ -997,6 +1099,9 @@ impl Fold {
                     self.interiors
                         .insert(first, Page::Cold(Section { row, rows }));
                 }
+                Record::Leaf { first, row, rows } => {
+                    self.leaves.insert(first, Page::Cold(Section { row, rows }));
+                }
                 _ => {
                     return Err(invalid(
                         "an index root holds a record that is not an index page or a group",
@@ -1012,7 +1117,7 @@ impl Fold {
         &self,
         interiors: &BTreeMap<String, Page>,
         pages: &BTreeMap<String, Page>,
-        groups: &BTreeMap<u64, (u64, u64)>,
+        (leaves, groups): (&BTreeMap<u64, Page>, &BTreeMap<u64, (u64, u64)>),
     ) -> Option<Section> {
         let Some(Page::Loaded(section)) = self.root else {
             return None;
@@ -1027,6 +1132,14 @@ impl Fold {
                     })
         };
         (self.groups == *groups
+            && self.leaves.len() == leaves.len()
+            && self
+                .leaves
+                .iter()
+                .zip(leaves)
+                .all(|((first, page), (other, kept))| {
+                    first == other && page.section() == kept.section()
+                })
             && same(&self.interiors, interiors)
             && (!interiors.is_empty() || same(&self.pages, pages)))
         .then_some(section)
@@ -1662,6 +1775,11 @@ impl Fold {
                 section.row
             )));
         }
+        if let Some((first, _)) = self.recounted_leaves(written).first() {
+            return Err(invalid(format!(
+                "a snapshot recounts sections of group leaf {first} before it is loaded"
+            )));
+        }
         let mut refs = self.groups.clone();
         refs.extend(&self.placed);
         for (owner, entry) in written {
@@ -1814,10 +1932,11 @@ impl Fold {
         &mut self,
         written: BTreeMap<String, Option<Entry>>,
         (interiors, pages): (BTreeMap<String, Page>, BTreeMap<String, Page>),
-        groups: BTreeMap<u64, (u64, u64)>,
+        (leaves, groups): (BTreeMap<u64, Page>, BTreeMap<u64, (u64, u64)>),
         root: Option<Section>,
     ) {
         self.interiors = interiors;
+        self.leaves = leaves;
         for (owner, entry) in written {
             let state = match (self.owners.remove(&owner), entry) {
                 (Some(Owner::Warm { .. }), Some(entry)) => Owner::Warm {
@@ -2862,6 +2981,7 @@ impl Fold {
                 self.pages
                     .values()
                     .chain(self.interiors.values())
+                    .chain(self.leaves.values())
                     .chain(self.root.iter())
                     .map(|page| page.section())
                     .map(|section| section.row..section.row + section.rows),
@@ -4084,6 +4204,15 @@ impl Fold {
                     .map(|&(row, rows, count)| (row, (rows, count)))
                     .collect();
                 self.chains.extend(chains.iter().copied());
+            }
+            Record::Leaf { first, row, rows } => {
+                self.leaves.insert(
+                    *first,
+                    Page::Cold(Section {
+                        row: *row,
+                        rows: *rows,
+                    }),
+                );
             }
             Record::Interior { first, row, rows } => {
                 self.interiors.insert(

@@ -168,6 +168,7 @@ struct Index {
     bytes: usize,
     groups: BTreeMap<u64, (u64, u64)>,
     interiors: BTreeMap<String, Page>,
+    leaves: BTreeMap<u64, Page>,
     next: u64,
     pages: BTreeMap<String, Page>,
     root: Option<Section>,
@@ -508,6 +509,7 @@ fn index(
         bytes: 0,
         groups: plan.groups,
         interiors: BTreeMap::new(),
+        leaves: BTreeMap::new(),
         next: sections.next,
         pages: plan.kept,
         root: None,
@@ -548,22 +550,37 @@ fn index(
     let paging = !fold.interiors().is_empty()
         || (Formats::writes(Layout::PagedRoot)
             && !crate::sim::mutated(crate::sim::Mutation::RootUnpaged));
+    let leafing = !fold.leaves().is_empty()
+        || (paging && !crate::sim::mutated(crate::sim::Mutation::GroupsUnpaged));
     if paging {
         interiors(spare, fold, &mut index, level, limit)?;
-    } else if let Some((first, _)) = index.pages.first_key_value()
+    }
+    if leafing {
+        group_leaves(spare, fold, &mut index, level, limit)?;
+    }
+    if !paging
+        && let Some((first, _)) = index.pages.first_key_value()
         && !first.is_empty()
         && let Some((_, page)) = index.pages.pop_first()
     {
         index.pages.insert(String::new(), page);
     }
-    index.root = match fold.indexed(&index.interiors, &index.pages, &index.groups) {
+    index.root = match fold.indexed(
+        &index.interiors,
+        &index.pages,
+        (&index.leaves, &index.groups),
+    ) {
         Some(section) => Some(section),
         None => {
             if let Some(old) = fold.root_section() {
                 index.superseded.push(old.row..old.row + old.rows);
                 index.superseded.sort_by_key(|range| range.start);
             }
-            if index.pages.is_empty() && index.interiors.is_empty() && index.groups.is_empty() {
+            if index.pages.is_empty()
+                && index.interiors.is_empty()
+                && index.leaves.is_empty()
+                && index.groups.is_empty()
+            {
                 None
             } else {
                 let mut packer = codec::Packer::new(spare, level, &[])?;
@@ -600,7 +617,23 @@ fn index(
                     }
                     packer.write(&lines)?;
                 }
-                if !index.groups.is_empty() {
+                for (first, page) in &index.leaves {
+                    let section = page.section();
+                    lines.clear();
+                    line(
+                        &mut lines,
+                        &Record::Leaf {
+                            first: *first,
+                            row: section.row,
+                            rows: section.rows,
+                        },
+                    )?;
+                    if packer.plain() > 0 {
+                        packer.write(b"\n")?;
+                    }
+                    packer.write(&lines)?;
+                }
+                if !leafing && !index.groups.is_empty() {
                     lines.clear();
                     line(
                         &mut lines,
@@ -631,6 +664,118 @@ fn index(
         }
     };
     Ok(index)
+}
+
+fn group_leaves(
+    spare: &mut codec::Spare,
+    fold: &Fold,
+    index: &mut Index,
+    level: i32,
+    limit: Option<usize>,
+) -> Result<(), StoreError> {
+    let old = fold.leaves();
+    let mut ranges = if old.is_empty() {
+        vec![(0, None)]
+    } else {
+        old.iter()
+            .map(|(first, page)| (*first, Some(*page)))
+            .collect::<Vec<_>>()
+    };
+    if let Some((last, Some(Page::Cold(_)))) = ranges.last().copied()
+        && let Some((&fresh, _)) = index.groups.range(last..).next()
+    {
+        ranges.push((fresh, None));
+    }
+    for (at, (first, page)) in ranges.iter().enumerate() {
+        let end = ranges.get(at + 1).map(|(next, _)| *next);
+        let bounds = (
+            Bound::Included(*first),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        let listed = index
+            .groups
+            .range(bounds)
+            .map(|(row, group)| (*row, *group))
+            .collect::<Vec<_>>();
+        match page {
+            Some(Page::Cold(section)) => {
+                index.leaves.insert(*first, Page::Cold(*section));
+                continue;
+            }
+            Some(Page::Loaded(section)) if listed == fold.groups_within(*first) => {
+                index.leaves.insert(*first, Page::Loaded(*section));
+                continue;
+            }
+            Some(page) => {
+                let section = page.section();
+                index
+                    .superseded
+                    .push(section.row..section.row + section.rows);
+            }
+            None => {}
+        }
+        let chains = fold.chains_of(&index.groups);
+        let chained = chains.iter().copied().collect::<BTreeMap<_, _>>();
+        let line_bytes = |row: u64, (rows, count): (u64, u64)| {
+            format!("[{row},{rows},{count}],").len()
+                + chained
+                    .get(&row)
+                    .map_or(0, |keyframe| format!("[{row},{keyframe}],").len())
+        };
+        let total = listed
+            .iter()
+            .map(|(row, group)| line_bytes(*row, *group))
+            .sum::<usize>();
+        let target = total.div_ceil(total.div_ceil(WINDOW).max(1));
+        let mut cut = Vec::new();
+        let mut open: Option<(u64, usize, Vec<(u64, (u64, u64))>)> = None;
+        for (row, group) in listed {
+            let splits = chained.get(&row).is_none_or(|keyframe| *keyframe == row);
+            if let Some((_, bytes, _)) = &open
+                && *bytes >= target
+                && splits
+                && let Some(full) = open.take()
+            {
+                cut.push(full);
+            }
+            let (_, bytes, groups) = open
+                .get_or_insert_with(|| (if cut.is_empty() { *first } else { row }, 0, Vec::new()));
+            *bytes += line_bytes(row, group);
+            groups.push((row, group));
+        }
+        cut.extend(open);
+        for (leaf, _, groups) in cut {
+            let mut packer = codec::Packer::new(spare, level, &[])?;
+            let mut lines = Vec::new();
+            line(
+                &mut lines,
+                &Record::Groups {
+                    groups: groups
+                        .iter()
+                        .map(|&(row, (rows, count))| (row, rows, count))
+                        .collect(),
+                    chains: groups
+                        .iter()
+                        .filter_map(|(row, _)| chained.get(row).map(|keyframe| (*row, *keyframe)))
+                        .collect(),
+                },
+            )?;
+            packer.write(&lines)?;
+            let rows = stored(index.next, packer.finish(SECTION, spare)?.packed, limit)?;
+            index.bytes += rows.iter().map(|(_, body)| body.len()).sum::<usize>();
+            index.leaves.insert(
+                leaf,
+                Page::Loaded(Section {
+                    row: index.next,
+                    rows: rows.len() as u64,
+                }),
+            );
+            index.next += rows.len() as u64;
+            index.rows.extend(rows);
+        }
+    }
+    index.superseded.sort_by_key(|range| range.start);
+    Ok(())
 }
 
 fn interiors(
@@ -937,6 +1082,29 @@ async fn interior_pages(
     let read = read_sections(host, scope, fold, chains, &interiors).await?;
     for ((first, _), records) in interiors.iter().zip(read) {
         fold.interiored(first, records)?;
+        stats.index_loads += 1;
+    }
+    Ok(())
+}
+
+async fn group_leaves_of(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    leaves: Vec<(u64, Section)>,
+) -> Result<(), StoreError> {
+    if leaves.is_empty() || crate::sim::mutated(crate::sim::Mutation::GroupLeavesUnread) {
+        return Ok(());
+    }
+    let named = leaves
+        .iter()
+        .map(|(first, section)| (format!("group leaf {first}"), *section))
+        .collect::<Vec<_>>();
+    let read = read_sections(host, scope, fold, chains, &named).await?;
+    for ((first, _), records) in leaves.iter().zip(read) {
+        fold.leafed(*first, records)?;
         stats.index_loads += 1;
     }
     Ok(())
@@ -2443,7 +2611,7 @@ impl Writer {
         self.fold.sectioned(
             part.sections.entries,
             (part.index.interiors, part.index.pages),
-            part.index.groups,
+            (part.index.leaves, part.index.groups),
             part.index.root,
         );
         self.stats.sections += sectioned_rows;
@@ -4605,8 +4773,11 @@ impl Writing {
             )
             .await?;
             writer.stats.collected += writer.fold.collect(&writer.collectable) as u64;
+            let level = snapshot_level(due, bound);
+            let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
+            let mut leaves = writer.fold.recounted_leaves(&sections.entries);
             if self.retain.is_some() && Formats::writes(Layout::Compacted) {
-                let interiors = writer.fold.compacted_interiors();
+                let (interiors, compacted) = writer.fold.compacted_index();
                 interior_pages(
                     &*self.host,
                     &self.scope,
@@ -4616,9 +4787,19 @@ impl Writing {
                     interiors,
                 )
                 .await?;
+                leaves.extend(compacted);
+                leaves.sort_by_key(|(first, _)| *first);
+                leaves.dedup_by_key(|(first, _)| *first);
             }
-            let level = snapshot_level(due, bound);
-            let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
+            group_leaves_of(
+                &*self.host,
+                &self.scope,
+                &mut writer.fold,
+                &mut writer.stats,
+                &mut writer.chains,
+                leaves,
+            )
+            .await?;
             let index = index(&mut spare, &writer.fold, &sections, level, self.limit)?;
             let head = index.next;
             for turn in &recovered {
