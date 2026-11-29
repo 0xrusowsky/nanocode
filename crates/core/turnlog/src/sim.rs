@@ -58,6 +58,7 @@ pub enum Mutation {
     SegmentEndsIgnored,
     ReadsPerJob,
     RangesPerStatement,
+    RetiredInline,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -66,6 +67,7 @@ thread_local! {
     static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPACTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -127,6 +129,15 @@ pub fn release_compaction(released: bool) {
     );
 }
 
+pub fn release_paged_root(released: bool) {
+    PAGING.set(released);
+    assert_eq!(
+        PAGING.get(),
+        released,
+        "a seed's thread holds the paged root it released"
+    );
+}
+
 pub fn release_segment_ends(released: bool) {
     ENDING.set(released);
     assert_eq!(
@@ -154,6 +165,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::ChildScopes => RELEASED.get(),
         crate::Layout::Compacted => COMPACTING.get(),
         crate::Layout::SegmentEnds => ENDING.get(),
+        crate::Layout::PagedRoot => PAGING.get(),
     }
 }
 

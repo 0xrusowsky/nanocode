@@ -326,6 +326,16 @@ impl Adoption {
         self.log.read(read).await
     }
 
+    pub async fn read_retired<R>(
+        &self,
+        read: impl FnOnce(&Fold) -> R + Send + 'static,
+    ) -> Result<R, StoreError>
+    where
+        R: Send + 'static,
+    {
+        self.log.read_retired(read).await
+    }
+
     pub async fn history<S>(
         &self,
         after: u64,

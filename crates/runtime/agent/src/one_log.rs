@@ -1059,8 +1059,8 @@ impl OneLog {
             ));
         }
         if let Some(same) = writing
-            .fold()
             .retired(id)
+            .await?
             .map(|old| old.digest == tag(&digest) || old.digest == tag(derived))
         {
             return Ok(Admission::Retired { same });
@@ -1168,7 +1168,7 @@ impl OneLog {
 
     async fn retired_turn(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
         let id = request_id.to_owned();
-        let Some(retired) = self.log.read(move |fold| fold.retired(&id).cloned()).await else {
+        let Some(retired) = self.log.read_retired(move |fold| fold.retired(&id)).await? else {
             return Ok(None);
         };
         let last = retired.last;
@@ -1515,9 +1515,8 @@ impl OneLog {
                 let mut imported = false;
                 let mut highest = 0;
                 for turn in turns {
-                    let fold = writing.fold();
-                    if fold.turn(&turn.request_id).is_some()
-                        || fold.retired(&turn.request_id).is_some()
+                    if writing.fold().turn(&turn.request_id).is_some()
+                        || writing.retired(&turn.request_id).await?.is_some()
                     {
                         continue;
                     }
@@ -1803,13 +1802,13 @@ let events = events.as_slice();
             Some(id) => {
                 let id = id.to_owned();
                 self.log
-                    .read(move |fold| {
+                    .read_retired(move |fold| {
                         fold.turn(&id)
                             .map(|turn| turn.first)
                             .or_else(|| fold.retired(&id).map(|retired| retired.first))
                             .map_or(after, |first| after.max(first.saturating_sub(1)))
                     })
-                    .await
+                    .await?
             }
             None => after,
         };

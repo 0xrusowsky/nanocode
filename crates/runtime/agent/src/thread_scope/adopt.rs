@@ -63,10 +63,7 @@ impl View {
         let retired = ids
             .iter()
             .filter(|id| fold.turn(id).is_none())
-            .filter_map(|id| {
-                fold.retired(id)
-                    .map(|retired| (id.clone(), retired.clone()))
-            })
+            .filter_map(|id| fold.retired(id).map(|retired| (id.clone(), retired)))
             .collect();
         Self {
             turns: fold.turns().to_vec(),
@@ -496,11 +493,11 @@ pub(super) async fn legacy_turn(
     let opened = opened(log, scope, legacy).await?;
     let wanted = id.to_owned();
     let (turn, retired) = opened
-        .read(move |fold| match fold.turn(&wanted) {
+        .read_retired(move |fold| match fold.turn(&wanted) {
             Some(turn) => (Some(turn.clone()), None),
-            None => (None, fold.retired(&wanted).cloned()),
+            None => (None, fold.retired(&wanted)),
         })
-        .await;
+        .await?;
     let Some(retired) = retired else {
         return Ok(turn);
     };
@@ -601,8 +598,8 @@ pub(super) async fn resume(
     known.extend(checkpointed.turns.keys().map(|id| id.as_ref().to_owned()));
     let ids = known.clone();
     let (mut view, last_event) = legacy
-        .read(move |fold| (View::of(fold, &ids), fold.last_event()))
-        .await;
+        .read_retired(move |fold| (View::of(fold, &ids), fold.last_event()))
+        .await?;
     seen.checked(last_event)?;
     known_turns(&mut view, &checkpointed, &known);
     let mut state = ThreadState {
@@ -651,11 +648,11 @@ pub(super) async fn adopt(
         legacy.facts_from(0, (), |(), _, _, _| {}).await?;
     }
     let (mut view, last_event, pointers) = legacy
-        .read(move |fold| {
+        .read_retired(move |fold| {
             let view = View::of(fold, &BTreeSet::new());
             (view, fold.last_event(), Pointers::of(fold))
         })
-        .await;
+        .await?;
     let mut state = ThreadState::default();
     turns(&mut state, &mut view, next, filter)?;
     pointers.kept(&mut state, next, filter);

@@ -2782,6 +2782,29 @@ impl TurnLog {
         .await?
     }
 
+    pub async fn read_retired<R>(
+        &self,
+        read: impl FnOnce(&Fold) -> R + Send + 'static,
+    ) -> Result<R, StoreError>
+    where
+        R: Send + 'static,
+    {
+        self.bounded(Kind::Plain, true, move |writing| {
+            Box::pin(async move {
+                drop(writing.writer.fold.take_warmed());
+                let cold = writing.writer.fold.retired_pages_cold();
+                writing.warm_owners(&cold).await?;
+                let value = read(&writing.writer.fold);
+                let warmed = writing.writer.fold.take_warmed();
+                if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
+                    writing.writer.fold.cool(&warmed);
+                }
+                Ok(value)
+            })
+        })
+        .await?
+    }
+
     pub async fn read_owner<R>(
         &self,
         owner: &str,
@@ -3039,6 +3062,14 @@ impl Writing {
             cold = left;
         }
         Ok(self.writer.next)
+    }
+
+    pub async fn retired(&mut self, id: &str) -> Result<Option<crate::Retired>, StoreError> {
+        let cold = self.writer.fold.retired_cold(id);
+        if !cold.is_empty() {
+            self.warm_owners(&cold).await?;
+        }
+        Ok(self.writer.fold.retired(id))
     }
 
     async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
@@ -3981,6 +4012,14 @@ impl Writing {
         }
         let writer = &mut self.writer;
         writer.live()?;
+        if Formats::writes(Layout::PagedRoot)
+            && !crate::sim::mutated(crate::sim::Mutation::RetiredInline)
+            && writer.fold.paging_due(writer.state)
+            && let Some(page) = writer.fold.retired_page()?
+        {
+            writer.fold.apply(&page, None)?;
+            writer.buffer.push(page);
+        }
         let revived = writer.fold.revive(&writer.buffer);
         writer.buffer.extend(revived);
         let seq = writer.next;
