@@ -65,6 +65,7 @@ pub enum Mutation {
     RetiredMergeDrops,
     GroupsUnpaged,
     GroupLeavesUnread,
+    RangesChunked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -76,6 +77,7 @@ thread_local! {
     static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -206,6 +208,15 @@ pub fn segment_rows_past_ends() -> u64 {
 
 pub(crate) fn segment_rows_past_end(rows: u64) {
     SEGMENT_ROWS_PAST_END.set(SEGMENT_ROWS_PAST_END.get() + rows);
+}
+
+#[must_use]
+pub fn fetches() -> u64 {
+    FETCHES.get()
+}
+
+pub(crate) fn fetched() {
+    FETCHES.set(FETCHES.get() + 1);
 }
 
 pub fn release_finished_index(released: bool) {

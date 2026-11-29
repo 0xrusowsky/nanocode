@@ -60,6 +60,7 @@ const WORDS: [&str; 8] = [
 #[derive(Default)]
 struct Meter {
     calls: AtomicU64,
+    range_calls: AtomicU64,
     rows: AtomicU64,
     bytes: AtomicU64,
     reread: AtomicU64,
@@ -176,6 +177,7 @@ impl LogHost for Metered {
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
         Box::pin(async move {
             let found = self.inner.scan_ranges(scope, ranges).await?;
+            self.meter.range_calls.fetch_add(1, Ordering::Relaxed);
             self.meter.read(scope, found.iter().flatten());
             Ok(found)
         })
@@ -460,6 +462,30 @@ pub struct Reopen {
     pub receipts: u64,
     pub conversation: Loaded,
     pub past_ends: u64,
+    pub load: Fetched,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fetched {
+    pub fetches: u64,
+    pub calls: u64,
+}
+
+async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
+    let log = opened(host, shape).await?;
+    let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
+    let (fetches, calls) = (
+        nanocode_turnlog::sim::fetches(),
+        host.meter.range_calls.load(Ordering::Relaxed),
+    );
+    sessions
+        .load(memory::SESSION)
+        .await
+        .map_err(|error| format!("the session does not load: {error}"))?;
+    Ok(Fetched {
+        fetches: nanocode_turnlog::sim::fetches() - fetches,
+        calls: host.meter.range_calls.load(Ordering::Relaxed) - calls,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -545,6 +571,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         receipts: 0,
         conversation: Loaded::default(),
         past_ends: 0,
+        load: Fetched::default(),
     })
 }
 
@@ -765,6 +792,9 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     if world.wrong.read(Option::is_none) {
         live_flat(rng, world, shape);
     }
+    if world.wrong.read(Option::is_none) {
+        agent_fetched(rng, world, shape);
+    }
     nanocode_durability_core::sim::release_state_formats(true);
     nanocode::claude::sim::release_formats(true);
     nanocode_turnlog::sim::release_segment_ends(true);
@@ -871,14 +901,35 @@ fn agent_bounded(rng: &mut Rng, world: &World, shape: Shape) {
         ..shape
     };
     let seed = rng.below(u64::MAX);
-    let short = executed(seed, world.clock(), agent_reopen(seed, shape));
-    let long = executed(seed, world.clock(), agent_reopen(seed, longer));
+    let short = executed(seed, world.clock(), agent_reopen(seed, shape, false));
+    let long = executed(seed, world.clock(), agent_reopen(seed, longer, false));
     match (short, long) {
         (Ok((short, _)), Ok(long)) => {
             rooted(world, "an agent session reopen", shape, short, long.0);
             bounded(world, "an agent session reopen", shape, short, long);
         }
         (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
+    }
+}
+
+fn agent_fetched(rng: &mut Rng, world: &World, shape: Shape) {
+    let wide = Shape {
+        turns: shape.turns,
+        snapshot_rows: REPORT_SNAPSHOT_ROWS,
+        page: REPORT_PAGE_MESSAGES,
+        compact: REPORT_COMPACT_TURNS,
+    };
+    let seed = rng.below(u64::MAX);
+    match executed(seed, world.clock(), agent_reopen(seed, wide, true)) {
+        Ok((reopen, _)) if reopen.load.calls > reopen.load.fetches => flag(
+            &world.wrong,
+            format!(
+                "warm: a session load after {} turns (snapshot every {} rows) read its sections in {} row range calls over {} fetches, one call each",
+                wide.turns, wide.snapshot_rows, reopen.load.calls, reopen.load.fetches
+            ),
+        ),
+        Ok(_) => {}
+        Err(error) => flag(&world.wrong, format!("warm: {error}")),
     }
 }
 
@@ -919,7 +970,7 @@ async fn agent_turn(agent: &Agent, model: &Model, rng: &mut Rng, at: u64) -> Res
     finished(&agent.log, &*agent.sink, rng, &request, at).await
 }
 
-async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> {
+async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, u64), String> {
     let host = Host::new();
     let mut rng = Rng::derive(seed, "warm-agent");
     let model = Arc::new(
@@ -954,6 +1005,11 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
         .map_err(|error| format!("the log does not flush: {error}"))?;
     drop(store);
     drop(agent.log);
+    let load = if loaded {
+        session_load(&host, shape).await?
+    } else {
+        Fetched::default()
+    };
     let before = host.meter.cost();
     let log = opened(&host, shape).await?;
     let open = host
@@ -1000,6 +1056,7 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
         receipts,
         conversation,
         past_ends,
+        load,
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }
@@ -1037,7 +1094,7 @@ fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
     let clock = Clock::new();
     crate::host::entered(seed, &clock, || {
         let measured = match mode {
-            Mode::Agent => executed(seed, &clock, agent_reopen(seed, shape)),
+            Mode::Agent => executed(seed, &clock, agent_reopen(seed, shape, false)),
             Mode::Stored => executed(seed, &clock, stored_reopen(seed, shape, false)),
             Mode::Accumulated => executed(seed, &clock, stored_reopen(seed, shape, true)),
             Mode::Cells => executed(seed, &clock, cells::reopen(seed, shape)),

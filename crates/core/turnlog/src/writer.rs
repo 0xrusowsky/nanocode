@@ -961,7 +961,16 @@ impl Reads {
                 _ => merged.push(range),
             }
         }
-        for batch in merged.chunks(SECTIONS_PER_CALL) {
+        if merged.is_empty() {
+            return Ok(());
+        }
+        crate::sim::fetched();
+        let batches = if crate::sim::mutated(crate::sim::Mutation::RangesChunked) {
+            merged.chunks(SECTIONS_PER_CALL).collect::<Vec<_>>()
+        } else {
+            vec![merged.as_slice()]
+        };
+        for batch in batches {
             let answered = host.scan_ranges(scope, batch).await?;
             if answered.len() != batch.len() {
                 return Err(StoreError::Backend(format!(

@@ -315,6 +315,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         receipts,
         conversation,
         past_ends,
+        load: super::Fetched::default(),
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }
