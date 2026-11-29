@@ -839,6 +839,7 @@ fn definition_metadata(name: &str, definition: &ToolDefinition) -> Value {
         ToolDefinition::Namespace { .. } => "namespace",
         ToolDefinition::Custom { .. } => "freeform",
         ToolDefinition::ToolSearch { .. } => "tool_search",
+        ToolDefinition::WebSearch { .. } => "web_search",
     };
     let metadata_name = crate::selection::normalize_public_tool_name(name);
     json!({
@@ -926,6 +927,9 @@ fn nested_input(
                     "nested freeform tool {name} requires a string argument or {{ input }}"
                 ))
             }),
+        ToolDefinition::WebSearch { .. } => Err(ToolOutput::error(
+            "the Responses web_search tool runs on the provider and cannot execute as a nested Code Mode tool",
+        )),
         ToolDefinition::Namespace { .. } => Err(ToolOutput::error(
             "Responses namespace definitions cannot execute as nested Code Mode tools",
         )),

@@ -838,7 +838,9 @@ fn functions_namespace(item: &ResponseItem) -> Option<ResponseItem> {
                 }
                 functions.extend(children.iter().cloned());
             }
-            ToolDefinition::Namespace { .. } | ToolDefinition::ToolSearch { .. } => {
+            ToolDefinition::Namespace { .. }
+            | ToolDefinition::ToolSearch { .. }
+            | ToolDefinition::WebSearch { .. } => {
                 rest.push(tool.clone());
                 continue;
             }

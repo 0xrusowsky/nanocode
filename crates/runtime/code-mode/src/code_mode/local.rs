@@ -160,7 +160,9 @@ impl CodeModeToolset for LocalTools {
                         "function"
                     }
                     ToolDefinition::Custom { .. } => "freeform",
-                    ToolDefinition::Namespace { .. } => return None,
+                    ToolDefinition::Namespace { .. } | ToolDefinition::WebSearch { .. } => {
+                        return None;
+                    }
                 };
                 let name = definition.name();
                 Some(json!({

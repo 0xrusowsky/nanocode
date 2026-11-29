@@ -433,6 +433,9 @@ fn input_for_definition(
         ToolDefinition::ToolSearch { .. } => Err(PreparedToolError::UnsupportedDefinition(
             "tool_search".into(),
         )),
+        ToolDefinition::WebSearch { .. } => Err(PreparedToolError::UnsupportedDefinition(
+            "web_search".into(),
+        )),
     }
 }
 

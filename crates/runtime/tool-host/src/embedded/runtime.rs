@@ -46,6 +46,7 @@ pub struct EmbeddedToolRuntime {
     full_exec_description: bool,
     direct: bool,
     tool_settings: nanocode_tool_contracts::ToolSettings,
+    web_search: bool,
 }
 
 struct LocalTool {
@@ -96,7 +97,13 @@ impl EmbeddedToolRuntime {
             full_exec_description: false,
             direct: false,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
+            web_search: false,
         }
+    }
+
+    #[must_use]
+    pub const fn web_search_enabled(&self) -> bool {
+        self.web_search
     }
 
     const fn stamp<'call>(&self, context: ToolContext<'call>) -> ToolContext<'call> {
@@ -131,6 +138,7 @@ impl EmbeddedToolRuntime {
         self.full_exec_description = tools.full_exec_description;
         self.direct = tools.exposure() == ToolExposure::DirectOnly;
         self.tool_settings = tools.tool_settings();
+        self.web_search = tools.web_search_enabled();
         self.local
             .extend(tools.registered.iter().map(|registered| LocalTool {
                 name: Arc::from(registered.handler.definition().name()),

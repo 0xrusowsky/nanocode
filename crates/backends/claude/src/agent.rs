@@ -858,7 +858,8 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
     match model {
         "claude-opus-5-5" | "claude-fable-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
         | "claude-fable-5-1" | "claude-mythos-5-1" | "claude-sonnet-5-5" | "claude-haiku-5-5"
-        | "claude-sonnet-5" => 1_000_000,
+        | "claude-sonnet-5" | "claude-opus-5" | "claude-fable-5" | "claude-mythos-5"
+        | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
         _ => STANDARD_CONTEXT_WINDOW_TOKENS,
     }
 }

@@ -88,10 +88,11 @@ pub fn tool_runtime(
         } else {
             tools
         };
-        let mut handlers = if tools.web_search_enabled() || tools.image_generation_enabled() {
+        let standalone_search = tools.web_search_enabled() && config.model.uses_responses_lite();
+        let mut handlers = if standalone_search || tools.image_generation_enabled() {
             nanocode_tls::install_default_rustls_crypto_provider();
             handlers(
-                tools.web_search_enabled().then(|| WebSearchConfig {
+                standalone_search.then(|| WebSearchConfig {
                     endpoint: config.search_endpoint(),
                     auth: config.auth.clone(),
                     http_layer: config.http_layer.clone(),

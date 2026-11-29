@@ -52,6 +52,10 @@ pub enum ToolDefinition {
 
         parameters: JsonSchema,
     },
+
+    WebSearch {
+        external_web_access: bool,
+    },
 }
 
 impl Serialize for ToolDefinition {
@@ -99,6 +103,10 @@ enum TaggedDefinition {
         execution: Box<str>,
         description: std::sync::Arc<str>,
         parameters: JsonSchema,
+    },
+    WebSearch {
+        #[serde(default)]
+        external_web_access: bool,
     },
 }
 
@@ -198,6 +206,13 @@ impl ToolDefinition {
     }
 
     #[must_use]
+    pub const fn web_search(external_web_access: bool) -> Self {
+        Self::WebSearch {
+            external_web_access,
+        }
+    }
+
+    #[must_use]
     pub const fn with_strict_parameters(mut self) -> Self {
         if let Self::Function { strict, .. } = &mut self {
             *strict = true;
@@ -227,7 +242,7 @@ impl ToolDefinition {
             Self::Function { defer_loading, .. } | Self::Custom { defer_loading, .. } => {
                 *defer_loading = Some(true);
             }
-            Self::Namespace { .. } | Self::ToolSearch { .. } => {}
+            Self::Namespace { .. } | Self::ToolSearch { .. } | Self::WebSearch { .. } => {}
         }
         self
     }
@@ -242,7 +257,7 @@ impl ToolDefinition {
             Self::Function { asynchronous, .. } | Self::Custom { asynchronous, .. } => {
                 *asynchronous = true;
             }
-            Self::Namespace { .. } | Self::ToolSearch { .. } => {}
+            Self::Namespace { .. } | Self::ToolSearch { .. } | Self::WebSearch { .. } => {}
         }
         self
     }
@@ -253,7 +268,7 @@ impl ToolDefinition {
             Self::Function { asynchronous, .. } | Self::Custom { asynchronous, .. } => {
                 *asynchronous
             }
-            Self::Namespace { .. } | Self::ToolSearch { .. } => false,
+            Self::Namespace { .. } | Self::ToolSearch { .. } | Self::WebSearch { .. } => false,
         }
     }
 
@@ -264,6 +279,7 @@ impl ToolDefinition {
             | Self::Namespace { name, .. }
             | Self::Custom { name, .. } => name,
             Self::ToolSearch { .. } => "tool_search",
+            Self::WebSearch { .. } => "web_search",
         }
     }
 
@@ -274,6 +290,7 @@ impl ToolDefinition {
             | Self::Namespace { description, .. }
             | Self::Custom { description, .. } => description,
             Self::ToolSearch { description, .. } => description,
+            Self::WebSearch { .. } => "",
         }
     }
 
@@ -284,6 +301,7 @@ impl ToolDefinition {
             | Self::Namespace { description, .. }
             | Self::Custom { description, .. }
             | Self::ToolSearch { description, .. } => *description = text.into(),
+            Self::WebSearch { .. } => {}
         }
         self
     }
@@ -294,7 +312,7 @@ impl ToolDefinition {
             Self::Function { parameters, .. } | Self::ToolSearch { parameters, .. } => {
                 Some(parameters)
             }
-            Self::Namespace { .. } | Self::Custom { .. } => None,
+            Self::Namespace { .. } | Self::Custom { .. } | Self::WebSearch { .. } => None,
         }
     }
 
@@ -302,7 +320,10 @@ impl ToolDefinition {
     pub const fn output_schema(&self) -> Option<&JsonSchema> {
         match self {
             Self::Function { output_schema, .. } => output_schema.as_ref(),
-            Self::Namespace { .. } | Self::Custom { .. } | Self::ToolSearch { .. } => None,
+            Self::Namespace { .. }
+            | Self::Custom { .. }
+            | Self::ToolSearch { .. }
+            | Self::WebSearch { .. } => None,
         }
     }
 }

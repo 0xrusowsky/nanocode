@@ -8,6 +8,7 @@ pub struct ToolRuntime {
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     tool_settings: nanocode_tool_contracts::ToolSettings,
+    web_search: bool,
 }
 
 enum Runtime {
@@ -56,7 +57,13 @@ impl ToolRuntime {
             recovery: None,
             effect_gate: None,
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
+            web_search: false,
         }
+    }
+
+    #[must_use]
+    pub const fn web_search_enabled(&self) -> bool {
+        self.web_search
     }
 
     #[must_use]
@@ -83,6 +90,7 @@ impl ToolRuntime {
             recovery: tools.recovery(),
             effect_gate: tools.effect_gate(),
             tool_settings: tools.tool_settings(),
+            web_search: tools.web_search_enabled(),
         }
     }
 

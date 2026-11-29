@@ -1047,7 +1047,8 @@ fn attach_output_schemas(value: &mut Value, definition: &ToolDefinition) {
         }
         ToolDefinition::Function { .. }
         | ToolDefinition::Custom { .. }
-        | ToolDefinition::ToolSearch { .. } => {}
+        | ToolDefinition::ToolSearch { .. }
+        | ToolDefinition::WebSearch { .. } => {}
     }
 }
 

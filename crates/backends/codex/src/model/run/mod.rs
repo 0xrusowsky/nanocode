@@ -766,7 +766,7 @@ pub(crate) fn prepare_resumed_checkpoint(
         .global_instructions()
         .or(checkpoint.global_instructions);
     let runtime = tool_runtime(checkpoint.workspace(), config, tools);
-    let (tool_specs, _) = model_tool_contract(&runtime, session_id);
+    let tool_specs = model_tools(&runtime, config, config.model, session_id);
     checkpoint.request_prefix = request_profile(
         session_id,
         checkpoint.prompt_cache_key(),
@@ -810,7 +810,7 @@ pub(crate) fn prepare_history_checkpoint(
         .project_instructions(&workspace)
         .map(Arc::from);
     let runtime = tool_runtime(&workspace, config, tools);
-    let (tool_specs, _) = model_tool_contract(&runtime, session_id);
+    let tool_specs = model_tools(&runtime, config, config.model, session_id);
     let request_prefix = request_profile(
         session_id,
         prompt_cache_key.as_ref(),

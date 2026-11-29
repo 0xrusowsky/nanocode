@@ -267,7 +267,6 @@ impl RuntimeBackend for CodexHarness {
                     let builder = match direct {
                         true => builder
                             .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
-                            .web_search(false)
                             .image_generation(false),
                         false => builder,
                     };

@@ -714,6 +714,23 @@ fn omit_reasoning(history: &RequestHistory) -> RequestHistory {
     sent
 }
 
+pub(super) fn model_tools(
+    tools: &ToolRuntime,
+    config: &ModelConfig,
+    model: Model,
+    session_id: &str,
+) -> Vec<ToolDefinition> {
+    let (mut tool_specs, _) = model_tool_contract(tools, session_id);
+    if tools.web_search_enabled()
+        && !model.uses_responses_lite()
+        && config.responses_gateway.is_none()
+        && config.chat_gateway.is_none()
+    {
+        tool_specs.push(ToolDefinition::web_search(true));
+    }
+    tool_specs
+}
+
 pub(super) fn request_profile(
     session_id: &str,
     prompt_cache_key: &str,
@@ -964,7 +981,7 @@ pub(super) fn attempt_factory(
     config: &ModelConfig,
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
-    let (tool_specs, _) = model_tool_contract(tools, events.request_id());
+    let tool_specs = model_tools(tools, config, model, events.request_id());
     let prompt_cache_key = prompt_cache.key(model, &tool_specs, &system_prompt)?;
     Ok(ResponsesAttemptFactory::new(
         request_profile(
