@@ -184,7 +184,16 @@ const SCAN: Dialects = [
     "SELECT CAST(seq AS TEXT), body FROM nanocode_log WHERE scope = ?1 AND seq >= CAST(?2 AS INTEGER) AND seq < CAST(?3 AS INTEGER) ORDER BY seq",
     "SELECT CAST(seq AS TEXT), CASE WHEN data IS NULL THEN body ELSE body || rtrim(translate(encode(data, 'base64'), chr(10), ''), '=') END FROM nanocode_log WHERE scope = $1::text AND seq >= CAST($2::text AS BIGINT) AND seq < CAST($3::text AS BIGINT) ORDER BY nanocode_log.seq",
 ];
-const RANGES: &str = "SELECT CAST(seq AS TEXT), CASE WHEN data IS NULL THEN body ELSE body || rtrim(translate(encode(data, 'base64'), chr(10), ''), '=') END FROM nanocode_log WHERE scope = $1::text AND seq = ANY(ARRAY(SELECT generate_series(r.lo, LEAST(r.hi, (SELECT max(seq) + 1 FROM nanocode_log WHERE scope = $1::text)) - 1) FROM unnest(CAST($2::text AS BIGINT[]), CAST($3::text AS BIGINT[])) AS r(lo, hi))) ORDER BY seq";
+macro_rules! ranges_read {
+    ($order:literal) => {
+        concat!(
+            "SELECT CAST(seq AS TEXT), CASE WHEN data IS NULL THEN body ELSE body || rtrim(translate(encode(data, 'base64'), chr(10), ''), '=') END FROM nanocode_log WHERE scope = $1::text AND seq = ANY(ARRAY(SELECT generate_series(r.lo, LEAST(r.hi, (SELECT max(seq) + 1 FROM nanocode_log WHERE scope = $1::text)) - 1) FROM unnest(CAST($2::text AS BIGINT[]), CAST($3::text AS BIGINT[])) AS r(lo, hi))) ORDER BY ",
+            $order
+        )
+    };
+}
+const RANGES: &str = ranges_read!("nanocode_log.seq");
+const RANGES_TEXT_ORDER: &str = ranges_read!("seq");
 const APPEND: Dialects = [
     "INSERT INTO nanocode_log (scope, seq, body) VALUES (?1, CAST(?2 AS INTEGER), ?3)",
     "INSERT INTO nanocode_log (scope, seq, body) VALUES ($1::text, CAST($2::text AS BIGINT), $3::text) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)",
@@ -391,8 +400,13 @@ impl<H: Sql + ?Sized> SqlLog<H> {
             format!("{{{}}}", bounds.join(","))
         };
         let (from, to) = (list(|range| range.start), list(|range| range.end));
+        let sql = if crate::sim::mutated(crate::sim::Mutation::RangesTextOrder) {
+            RANGES_TEXT_ORDER
+        } else {
+            RANGES
+        };
         let statements = [SqlStatement {
-            sql: RANGES,
+            sql,
             params: vec![scope, &from, &to],
         }];
         let answered = self

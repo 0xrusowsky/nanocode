@@ -44,6 +44,7 @@ const ON_CONFLICT: &str = "ON CONFLICT (scope, seq) DO NOTHING";
 const INSERTED_GUARD: &str = "SELECT CAST(concat(";
 const ROWS_READ: &str = "SELECT CAST(seq AS TEXT)";
 const RANGES_READ: &str = "AND seq = ANY(ARRAY(SELECT generate_series(";
+const OUTPUT_ORDER: &str = "ORDER BY seq";
 const SCAN_BOUND: &str = "seq < CAST($3";
 const LOAD_SNAPSHOT: &str = "COALESCE(";
 const ARCHIVE_PLAIN: &str = "UPDATE nanocode_log SET body = $3::text, data = NULL";
@@ -69,10 +70,11 @@ pub enum AppendMutation {
     QueueDepthUncounted,
     SettleReloadsLog,
     RangesPerStatement,
+    RangesTextOrder,
 }
 
 impl AppendMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::RetrySkipsReadBack,
         Self::ConflictSkipsReadBack,
@@ -85,6 +87,7 @@ impl AppendMutation {
         Self::QueueDepthUncounted,
         Self::SettleReloadsLog,
         Self::RangesPerStatement,
+        Self::RangesTextOrder,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -107,6 +110,7 @@ impl AppendMutation {
             Self::QueueDepthUncounted => "queue_depth_uncounted",
             Self::SettleReloadsLog => "settle_reloads_log",
             Self::RangesPerStatement => "ranges_per_statement",
+            Self::RangesTextOrder => "ranges_text_order",
         }
     }
 
@@ -132,6 +136,7 @@ impl AppendMutation {
             Self::QueueDepthUncounted => Rule::QueueDepthUncounted,
             Self::SettleReloadsLog => Rule::SettleReloadsLog,
             Self::RangesPerStatement => Rule::RangesPerStatement,
+            Self::RangesTextOrder => Rule::RangesTextOrder,
         }
     }
 }
@@ -335,13 +340,16 @@ impl Database {
                     .collect::<Vec<_>>()
             };
             let wanted = bounds(1).into_iter().zip(bounds(2)).collect::<Vec<_>>();
-            let rows = scope_rows(&self.rows, scope, 0, u64::MAX)
+            let mut rows = scope_rows(&self.rows, scope, 0, u64::MAX)
                 .into_iter()
                 .filter(|cells| {
                     let seq = cells[0].as_deref().map_or(0, number);
                     wanted.iter().any(|(from, to)| (*from..*to).contains(&seq))
                 })
                 .collect::<Vec<_>>();
+            if statement.sql.ends_with(OUTPUT_ORDER) {
+                rows.sort_by(|left, right| left[0].cmp(&right[0]));
+            }
             if let Some(scanned) = &mut self.scanned {
                 let from = wanted.iter().map(|(from, _)| *from).min().unwrap_or(0);
                 scanned.from = scanned.from.min(from);
@@ -1037,12 +1045,14 @@ impl World {
                 .cloned()
                 .collect::<Vec<_>>();
             if *rows != expected {
+                let seqs =
+                    |rows: &[(u64, String)]| rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
                 return Err(format!(
-                    "the read of rows {}..{} of {scope} answered {} rows, not its {}",
+                    "the read of rows {}..{} of {scope} answered rows {:?}, not {:?}",
                     range.start,
                     range.end,
-                    rows.len(),
-                    expected.len()
+                    seqs(rows),
+                    seqs(&expected)
                 ));
             }
         }

@@ -469,6 +469,7 @@ default_table='
 1 canary_append_abandon_running_job canary:32 --scenario append --mutation abandon_running_job
 1 canary_append_own_row_fences canary:32 --scenario append --mutation own_row_fences
 1 canary_append_ranges_per_statement canary:32 --scenario append --mutation ranges_per_statement
+1 canary_append_ranges_text_order canary:32 --scenario append --mutation ranges_text_order
 1 canary_append_group_commit_off canary:8 --scenario append --mutation group_commit_off
 1 canary_append_queue_deadline_fixed canary:8 --scenario append --mutation queue_deadline_fixed
 1 canary_append_queue_runs_dropped canary:8 --scenario append --mutation queue_runs_dropped
