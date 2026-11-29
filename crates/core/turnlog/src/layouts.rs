@@ -5,6 +5,7 @@ use crate::formats::{Formats, Release};
 
 const CHILD_SCOPES_RELEASE: Release = Release::Unreleased;
 const COMPACTED_HISTORY_RELEASE: Release = Release::Unreleased;
+const SEGMENT_ENDS_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
 pub const CHILD_SCOPE_DIGEST_BYTES: usize = 16;
 pub const CHILD_SCOPE_CHARS: usize = match encoded_length(CHILD_SCOPE_DIGEST_BYTES, false) {
@@ -16,16 +17,18 @@ pub const CHILD_SCOPE_CHARS: usize = match encoded_length(CHILD_SCOPE_DIGEST_BYT
 pub enum Layout {
     ChildScopes,
     Compacted,
+    SegmentEnds,
 }
 
 impl Layout {
-    pub const ALL: [Self; 2] = [Self::ChildScopes, Self::Compacted];
+    pub const ALL: [Self; 3] = [Self::ChildScopes, Self::Compacted, Self::SegmentEnds];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::ChildScopes => "child_scopes",
             Self::Compacted => "compacted_history",
+            Self::SegmentEnds => "segment_ends",
         }
     }
 
@@ -33,6 +36,7 @@ impl Layout {
         match self {
             Self::ChildScopes => CHILD_SCOPES_RELEASE,
             Self::Compacted => COMPACTED_HISTORY_RELEASE,
+            Self::SegmentEnds => SEGMENT_ENDS_RELEASE,
         }
     }
 }

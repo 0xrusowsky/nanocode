@@ -213,6 +213,7 @@ pub struct Retired {
 pub const RETIRED_KEY: &str = "$turnlog_retired";
 pub const FOLD_SNAPSHOT_KEY: &str = "$fold_snapshot";
 pub const FLOOR_KEY: &str = "$turnlog_floor";
+pub const SEGMENT_ENDS_KEY: &str = "$turnlog_segment_ends";
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -330,6 +331,8 @@ pub struct Fold {
     read: BTreeSet<String>,
     root: Option<Page>,
     segment_row: u64,
+    segment_ends: BTreeMap<u64, u64>,
+    ending: Option<u64>,
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
@@ -1968,10 +1971,59 @@ impl Fold {
         {
             return pinned.end;
         }
-        self.fact_segments
+        let end = self
+            .fact_segments
             .iter()
             .find(|later| later.row > segment.row)
-            .map_or(self.fact_row, |later| later.row)
+            .map_or(self.fact_row, |later| later.row);
+        self.scan_end(segment.row, end)
+    }
+
+    #[must_use]
+    pub fn scan_end(&self, row: u64, end: u64) -> u64 {
+        if crate::sim::mutated(crate::sim::Mutation::SegmentEndsIgnored) {
+            return end;
+        }
+        self.segment_ends.get(&row).map_or(end, |recorded| {
+            assert!(
+                row < *recorded,
+                "a recorded segment end follows its first row"
+            );
+            (*recorded).min(end)
+        })
+    }
+
+    pub(crate) fn recorded_end(&self, row: u64) -> Option<u64> {
+        self.segment_ends.get(&row).copied()
+    }
+
+    pub(crate) const fn ending(&mut self, end: Option<u64>) {
+        self.ending = end;
+    }
+
+    fn recorded_ends(&self) -> Vec<(u64, u64)> {
+        let pending = self.ending.map(|end| (self.segment_row, end));
+        self.segment_ends
+            .range(self.first_segment_row()..)
+            .map(|(row, end)| (*row, *end))
+            .filter(|(row, _)| pending.is_none_or(|(sealing, _)| *row != sealing))
+            .chain(pending)
+            .collect()
+    }
+
+    fn first_segment_row(&self) -> u64 {
+        self.segments
+            .first()
+            .into_iter()
+            .chain(self.fact_segments.first())
+            .map(|segment| segment.row)
+            .min()
+            .unwrap_or(self.segment_row)
+    }
+
+    pub(crate) fn prune_ends(&mut self) {
+        let first = self.first_segment_row();
+        self.segment_ends = self.segment_ends.split_off(&first);
     }
 
     #[must_use]
@@ -2380,6 +2432,13 @@ impl Fold {
     }
 
     pub(crate) fn seal(&mut self, row: u64, keep: u64) {
+        if let Some(end) = self.ending.take() {
+            assert!(
+                self.segment_row < end && end <= row,
+                "a sealed segment ends between its first row and the next snapshot"
+            );
+            self.segment_ends.insert(self.segment_row, end);
+        }
         if let Some(segment) = self.sealed(keep) {
             self.segments.push(segment);
             self.kept = None;
@@ -3120,6 +3179,18 @@ impl Fold {
                 self.folded_through = self.folded_through.max(floor.facts);
                 self.floor = floor;
             }
+            Record::Host { key, value } if key == SEGMENT_ENDS_KEY => {
+                let ends: Vec<(u64, u64)> = serde_json::from_str(value.get()).map_err(|error| {
+                    invalid(format!("turn log segment ends do not decode: {error}"))
+                })?;
+                for (row, end) in ends {
+                    if end <= row || self.segment_ends.insert(row, end).is_some() {
+                        return Err(invalid(format!(
+                            "turn log segment at row {row} ends at row {end}"
+                        )));
+                    }
+                }
+            }
             Record::Host { key, value } if key == RETIRED_KEY => {
                 self.retired_from(value)?;
                 let gone: BTreeSet<String> = self
@@ -3420,6 +3491,15 @@ impl Fold {
                 row: segment.row,
             })?;
         }
+        let ends = self.recorded_ends();
+        if !ends.is_empty() {
+            take(Record::Host {
+                key: SEGMENT_ENDS_KEY.to_owned(),
+                value: serde_json::value::to_raw_value(&ends).map_err(|error| {
+                    invalid(format!("turn log segment ends do not encode: {error}"))
+                })?,
+            })?;
+        }
         take(Record::Folded {
             through: self.next_fact() - 1,
             values: self.values.clone(),
@@ -3592,6 +3672,7 @@ impl Fold {
 pub fn internal_host(key: &str) -> bool {
     key == RETIRED_KEY
         || key == FLOOR_KEY
+        || key == SEGMENT_ENDS_KEY
         || key == FOLD_SNAPSHOT_KEY
         || cached_state_of(key).is_some()
 }

@@ -436,6 +436,7 @@ pub struct Reopen {
     pub heap: u64,
     pub receipts: u64,
     pub conversation: Loaded,
+    pub past_ends: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -511,6 +512,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         heap: 0,
         receipts: 0,
         conversation: Loaded::default(),
+        past_ends: 0,
     })
 }
 
@@ -645,6 +647,7 @@ fn first_bounded(
 ) -> Option<String> {
     let receipts = short.receipts.max(long.receipts);
     let (short_loaded, long_loaded) = (short.conversation, long.conversation);
+    let past_ends = short.past_ends.max(long.past_ends);
     if receipts > 0 {
         Some(format!(
             "loads {receipts} sealed receipt pages in its first turn, which needs none"
@@ -658,6 +661,10 @@ fn first_bounded(
         Some(format!(
             "loads {} conversation payload bytes in its first turn, past the {} after {} turns plus {slack_bytes}",
             long_loaded.bytes, short_loaded.bytes, shape.turns
+        ))
+    } else if past_ends > 0 {
+        Some(format!(
+            "reads {past_ends} rows past its sealed segments' recorded ends in its first turn, which needs none"
         ))
     } else if long.first.resident > short.first.resident + slack_bytes {
         Some(format!(
@@ -699,12 +706,14 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     }
     nanocode_durability_core::sim::release_state_formats(true);
     nanocode::claude::sim::release_formats(true);
+    nanocode_turnlog::sim::release_segment_ends(true);
     if world.wrong.read(Option::is_none) {
         agent_bounded(rng, world, shape);
     }
     if world.wrong.read(Option::is_none) {
         cells_bounded(rng, world, shape);
     }
+    nanocode_turnlog::sim::release_segment_ends(false);
     nanocode::claude::sim::release_formats(false);
     nanocode_durability_core::sim::release_state_formats(false);
 }
@@ -899,10 +908,12 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
     let live = memory::Heap::reset_peak();
     let pages = nanocode_durability::sim::hydrated_receipt_pages();
     let loaded = nanocode::claude::sim::conversation_loaded();
+    let scanned = nanocode_turnlog::sim::segment_rows_past_ends();
     agent_turn(&agent, &model, &mut rng, shape.turns).await?;
     let conversation = Loaded::since(loaded);
     let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
     let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
+    let past_ends = nanocode_turnlog::sim::segment_rows_past_ends() - scanned;
     let first = host
         .meter
         .cost()
@@ -917,6 +928,7 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
         heap,
         receipts,
         conversation,
+        past_ends,
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }
@@ -1023,6 +1035,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     let released = args.iter().any(|arg| arg == "--released");
     nanocode_durability_core::sim::release_state_formats(released);
     nanocode::claude::sim::release_formats(released);
+    nanocode_turnlog::sim::release_segment_ends(released);
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
             Ok(Reopen {
@@ -1032,9 +1045,10 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 heap,
                 receipts,
                 conversation,
+                past_ends,
                 ..
             }) => println!(
-                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={}",
+                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
                 open.calls,
                 open.rows,
                 open.bytes,

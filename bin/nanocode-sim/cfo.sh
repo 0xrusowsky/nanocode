@@ -621,6 +621,7 @@ default_table='
 1 canary_thread_scope_first_turn_rehydrates_conversation canary:16 --scenario thread_scope --mutation first_turn_rehydrates_conversation
 1 canary_thread_scope_turn_rereads_session canary:16 --scenario thread_scope --mutation turn_rereads_session
 1 canary_thread_scope_stored_key_reads_old_sections canary:16 --scenario thread_scope --mutation stored_key_reads_old_sections
+1 canary_thread_scope_segment_ends_ignored canary:16 --scenario thread_scope --mutation segment_ends_ignored
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
 1 canary_thread_scope_second_claim_cold canary:16 --scenario thread_scope --mutation second_claim_cold

@@ -55,6 +55,7 @@ pub enum Mutation {
     CompactionDropsRetired,
     CompactedReadsEmpty,
     EstimatedTrialWrites,
+    SegmentEndsIgnored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -62,6 +63,8 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<crate::Format>> = const { std::cell::Cell::new(None) };
     static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPACTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -122,6 +125,24 @@ pub fn release_compaction(released: bool) {
     );
 }
 
+pub fn release_segment_ends(released: bool) {
+    ENDING.set(released);
+    assert_eq!(
+        ENDING.get(),
+        released,
+        "a seed's thread holds the segment ends it released"
+    );
+}
+
+#[must_use]
+pub fn segment_rows_past_ends() -> u64 {
+    SEGMENT_ROWS_PAST_END.get()
+}
+
+pub(crate) fn segment_rows_past_end(rows: u64) {
+    SEGMENT_ROWS_PAST_END.set(SEGMENT_ROWS_PAST_END.get() + rows);
+}
+
 pub(crate) fn released(layout: crate::Layout) -> bool {
     assert!(
         crate::Layout::ALL.contains(&layout),
@@ -130,6 +151,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
     match layout {
         crate::Layout::ChildScopes => RELEASED.get(),
         crate::Layout::Compacted => COMPACTING.get(),
+        crate::Layout::SegmentEnds => ENDING.get(),
     }
 }
 

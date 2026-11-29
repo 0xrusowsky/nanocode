@@ -1536,15 +1536,15 @@ async fn scan(
     host: &dyn LogHost,
     scope: &str,
     stats: &mut Stats,
-    range: (Segment, u64),
+    range: (Segment, u64, Option<u64>),
     after: u64,
     take: &mut impl FnMut(&Event) -> bool,
 ) -> Result<bool, StoreError> {
-    let (segment, end) = range;
+    let (segment, end, recorded) = range;
     if segment.last <= after {
         return Ok(true);
     }
-    let stored = unsectioned(host.scan(scope, segment.row, end).await?);
+    let stored = segment_rows(host.scan(scope, segment.row, end).await?, recorded);
     stats.pages += 1;
     stats.page_rows += stored.len() as u64;
     each_row(stored, &mut History::default(), |row| {
@@ -1595,6 +1595,15 @@ fn unsectioned(stored: Vec<(u64, String)>) -> Vec<(u64, String)> {
             !section
         })
         .collect()
+}
+
+fn segment_rows(stored: Vec<(u64, String)>, recorded: Option<u64>) -> Vec<(u64, String)> {
+    let past = stored
+        .iter()
+        .filter(|(seq, _)| recorded.is_some_and(|end| *seq >= end))
+        .count();
+    crate::sim::segment_rows_past_end(past as u64);
+    unsectioned(stored)
 }
 
 fn sealed(record: &Record) -> bool {
@@ -2075,8 +2084,11 @@ impl Writer {
         );
         self.stats.sections += sectioned_rows;
         self.stats.snapshot_bytes += rewritten as u64;
+        self.fold
+            .ending(Formats::writes(Layout::SegmentEnds).then_some(seq - sectioned_rows));
         self.fold.seal(seq, keep);
         self.fold.seal_facts(seq, keep_fact);
+        self.fold.prune_ends();
         self.history.clear();
         self.history.extend(packed.suffix());
         self.previous = packed.trimmed().then(|| Previous {
@@ -3019,13 +3031,16 @@ impl Writing {
             .skip(1)
             .map(|segment| segment.row)
             .chain([end])
+            .zip(&segments)
+            .map(|(end, segment)| writer.fold.scan_end(segment.row, end))
             .collect::<Vec<_>>();
         for (segment, end) in segments.into_iter().zip(ends) {
+            let recorded = writer.fold.recorded_end(segment.row);
             if !scan(
                 &*self.host,
                 &self.scope,
                 &mut writer.stats,
-                (segment, end),
+                (segment, end, recorded),
                 after,
                 &mut take,
             )
@@ -3069,7 +3084,10 @@ async fn blobs(
     let looked = digests.len() as u64;
     for (segment, wanted) in sealed.into_values() {
         let end = fold.segment_end(segment);
-        let stored = unsectioned(host.scan(scope, segment.row, end).await?);
+        let stored = segment_rows(
+            host.scan(scope, segment.row, end).await?,
+            fold.recorded_end(segment.row),
+        );
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
         scanned += 1;
@@ -3141,15 +3159,30 @@ fn facts_scanned(site: FactsSite, scanned: u64, rows: u64, total: u64) {
 
 struct Sealed {
     segments: Vec<Segment>,
-    end: u64,
+    ends: Vec<u64>,
+    recorded: Vec<Option<u64>>,
     floor: u64,
 }
 
 impl Sealed {
     fn of(fold: &Fold) -> Self {
+        let segments = fold.fact_segments().to_vec();
+        let ends = segments
+            .iter()
+            .skip(1)
+            .map(|segment| segment.row)
+            .chain([fold.fact_row()])
+            .zip(&segments)
+            .map(|(end, segment)| fold.scan_end(segment.row, end))
+            .collect();
+        let recorded = segments
+            .iter()
+            .map(|segment| fold.recorded_end(segment.row))
+            .collect();
         Self {
-            segments: fold.fact_segments().to_vec(),
-            end: fold.fact_row(),
+            segments,
+            ends,
+            recorded,
             floor: fold.floor().facts,
         }
     }
@@ -3185,18 +3218,18 @@ async fn sealed_facts(
         });
     }
     let segments = &sealed.segments;
-    let ends = segments
+    let ends = sealed
+        .ends
         .iter()
-        .skip(1)
-        .map(|segment| segment.row)
-        .chain([sealed.end]);
+        .copied()
+        .zip(sealed.recorded.iter().copied());
     let (mut scanned, mut rows, mut plain, mut taken) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut skipped = 0_u64;
-    for (segment, end) in segments.iter().zip(ends) {
+    for (segment, (end, recorded)) in segments.iter().zip(ends) {
         if segment.last <= after {
             continue;
         }
-        let stored = unsectioned(host.scan(scope, segment.row, end).await?);
+        let stored = segment_rows(host.scan(scope, segment.row, end).await?, recorded);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
         scanned += 1;
@@ -3447,7 +3480,7 @@ impl Writing {
                 &*self.host,
                 &self.scope,
                 &mut writer.stats,
-                (segment, writer.next),
+                (segment, writer.next, None),
                 after,
                 &mut take,
             )
@@ -4110,6 +4143,9 @@ impl Writing {
                 .as_ref()
                 .map(|planned| writer.fold.compact(planned.floor.clone()));
             writer.fold.committed(head);
+            writer
+                .fold
+                .ending(Formats::writes(Layout::SegmentEnds).then_some(seq));
             let packed = packed(
                 &mut spare,
                 &writer.fold,
@@ -4117,6 +4153,7 @@ impl Writing {
                 level,
                 index.root,
             );
+            writer.fold.ending(None);
             writer.fold.committed(previous);
             let packed = match packed {
                 Ok(packed) => packed,
