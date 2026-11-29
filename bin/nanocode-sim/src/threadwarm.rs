@@ -49,6 +49,8 @@ const RETAIN_FINISHED: usize = 16;
 const REPORT_SNAPSHOT_ROWS: u64 = 128;
 const REPORT_PAGE_MESSAGES: u64 = 32;
 const AGENT_ROUNDS: u64 = 2;
+const PAGED_LEVELS: u64 = 2;
+const CO_OWNER_ROUNDS: u64 = 1;
 const AGENT_TURNS: Range<u64> = 6..13;
 const AGENT_BLOB_BYTES: Range<usize> = 200..16_384;
 const COMPACT_TURNS: Range<u64> = 2..5;
@@ -885,12 +887,16 @@ fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
     let seed = rng.below(u64::MAX);
     let short = executed(seed, world.clock(), cells::reopen(seed, shape));
     let long = executed(seed, world.clock(), cells::reopen(seed, longer));
-    match (short, long) {
-        (Ok((short, _)), Ok(long)) => {
+    let flat = unpaged(|| executed(seed, world.clock(), cells::reopen(seed, longer)));
+    match (short, long, flat) {
+        (Ok((short, _)), Ok(long), Ok(flat)) => {
             rooted(world, "a cell session reopen", shape, short, long.0);
             bounded(world, "a cell session reopen", shape, short, long);
+            paged_first(world, "a cell session reopen", longer, long, flat);
         }
-        (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+            flag(&world.wrong, format!("warm: {error}"));
+        }
     }
 }
 
@@ -903,12 +909,50 @@ fn agent_bounded(rng: &mut Rng, world: &World, shape: Shape) {
     let seed = rng.below(u64::MAX);
     let short = executed(seed, world.clock(), agent_reopen(seed, shape, false));
     let long = executed(seed, world.clock(), agent_reopen(seed, longer, false));
-    match (short, long) {
-        (Ok((short, _)), Ok(long)) => {
+    let flat = unpaged(|| executed(seed, world.clock(), agent_reopen(seed, longer, false)));
+    match (short, long, flat) {
+        (Ok((short, _)), Ok(long), Ok(flat)) => {
             rooted(world, "an agent session reopen", shape, short, long.0);
             bounded(world, "an agent session reopen", shape, short, long);
+            paged_first(world, "an agent session reopen", longer, long, flat);
         }
-        (Err(error), _) | (_, Err(error)) => flag(&world.wrong, format!("warm: {error}")),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+            flag(&world.wrong, format!("warm: {error}"));
+        }
+    }
+}
+
+fn unpaged<T>(work: impl FnOnce() -> T) -> T {
+    nanocode_turnlog::sim::release_paged_root(false);
+    let done = work();
+    nanocode_turnlog::sim::release_paged_root(true);
+    done
+}
+
+fn paged_first(
+    world: &World,
+    what: &str,
+    shape: Shape,
+    (paged, paged_row): (Reopen, u64),
+    (flat, flat_row): (Reopen, u64),
+) {
+    let (paged, flat) = (paged.first, flat.first);
+    let reads = PAGED_LEVELS + CO_OWNER_ROUNDS;
+    let row_bytes_max = paged_row.max(flat_row);
+    if paged.calls > flat.calls + reads || paged.bytes > flat.bytes + reads * row_bytes_max {
+        flag(
+            &world.wrong,
+            format!(
+                "warm: {what} after {} turns (snapshot every {} rows, pages of {}) reads {} bytes in {} calls in its first turn with a paged index root, past the {} bytes in {} calls with a flat one plus one read of one row per paged level and one lookup of the co-owners a flat root warms",
+                shape.turns,
+                shape.snapshot_rows,
+                shape.page,
+                paged.bytes,
+                paged.calls,
+                flat.bytes,
+                flat.calls
+            ),
+        );
     }
 }
 

@@ -1512,6 +1512,8 @@ async fn load_many(
         return Ok(());
     }
     let sections = wanted.into_values().collect::<Vec<_>>();
+    let leaves = fold.section_leaves(&sections);
+    group_leaves_of(host, scope, fold, stats, chains, leaves).await?;
     let read = read_sections(host, scope, fold, chains, &sections).await?;
     let mut decoded = sections
         .iter()

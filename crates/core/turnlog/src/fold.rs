@@ -778,6 +778,9 @@ impl Fold {
     }
 
     pub(crate) fn record_interiors(&self, records: &[Record]) -> Vec<(String, Section)> {
+        if !self.interiors.is_empty() {
+            return Vec::new();
+        }
         self.cold_interiors(
             records.iter().filter_map(owner_of).filter(|owner| {
                 matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
@@ -820,6 +823,13 @@ impl Fold {
             .collect::<BTreeMap<_, _>>()
             .into_iter()
             .collect()
+    }
+
+    pub(crate) fn section_leaves(&self, sections: &[(String, Section)]) -> Vec<(u64, Section)> {
+        if crate::sim::mutated(crate::sim::Mutation::SectionLeavesUnread) {
+            return Vec::new();
+        }
+        self.cold_leaves(sections.iter().map(|(_, section)| section.row))
     }
 
     pub(crate) fn recounted_leaves(
@@ -1054,6 +1064,9 @@ impl Fold {
     }
 
     pub(crate) fn group_pages(&self, records: &[Record]) -> Vec<(String, Section)> {
+        if !self.interiors.is_empty() {
+            return Vec::new();
+        }
         let mut pages = BTreeMap::new();
         for owner in records.iter().filter_map(owner_of) {
             if matches!(self.owners.get(owner), None | Some(Owner::Waiting { .. }))

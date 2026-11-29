@@ -66,6 +66,7 @@ pub enum Mutation {
     GroupsUnpaged,
     GroupLeavesUnread,
     RangesChunked,
+    SectionLeavesUnread,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
