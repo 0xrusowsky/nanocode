@@ -6,10 +6,15 @@ pub enum Mutation {
     None,
     WaitsUnbounded,
     CallBoundSkipsCancel,
+    UnacquiredReadBusy,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 2] = [Self::WaitsUnbounded, Self::CallBoundSkipsCancel];
+    pub const ALL: [Self; 3] = [
+        Self::WaitsUnbounded,
+        Self::CallBoundSkipsCancel,
+        Self::UnacquiredReadBusy,
+    ];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -17,6 +22,7 @@ impl Mutation {
             Self::None => "none",
             Self::WaitsUnbounded => "waits_unbounded",
             Self::CallBoundSkipsCancel => "call_bound_skips_cancel",
+            Self::UnacquiredReadBusy => "unacquired_read_busy",
         }
     }
 

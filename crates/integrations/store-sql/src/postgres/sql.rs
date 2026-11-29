@@ -75,7 +75,7 @@ impl PgSql {
         let connection = pool
             .acquire()
             .await
-            .map_err(|error| refused(access, error))?;
+            .map_err(|error| unacquired(access, pool.connections(), pool.limits(), error))?;
         let acquired = nanocode_platform::now();
         let result = answer_within(
             connection,
@@ -217,6 +217,30 @@ async fn unanswered(pool: &PgPool, connection: Pooled, key: &PgCancel) -> PgErro
     connection.discard();
     match cancelled {
         Ok(()) | Err(_) => PgError::Unanswered,
+    }
+}
+
+#[must_use]
+pub fn unacquired(
+    access: SqlAccess,
+    connections: usize,
+    limits: &PgLimits,
+    error: PgError,
+) -> StoreError {
+    match (access, &error) {
+        (SqlAccess::Read, PgError::Busy)
+            if !crate::postgres::sim::mutated(
+                crate::postgres::sim::Mutation::UnacquiredReadBusy,
+            ) =>
+        {
+            StoreError::Unadmitted {
+                capacity: u32::try_from(connections)
+                    .expect("a pool's connection count fits in u32"),
+                admit_ms: u64::try_from(limits.acquire.as_millis())
+                    .expect("an acquire deadline fits in u64"),
+            }
+        }
+        _ => refused(access, error),
     }
 }
 

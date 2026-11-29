@@ -7,6 +7,7 @@ use nanocode_durability_core::{Settle, SqlAccess, SqlRow, SqlStatement, StoreErr
 use nanocode_store_sql::{
     Answering, Lending, Lent, PgBounds, PgError, PgLimits, answer_within,
     sim::{self as pool_sim, Mutation as Rule},
+    unacquired,
 };
 
 use crate::{
@@ -27,16 +28,23 @@ pub enum PgPoolMutation {
     None,
     WaitsUnbounded,
     CallBoundSkipsCancel,
+    UnacquiredReadBusy,
 }
 
 impl PgPoolMutation {
-    const ALL: [Self; 3] = [Self::None, Self::WaitsUnbounded, Self::CallBoundSkipsCancel];
+    const ALL: [Self; 4] = [
+        Self::None,
+        Self::WaitsUnbounded,
+        Self::CallBoundSkipsCancel,
+        Self::UnacquiredReadBusy,
+    ];
 
     const fn rule(self) -> Rule {
         match self {
             Self::None => Rule::None,
             Self::WaitsUnbounded => Rule::WaitsUnbounded,
             Self::CallBoundSkipsCancel => Rule::CallBoundSkipsCancel,
+            Self::UnacquiredReadBusy => Rule::UnacquiredReadBusy,
         }
     }
 
@@ -154,6 +162,8 @@ enum Called {
     Busy,
     Unknown,
     Refused,
+    Unlent,
+    Unadmitted { capacity: u32, admit_ms: u64 },
 }
 
 struct Statement(Call);
@@ -234,8 +244,8 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
     let bound_ns = u64::try_from(limits.call_bound().as_nanos())
         .expect("a call bound fits in u64 nanoseconds");
     let connections = rng.range(1, CONNECTIONS_MAX + 1);
-    let lending: Lending<Statement> =
-        Lending::new(usize::try_from(connections).expect("a connection count fits in usize"));
+    let pooled = usize::try_from(connections).expect("a connection count fits in usize");
+    let lending: Lending<Statement> = Lending::new(pooled);
     let plan: Vec<Call> = (0..rng.range(1, CALLS_MAX + 1))
         .map(|_| Call {
             delay_ms: rng.below(acquire_ms),
@@ -264,7 +274,13 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
                 nanocode_platform::sleep(Duration::from_millis(call.delay_ms)).await;
                 let started = clock.now_ns();
                 let called = match lending.lend(limits.acquire, |_| false, || made(call)).await {
-                    Err(_) => Called::Busy,
+                    Err(_) => match unacquired(call.access, pooled, limits, PgError::Busy) {
+                        StoreError::Unadmitted { capacity, admit_ms } => {
+                            Called::Unadmitted { capacity, admit_ms }
+                        }
+                        StoreError::Busy => Called::Unlent,
+                        _ => Called::Unknown,
+                    },
                     Ok(Err(Refusal)) => Called::Refused,
                     Ok(Ok(lent)) => {
                         match answer_within(
@@ -294,10 +310,14 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
     .run(tasks, None);
     let mut stats = PgPoolStats::default();
     let mut shape = format!(" calls={} bound_ms={} ", plan.len(), bound_ns / 1_000_000);
+    let pool = (
+        u32::try_from(connections).expect("a connection count fits in u32"),
+        acquire_ms,
+    );
     let wrong = called(
         &plan,
         &ended.borrow(),
-        run,
+        (run, pool),
         bound_ns,
         &mut stats,
         &mut shape,
@@ -313,7 +333,7 @@ fn bound_calls(seed: u64, clock: &Arc<Clock>) -> Outcome {
 fn called(
     plan: &[Call],
     ended: &[Option<(u64, u64, Called)>],
-    run: Ended,
+    (run, pool): (Ended, (u32, u64)),
     bound_ns: u64,
     stats: &mut PgPoolStats,
     shape: &mut String,
@@ -333,6 +353,8 @@ fn called(
             Called::Busy => 'b',
             Called::Unknown => 'u',
             Called::Refused => 'r',
+            Called::Unlent => 'l',
+            Called::Unadmitted { .. } => 'n',
         });
         if answer == Called::Unknown {
             stats.unknown += 1;
@@ -351,8 +373,13 @@ fn called(
             }
             Called::Refused => call.store != Store::Refuses,
             Called::Busy => false,
+            Called::Unlent => call.access == SqlAccess::Read,
+            Called::Unadmitted { capacity, admit_ms } => {
+                call.access != SqlAccess::Read || (capacity, admit_ms) != pool
+            }
         };
-        if wrong || (call.store == Store::Unanswered && answer != Called::Busy) {
+        let unlent = matches!(answer, Called::Unlent | Called::Unadmitted { .. });
+        if wrong || (call.store == Store::Unanswered && !unlent) {
             return Some(format!("bound call {index} ({call:?}) answered {answer:?}"));
         }
     }
