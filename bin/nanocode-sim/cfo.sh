@@ -637,6 +637,7 @@ default_table='
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_probe_scans_history canary:16 --scenario thread_scope --mutation probe_scans_history
 1 canary_thread_scope_filter_fixed_size canary:16 --scenario thread_scope --mutation filter_fixed_size
+1 canary_thread_scope_pages_resident canary:16 --scenario thread_scope --mutation pages_resident
 1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
 1 canary_thread_scope_second_claim_cold canary:16 --scenario thread_scope --mutation second_claim_cold
 1 canary_thread_scope_shares_moved_writer canary:16 --scenario thread_scope --mutation shares_moved_writer

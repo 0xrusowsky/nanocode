@@ -2235,7 +2235,7 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         }
     }
     if !twice && world.wrong.read(Option::is_none) {
-        nanocode_turnlog::sim::release_finished_index(false);
+        nanocode_turnlog::sim::release_finished_index(true);
         let growth = self::world(&mut rng, time);
         crate::threadgrowth::run(&mut rng, &growth);
         nanocode_turnlog::sim::release_finished_index(released);
