@@ -435,6 +435,25 @@ pub struct Reopen {
     pub first: Cost,
     pub heap: u64,
     pub receipts: u64,
+    pub conversation: Loaded,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Loaded {
+    pub keys: u64,
+    pub bytes: u64,
+}
+
+impl Loaded {
+    fn since(before: nanocode::claude::sim::Loaded) -> Self {
+        let after = nanocode::claude::sim::conversation_loaded();
+        assert!(after.keys >= before.keys, "loaded keys only grow");
+        assert!(after.bytes >= before.bytes, "loaded bytes only grow");
+        Self {
+            keys: after.keys - before.keys,
+            bytes: after.bytes - before.bytes,
+        }
+    }
 }
 
 async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, String> {
@@ -491,6 +510,7 @@ async fn reopened(host: &Host, shape: Shape, whole: bool) -> Result<Reopen, Stri
         first: Cost::default(),
         heap: 0,
         receipts: 0,
+        conversation: Loaded::default(),
     })
 }
 
@@ -589,7 +609,9 @@ fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen
             "holds {} resident bytes after reading every message, past the {} after {} turns plus {slack_rows} rows of {row_bytes_max} bytes",
             long.read_all, short.read_all, shape.turns
         ))
-    } else if let Some(wrong) = first_bounded(shape, short, long, slack_rows * row_bytes_max) {
+    } else if let Some(wrong) =
+        first_bounded(shape, short, long, slack_rows, slack_rows * row_bytes_max)
+    {
         Some(wrong)
     } else if resident(long) > resident(short) + slack_rows * row_bytes_max {
         Some(format!(
@@ -614,11 +636,28 @@ fn bounded(world: &World, what: &str, shape: Shape, short: Reopen, long: (Reopen
     }
 }
 
-fn first_bounded(shape: Shape, short: Reopen, long: Reopen, slack_bytes: u64) -> Option<String> {
+fn first_bounded(
+    shape: Shape,
+    short: Reopen,
+    long: Reopen,
+    slack_keys: u64,
+    slack_bytes: u64,
+) -> Option<String> {
     let receipts = short.receipts.max(long.receipts);
+    let (short_loaded, long_loaded) = (short.conversation, long.conversation);
     if receipts > 0 {
         Some(format!(
             "loads {receipts} sealed receipt pages in its first turn, which needs none"
+        ))
+    } else if long_loaded.keys > short_loaded.keys + slack_keys {
+        Some(format!(
+            "loads {} conversation payload keys in its first turn, past the {} after {} turns plus {slack_keys}",
+            long_loaded.keys, short_loaded.keys, shape.turns
+        ))
+    } else if long_loaded.bytes > short_loaded.bytes + slack_bytes {
+        Some(format!(
+            "loads {} conversation payload bytes in its first turn, past the {} after {} turns plus {slack_bytes}",
+            long_loaded.bytes, short_loaded.bytes, shape.turns
         ))
     } else if long.first.resident > short.first.resident + slack_bytes {
         Some(format!(
@@ -659,12 +698,14 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
         live_flat(rng, world, shape);
     }
     nanocode_durability_core::sim::release_state_formats(true);
+    nanocode::claude::sim::release_formats(true);
     if world.wrong.read(Option::is_none) {
         agent_bounded(rng, world, shape);
     }
     if world.wrong.read(Option::is_none) {
         cells_bounded(rng, world, shape);
     }
+    nanocode::claude::sim::release_formats(false);
     nanocode_durability_core::sim::release_state_formats(false);
 }
 
@@ -857,7 +898,9 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
     let before = host.meter.cost();
     let live = memory::Heap::reset_peak();
     let pages = nanocode_durability::sim::hydrated_receipt_pages();
+    let loaded = nanocode::claude::sim::conversation_loaded();
     agent_turn(&agent, &model, &mut rng, shape.turns).await?;
+    let conversation = Loaded::since(loaded);
     let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
     let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
     let first = host
@@ -873,6 +916,7 @@ async fn agent_reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> 
         first,
         heap,
         receipts,
+        conversation,
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }
@@ -976,9 +1020,9 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
         Mode::Stored
     };
     memory::Heap::start();
-    nanocode_durability_core::sim::release_state_formats(
-        args.iter().any(|arg| arg == "--released"),
-    );
+    let released = args.iter().any(|arg| arg == "--released");
+    nanocode_durability_core::sim::release_state_formats(released);
+    nanocode::claude::sim::release_formats(released);
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns) {
             Ok(Reopen {
@@ -987,9 +1031,10 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 first,
                 heap,
                 receipts,
+                conversation,
                 ..
             }) => println!(
-                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts}",
+                "WARM turns={turns} mode={mode:?} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={}",
                 open.calls,
                 open.rows,
                 open.bytes,
@@ -1001,7 +1046,9 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 first.calls,
                 first.rows,
                 first.bytes,
-                first.resident
+                first.resident,
+                conversation.keys,
+                conversation.bytes
             ),
             Err(error) => {
                 println!("WARM turns={turns} mode={mode:?} failed: {error}");

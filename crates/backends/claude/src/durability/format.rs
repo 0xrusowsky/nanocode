@@ -7,7 +7,7 @@ use nanocode_agent_core::{
 use nanocode_durability::{
     AdmittedTurn, Advanced, Checkpoint, CheckpointFormat, EncodedPayload, Error, FormatFuture,
     Hydrated, PayloadReader, Previous, RenderCheckpoint, Result, Sequence, SessionRecord,
-    load_sequence, load_sequence_from, sequence_references_from,
+    load_sequence, load_sequence_from, load_sequence_payloads, sequence_references_from,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -48,6 +48,8 @@ struct PagedConversation {
     #[serde(default)]
     code_calls_skip: usize,
     #[serde(default)]
+    code_calls_bytes: Option<u64>,
+    #[serde(default)]
     compacted: Option<Sequence>,
     #[serde(default)]
     paged: Option<Sequence>,
@@ -68,8 +70,10 @@ struct AdmittedBase {
 pub(crate) struct HydratedConversation {
     messages: LoadedSequence,
     code_calls: Option<LoadedSequence>,
+    code_call_pages: Option<crate::agent::CodeCallPages>,
     compacted: Option<LoadedSequence>,
     compacted_pages: Option<Sequence>,
+    loaded_bytes: u64,
 }
 
 #[derive(Clone, Default)]
@@ -99,7 +103,15 @@ impl HydratedConversation {
         self.assemble(head)
     }
 
+    pub(crate) const fn loaded_bytes(&self) -> u64 {
+        self.loaded_bytes
+    }
+
     fn assemble(&self, head: &Value) -> Result<Value> {
+        assert!(
+            self.code_call_pages.is_none(),
+            "a rendered conversation holds its code rounds"
+        );
         let decode = |payloads: &[EncodedPayload]| -> Result<Value> {
             payloads
                 .iter()
@@ -163,20 +175,36 @@ struct PagedRecord {
 
 type PagedMessages = std::collections::BTreeMap<usize, (Value, serde_json::Map<String, Value>)>;
 
+fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
+    payloads
+        .iter()
+        .filter_map(|payload| payload.json().ok())
+        .map(|json| json.len() as u64)
+        .sum()
+}
+
 async fn paged_messages(
     reader: PayloadReader<'_>,
     sequence: Option<Sequence>,
     read: &mut HashSet<String>,
+    reuse: &mut Reuse,
 ) -> Result<PagedMessages> {
     let Some(sequence) = sequence else {
         return Ok(PagedMessages::new());
     };
-    let records: Vec<PagedRecord> = load_sequence(reader, sequence, read).await?;
-    Ok(records
-        .into_iter()
-        .flat_map(|record| record.entries)
-        .map(|(at, results, message)| (at, (results, message)))
-        .collect())
+    let payloads = load_sequence_payloads(reader, sequence, read).await?;
+    reuse.bytes += json_bytes(&payloads);
+    let mut paged = PagedMessages::new();
+    for payload in &payloads {
+        let record: PagedRecord = payload.decode()?;
+        paged.extend(
+            record
+                .entries
+                .into_iter()
+                .map(|(at, results, message)| (at, (results, message))),
+        );
+    }
+    Ok(paged)
 }
 
 fn paged_payload(
@@ -191,10 +219,18 @@ fn paged_payload(
         .map_err(Error::InvalidPayload)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lazy {
+    Whole,
+    Compacted,
+    History,
+}
+
 #[derive(Default)]
 struct Reuse {
     reused: usize,
     decoded: usize,
+    bytes: u64,
 }
 
 async fn advance_sequence(
@@ -229,7 +265,9 @@ async fn advance_sequence(
             .filter(|at| !paged.contains_key(at))
             .map(|at| references[at].clone())
             .collect::<Vec<_>>();
-        let mut fetched = reader.take_payloads(wanted).await?.into_iter();
+        let fetched = reader.take_payloads(wanted).await?;
+        reuse.bytes += json_bytes(&fetched);
+        let mut fetched = fetched.into_iter();
         for (at, reference) in references.iter().enumerate().skip(reused) {
             match paged.get(&at) {
                 Some(entry) => {
@@ -265,10 +303,10 @@ impl PagedConversation {
         read: &mut HashSet<String>,
         previous: Option<HydratedConversation>,
         reuse: &mut Reuse,
-        lazy: bool,
+        lazy: Lazy,
     ) -> Result<HydratedConversation> {
         let previous = previous.unwrap_or_default();
-        let paged = paged_messages(reader, self.paged, read).await?;
+        let paged = paged_messages(reader, self.paged, read, reuse).await?;
         let messages = advance_sequence(
             reader,
             self.messages,
@@ -282,29 +320,45 @@ impl PagedConversation {
         let mut hydrated = HydratedConversation {
             messages,
             code_calls: None,
+            code_call_pages: None,
             compacted: None,
             compacted_pages: None,
+            loaded_bytes: 0,
         };
         if let Some(code_calls) = self.code_calls {
-            hydrated.code_calls = Some(
-                advance_sequence(
-                    reader,
-                    code_calls,
+            let deferred = if lazy == Lazy::History {
+                crate::agent::CodeCallPages::new(
+                    &code_calls,
                     self.code_calls_skip,
-                    read,
-                    previous.code_calls,
-                    reuse,
-                    &PagedMessages::new(),
+                    self.code_calls_bytes,
                 )
-                .await?,
-            );
+            } else {
+                None
+            };
+            match deferred {
+                Some(pages) => hydrated.code_call_pages = Some(pages),
+                None => {
+                    hydrated.code_calls = Some(
+                        advance_sequence(
+                            reader,
+                            code_calls,
+                            self.code_calls_skip,
+                            read,
+                            previous.code_calls,
+                            reuse,
+                            &PagedMessages::new(),
+                        )
+                        .await?,
+                    );
+                }
+            }
         }
         if let Some(compacted) = self.compacted {
             let resumable = compacted.count().is_some();
             if resumable {
                 hydrated.compacted_pages = Some(compacted.clone());
             }
-            if !(lazy && resumable) {
+            if lazy == Lazy::Whole || !resumable {
                 hydrated.compacted = Some(
                     advance_sequence(
                         reader,
@@ -323,11 +377,9 @@ impl PagedConversation {
             let mut admitted = match self.admitted_base {
                 Some(base) => {
                     read.insert(base.key().to_owned());
-                    reader
-                        .load_payload(base)
-                        .await?
-                        .decode::<AdmittedBase>()?
-                        .ids
+                    let base = reader.load_payload(base).await?;
+                    reuse.bytes += json_bytes(std::slice::from_ref(&base));
+                    base.decode::<AdmittedBase>()?.ids
                 }
                 None => Vec::new(),
             };
@@ -345,6 +397,7 @@ impl PagedConversation {
             );
         }
         conversation.insert("messages".into(), Value::Array(Vec::new()));
+        hydrated.loaded_bytes = reuse.bytes;
         Ok(hydrated)
     }
 
@@ -355,7 +408,7 @@ impl PagedConversation {
         read: &'a mut HashSet<String>,
     ) -> crate::agent::AgentFuture<'a, Result<()>> {
         Box::pin(async move {
-            let paged = paged_messages(reader, self.paged, read).await?;
+            let paged = paged_messages(reader, self.paged, read, &mut Reuse::default()).await?;
             let messages: Vec<Value> = advance_sequence(
                 reader,
                 self.messages,
@@ -455,8 +508,9 @@ pub(super) async fn hydrate_paged(
     reader: PayloadReader<'_>,
     stored: Value,
     read: &mut HashSet<String>,
+    lazy: Lazy,
 ) -> Result<(Value, Option<HydratedConversation>)> {
-    advance_snapshot(reader, stored, read, None, true)
+    advance_snapshot(reader, stored, read, None, lazy)
         .await
         .map(|(head, conversation, _)| (head, conversation))
 }
@@ -488,6 +542,36 @@ async fn materialize_compacted(
         let compacted = load_sequence(reader, sequence, read).await?;
         splice_compacted(stored, compacted)?;
     }
+    materialize_code_calls(reader, stored, read).await
+}
+
+#[derive(Deserialize)]
+struct CodeCallPages {
+    sequence: Sequence,
+    #[serde(default)]
+    skip: usize,
+}
+
+async fn materialize_code_calls(
+    reader: PayloadReader<'_>,
+    stored: &mut Value,
+    read: &mut HashSet<String>,
+) -> Result<()> {
+    let Some(pages) = stored
+        .pointer_mut("/conversation")
+        .and_then(Value::as_object_mut)
+        .and_then(|conversation| conversation.remove("code_call_pages"))
+    else {
+        return Ok(());
+    };
+    let pages: CodeCallPages = serde_json::from_value(pages).map_err(Error::InvalidPayload)?;
+    let mut rounds: Vec<Value> =
+        load_sequence_from(reader, pages.sequence, pages.skip, read).await?;
+    let conversation = object(stored, "/conversation")?;
+    if let Some(Value::Array(tail)) = conversation.remove("code_calls") {
+        rounds.extend(tail);
+    }
+    conversation.insert("code_calls".into(), Value::Array(rounds));
     Ok(())
 }
 
@@ -532,11 +616,11 @@ async fn advance_snapshot(
     stored: Value,
     read: &mut HashSet<String>,
     previous: Option<HydratedConversation>,
-    lazy: bool,
+    lazy: Lazy,
 ) -> Result<(Value, Option<HydratedConversation>, Option<Reuse>)> {
     if !paged(&stored) {
         let mut stored = stored;
-        if !lazy {
+        if lazy == Lazy::Whole {
             materialize_compacted(reader, &mut stored, read).await?;
         }
         return Ok((stored, None, None));
@@ -666,7 +750,7 @@ pub(super) async fn hydrate_cursor_paged(
             read,
             None,
             &mut Reuse::default(),
-            true,
+            Lazy::Compacted,
         )
         .await?;
     insert(&mut cursor, "", "pending", pending)?;
@@ -679,6 +763,7 @@ impl HydratedConversation {
         crate::agent::ContinuationPages {
             messages: self.messages.loaded,
             code_calls: self.code_calls.map(|sequence| sequence.loaded),
+            code_call_pages: self.code_call_pages,
             compacted: match self.compacted_pages {
                 Some(_) => None,
                 None => self.compacted.map(|sequence| sequence.loaded),
@@ -837,7 +922,7 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
     ) -> FormatFuture<'a, Result<(Checkpoint, Option<Hydrated>)>> {
         Box::pin(async move {
             let (head, conversation, _) =
-                advance_snapshot(reader, stored, read, None, false).await?;
+                advance_snapshot(reader, stored, read, None, Lazy::Whole).await?;
             Ok(typed_checkpoint(head, conversation))
         })
     }
@@ -855,7 +940,7 @@ impl CheckpointFormat for ClaudeCheckpointFormat {
                 .and_then(Hydrated::take::<TypedSnapshot>)
                 .map(|typed| typed.conversation);
             let (head, conversation, reuse) =
-                advance_snapshot(reader, stored, read, earlier, false).await?;
+                advance_snapshot(reader, stored, read, earlier, Lazy::Whole).await?;
             let (checkpoint, hydrated) = typed_checkpoint(head, conversation);
             Ok(match reuse {
                 Some(reuse) if reuse.reused > 0 => Advanced {

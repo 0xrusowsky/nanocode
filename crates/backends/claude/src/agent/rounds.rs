@@ -1212,7 +1212,13 @@ pub(super) fn run_rounds<'a>(
                         .collect::<Vec<_>>()
                 });
                 for (id, calls) in retained {
-                    conversation.retain_code_calls(&id, calls);
+                    super::durable::retain_code_calls(
+                        state.policy.as_deref(),
+                        conversation,
+                        &id,
+                        calls,
+                    )
+                    .await?;
                 }
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();

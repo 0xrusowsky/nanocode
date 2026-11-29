@@ -166,10 +166,14 @@ impl DurableAgentExt for ClaudeBuilder {
             }
             (Some(_), Some(Preload::Deferred(preloaded))) => {
                 let (_, stored, _) = preloaded.into_parts();
-                let (head, pages) =
-                    format::hydrate_paged(PayloadReader::from(&owner), stored, &mut read)
-                        .await
-                        .map_err(agent_error)?;
+                let (head, pages) = format::hydrate_paged(
+                    PayloadReader::from(&owner),
+                    stored,
+                    &mut read,
+                    format::Lazy::Compacted,
+                )
+                .await
+                .map_err(agent_error)?;
                 (Some(head), pages)
             }
             (Some(_), Some(Preload::Whole(preloaded))) => (
@@ -202,10 +206,15 @@ impl DurableAgentExt for ClaudeBuilder {
                         (Some(head), None)
                     }
                     _ => {
-                        let (head, pages) = format::hydrate_paged(reader, decoded, &mut read)
-                            .instrument(span)
-                            .await
-                            .map_err(agent_error)?;
+                        let (head, pages) = format::hydrate_paged(
+                            reader,
+                            decoded,
+                            &mut read,
+                            format::Lazy::Compacted,
+                        )
+                        .instrument(span)
+                        .await
+                        .map_err(agent_error)?;
                         (Some(head), pages)
                     }
                 }
@@ -755,6 +764,14 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         sequence: nanocode_durability::Sequence,
     ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
         Box::pin(async move { self.get().await?.load_sequence(sequence).await })
+    }
+
+    fn sequence_references(
+        &self,
+        sequence: nanocode_durability::Sequence,
+        from: usize,
+    ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        Box::pin(async move { self.get().await?.sequence_references(sequence, from).await })
     }
 
     fn load_records(&self, records: Vec<EncodedPayload>) -> PolicyFuture<'_, Vec<EncodedPayload>> {
@@ -1490,10 +1507,27 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 return Ok(None);
             };
             let mut read = self.stored.take().unwrap_or_default();
+            let known = read.len();
+            let lazy = if crate::sim::mutated(crate::sim::Mutation::FirstTurnRehydratesConversation)
+            {
+                format::Lazy::Whole
+            } else if crate::sim::formats_released() {
+                format::Lazy::History
+            } else {
+                format::Lazy::Compacted
+            };
             let hydrated =
-                format::hydrate_paged(PayloadReader::from(&self.owner), stored, &mut read).await;
+                format::hydrate_paged(PayloadReader::from(&self.owner), stored, &mut read, lazy)
+                    .await;
+            let keys = read.len().saturating_sub(known) as u64;
             self.stored.put(read);
             let (head, pages) = hydrated.map_err(agent_error)?;
+            crate::sim::loaded(
+                keys,
+                pages
+                    .as_ref()
+                    .map_or(0, format::HydratedConversation::loaded_bytes),
+            );
             Ok(Some(ClaudeContinuation {
                 head,
                 pages: pages.map(format::HydratedConversation::into_pages),
@@ -1513,6 +1547,34 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             )
             .await
             .map_err(agent_error)
+        })
+    }
+
+    fn sequence_references(
+        &self,
+        sequence: nanocode_durability::Sequence,
+        from: usize,
+    ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        Box::pin(async move {
+            let mut read = HashSet::new();
+            let references = nanocode_durability::sequence_references_from(
+                PayloadReader::from(&self.owner),
+                sequence,
+                from,
+                &mut read,
+            )
+            .await
+            .map_err(agent_error)?;
+            let referenced = references
+                .iter()
+                .map(EncodedPayload::key)
+                .collect::<HashSet<_>>();
+            let pages = read
+                .iter()
+                .filter(|key| !referenced.contains(key.as_str()))
+                .count();
+            crate::sim::loaded(pages as u64, 0);
+            Ok(references)
         })
     }
 

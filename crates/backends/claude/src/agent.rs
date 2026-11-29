@@ -3027,9 +3027,12 @@ struct Refused<'a> {
     scope: RefusalFallbackScope,
 }
 
+pub(crate) use durable::CodeCallPages;
+
 pub(crate) struct ContinuationPages {
     pub(crate) messages: Vec<nanocode_durability::EncodedPayload>,
     pub(crate) code_calls: Option<Vec<nanocode_durability::EncodedPayload>>,
+    pub(crate) code_call_pages: Option<CodeCallPages>,
     pub(crate) compacted: Option<Vec<nanocode_durability::EncodedPayload>>,
     pub(crate) compacted_pages: Option<nanocode_durability::Sequence>,
 }
@@ -3057,6 +3060,8 @@ struct Conversation {
 
     #[serde(default, skip_serializing_if = "is_zero")]
     code_calls_omitted_rounds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_call_pages: Option<CodeCallPages>,
     messages: Vec<HistoryMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compacted: Vec<HistoryMessage>,
@@ -3085,7 +3090,7 @@ impl Conversation {
 
     const CODE_CALL_BYTES: usize = 1024 * 1024;
 
-    fn retain_code_calls(&mut self, tool_use_id: &str, mut calls: Vec<Value>) {
+    fn push_code_round(&mut self, tool_use_id: &str, mut calls: Vec<Value>) {
         let omitted = calls.len().saturating_sub(Self::CODE_CALLS_PER_ROUND);
         calls.truncate(Self::CODE_CALLS_PER_ROUND);
         let mut round = json!({"tool_use_id": tool_use_id, "calls": calls});
@@ -3093,14 +3098,18 @@ impl Conversation {
             round["omitted_calls"] = json!(omitted);
         }
         self.code_calls.push(round.into());
-        let size = history::CodeRound::bytes;
-        let mut total = self.code_calls.iter().map(size).sum::<usize>();
-        while self.code_calls.len() > Self::CODE_CALL_ROUNDS
-            || (total > Self::CODE_CALL_BYTES && !self.code_calls.is_empty())
-        {
-            total = total.saturating_sub(size(&self.code_calls.remove(0)));
-            self.code_calls_omitted_rounds = self.code_calls_omitted_rounds.saturating_add(1);
-        }
+    }
+
+    fn code_call_rounds(&self) -> usize {
+        self.code_call_pages
+            .as_ref()
+            .map_or(0, CodeCallPages::rounds)
+            + self.code_calls.len()
+    }
+
+    fn code_calls_over(&self, bytes: u64) -> bool {
+        let rounds = self.code_call_rounds();
+        rounds > Self::CODE_CALL_ROUNDS || (bytes > Self::CODE_CALL_BYTES as u64 && rounds > 0)
     }
 
     const fn allows_auto_compaction(&self) -> bool {

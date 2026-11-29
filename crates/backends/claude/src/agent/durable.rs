@@ -105,16 +105,7 @@ impl Default for Snapshot {
 impl Snapshot {
     pub(super) fn decode_paged(head: Value, pages: ContinuationPages) -> Result<Self> {
         let mut snapshot = serde_json::from_value::<Self>(head).map_err(provider_error)?;
-        snapshot.conversation.messages = decode_stored(pages.messages)?;
-        if let Some(code_calls) = pages.code_calls {
-            snapshot.conversation.code_calls = decode_pages(code_calls)?;
-        }
-        if let Some(compacted) = pages.compacted {
-            snapshot.conversation.compacted = decode_pages(compacted)?;
-        }
-        if let Some(sequence) = pages.compacted_pages {
-            snapshot.conversation.compacted_pages = Some(sequence);
-        }
+        apply_pages(&mut snapshot.conversation, pages)?;
         snapshot.validated()
     }
 
@@ -595,17 +586,7 @@ impl State {
         let mut cursor: Cursor =
             serde_json::from_value(continuation.head).map_err(recovery_error)?;
         if let Some(pages) = continuation.pages {
-            let conversation = &mut cursor.snapshot.conversation;
-            conversation.messages = decode_stored(pages.messages)?;
-            if let Some(code_calls) = pages.code_calls {
-                conversation.code_calls = decode_pages(code_calls)?;
-            }
-            if let Some(compacted) = pages.compacted {
-                conversation.compacted = decode_pages(compacted)?;
-            }
-            if let Some(sequence) = pages.compacted_pages {
-                conversation.compacted_pages = Some(sequence);
-            }
+            apply_pages(&mut cursor.snapshot.conversation, pages)?;
         }
         if let Some(base) = cursor.pending_base.take() {
             let prefix = usize::try_from(base)
@@ -1254,6 +1235,26 @@ pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
     Ok(decoded)
 }
 
+fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Result<()> {
+    conversation.messages = decode_stored(pages.messages)?;
+    if let Some(code_calls) = pages.code_calls {
+        conversation.code_calls = decode_pages(code_calls)?;
+    }
+    if pages.code_call_pages.is_some() && !conversation.code_calls.is_empty() {
+        return Err(recovery_error(
+            "a paged Claude checkpoint holds both inline and paged code rounds",
+        ));
+    }
+    conversation.code_call_pages = pages.code_call_pages;
+    if let Some(compacted) = pages.compacted {
+        conversation.compacted = decode_pages(compacted)?;
+    }
+    if let Some(sequence) = pages.compacted_pages {
+        conversation.compacted_pages = Some(sequence);
+    }
+    Ok(())
+}
+
 fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
     let messages: Vec<HistoryMessage> = decode_pages(payloads)?;
     messages.iter().for_each(HistoryMessage::committed);
@@ -1268,6 +1269,241 @@ pub(super) fn prepend_compacted(
     compacted.append(&mut conversation.compacted);
     conversation.compacted = compacted;
     conversation.compacted_pages = None;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct CodeCallPages {
+    sequence: Sequence,
+    len: usize,
+    skip: usize,
+    bytes: Option<u64>,
+    references: Option<(usize, Arc<[EncodedPayload]>)>,
+}
+
+#[derive(Serialize)]
+struct CodeCallPagesRef<'a> {
+    sequence: &'a Sequence,
+    #[serde(skip_serializing_if = "unskipped")]
+    skip: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct StoredCodeCallPages {
+    sequence: Sequence,
+    #[serde(default)]
+    skip: usize,
+    #[serde(default)]
+    bytes: Option<u64>,
+}
+
+impl Serialize for CodeCallPages {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        CodeCallPagesRef {
+            sequence: &self.sequence,
+            skip: self.skip,
+            bytes: self.bytes,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CodeCallPages {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let stored = StoredCodeCallPages::deserialize(deserializer)?;
+        Self::new(&stored.sequence, stored.skip, stored.bytes).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "Claude code round pages skip {} of a sequence they do not resume past",
+                stored.skip
+            ))
+        })
+    }
+}
+
+impl PartialEq for CodeCallPages {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence && self.skip == other.skip && self.bytes == other.bytes
+    }
+}
+
+impl CodeCallPages {
+    pub(crate) fn new(sequence: &Sequence, skip: usize, bytes: Option<u64>) -> Option<Self> {
+        let len = sequence.count()?;
+        (skip < len).then(|| Self {
+            sequence: sequence.clone(),
+            len,
+            skip,
+            bytes,
+            references: None,
+        })
+    }
+
+    pub(super) const fn rounds(&self) -> usize {
+        self.len - self.skip
+    }
+
+    async fn references(
+        &mut self,
+        policy: &dyn ClaudeExecutionPolicy,
+    ) -> Result<(usize, Arc<[EncodedPayload]>)> {
+        if let Some((from, references)) = &self.references
+            && *from <= self.skip
+        {
+            return Ok((*from, Arc::clone(references)));
+        }
+        let references: Arc<[EncodedPayload]> = policy
+            .sequence_references(self.sequence.clone(), self.skip)
+            .await?
+            .into();
+        if references.len() != self.rounds() {
+            return Err(recovery_error(format!(
+                "Claude code rounds list {} entries after {}, not {}",
+                references.len(),
+                self.skip,
+                self.rounds()
+            )));
+        }
+        self.references = Some((self.skip, Arc::clone(&references)));
+        Ok((self.skip, references))
+    }
+
+    async fn loaded(
+        &mut self,
+        policy: &dyn ClaudeExecutionPolicy,
+    ) -> Result<Vec<history::CodeRound>> {
+        let (from, references) = self.references(policy).await?;
+        let wanted = references
+            .get(self.skip - from..)
+            .expect("cached code round references start at or before the window")
+            .to_vec();
+        let loaded = policy.load_records(wanted).await?;
+        if loaded.len() != self.rounds() {
+            return Err(recovery_error(format!(
+                "loading {} Claude code rounds returned {}",
+                self.rounds(),
+                loaded.len()
+            )));
+        }
+        crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
+        decode_pages(loaded)
+    }
+
+    async fn drop_front(&mut self, policy: &dyn ClaudeExecutionPolicy) -> Result<u64> {
+        assert!(
+            self.skip < self.len,
+            "a deferred code round remains to drop"
+        );
+        let held = self
+            .bytes
+            .expect("deferred code rounds drop only while their bytes are known");
+        let (from, references) = self.references(policy).await?;
+        let reference = references
+            .get(self.skip - from)
+            .expect("cached code round references cover the window")
+            .clone();
+        let loaded = policy.load_records(vec![reference]).await?;
+        crate::sim::loaded(loaded.len() as u64, json_bytes(&loaded));
+        let [round] =
+            <[history::CodeRound; 1]>::try_from(decode_pages(loaded)?).map_err(|rounds| {
+                recovery_error(format!("loading a code round returned {}", rounds.len()))
+            })?;
+        let bytes = round.bytes() as u64;
+        self.bytes = Some(held.checked_sub(bytes).ok_or_else(|| {
+            recovery_error(format!(
+                "Claude code rounds record {held} bytes, fewer than their round of {bytes}"
+            ))
+        })?);
+        self.skip += 1;
+        assert!(
+            self.skip <= self.len,
+            "a dropped code round was in the window"
+        );
+        Ok(bytes)
+    }
+}
+
+fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
+    payloads
+        .iter()
+        .filter_map(|payload| payload.json().ok())
+        .map(|json| json.len() as u64)
+        .sum()
+}
+
+pub(super) async fn materialize_code_calls(
+    policy: Option<&dyn ClaudeExecutionPolicy>,
+    conversation: &mut Conversation,
+) -> Result<()> {
+    let Some(mut pages) = conversation.code_call_pages.take() else {
+        return Ok(());
+    };
+    let policy = policy.ok_or_else(|| {
+        NanocodeError::InvalidRequest("deferred Claude code rounds need their policy".into())
+    })?;
+    let mut rounds = pages.loaded(policy).await?;
+    rounds.append(&mut conversation.code_calls);
+    conversation.code_calls = rounds;
+    assert!(
+        conversation.code_call_pages.is_none(),
+        "materialized code rounds leave no pages"
+    );
+    Ok(())
+}
+
+pub(super) async fn retain_code_calls(
+    policy: Option<&dyn ClaudeExecutionPolicy>,
+    conversation: &mut Conversation,
+    tool_use_id: &str,
+    calls: Vec<Value>,
+) -> Result<()> {
+    conversation.push_code_round(tool_use_id, calls);
+    if conversation
+        .code_call_pages
+        .as_ref()
+        .is_some_and(|pages| pages.bytes.is_none())
+    {
+        materialize_code_calls(policy, conversation).await?;
+    }
+    let held = conversation
+        .code_calls
+        .iter()
+        .map(|round| round.bytes() as u64)
+        .sum::<u64>();
+    let mut bytes = conversation
+        .code_call_pages
+        .as_ref()
+        .and_then(|pages| pages.bytes)
+        .unwrap_or(0)
+        + held;
+    while conversation.code_calls_over(bytes) {
+        let dropped = match conversation.code_call_pages.as_mut() {
+            Some(pages) => {
+                let policy = policy.ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "deferred Claude code rounds need their policy".into(),
+                    )
+                })?;
+                let dropped = pages.drop_front(policy).await?;
+                if pages.rounds() == 0 {
+                    conversation.code_call_pages = None;
+                }
+                dropped
+            }
+            None => conversation.code_calls.remove(0).bytes() as u64,
+        };
+        bytes = bytes
+            .checked_sub(dropped)
+            .expect("a dropped code round was counted in the window's bytes");
+        conversation.code_calls_omitted_rounds =
+            conversation.code_calls_omitted_rounds.saturating_add(1);
+    }
     Ok(())
 }
 
@@ -1336,6 +1572,8 @@ struct PagedConversation {
     #[serde(skip_serializing_if = "unskipped")]
     code_calls_skip: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    code_calls_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     compacted: Option<Sequence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     paged: Option<Sequence>,
@@ -1383,6 +1621,7 @@ struct Detached {
     messages: Vec<HistoryMessage>,
     code_calls: Vec<history::CodeRound>,
     code_calls_omitted: u64,
+    code_call_pages: Option<CodeCallPages>,
     compacted: Vec<HistoryMessage>,
     compacted_pages: Option<Sequence>,
     admitted_tool_ids: history::AdmittedIds,
@@ -1394,15 +1633,34 @@ impl Detached {
             messages: std::mem::take(&mut conversation.messages),
             code_calls: std::mem::take(&mut conversation.code_calls),
             code_calls_omitted: conversation.code_calls_omitted_rounds,
+            code_call_pages: conversation.code_call_pages.take(),
             compacted: std::mem::take(&mut conversation.compacted),
             compacted_pages: conversation.compacted_pages.take(),
             admitted_tool_ids: std::mem::take(&mut conversation.admitted_tool_ids),
         }
     }
 
+    fn code_calls_bytes(&self) -> Option<u64> {
+        if !crate::sim::formats_released()
+            || (self.code_calls.is_empty() && self.code_call_pages.is_none())
+        {
+            return None;
+        }
+        let held = self
+            .code_calls
+            .iter()
+            .map(|round| round.bytes() as u64)
+            .sum::<u64>();
+        match &self.code_call_pages {
+            Some(pages) => pages.bytes.map(|bytes| bytes + held),
+            None => Some(held),
+        }
+    }
+
     fn restore(self, conversation: &mut Conversation) {
         conversation.messages = self.messages;
         conversation.code_calls = self.code_calls;
+        conversation.code_call_pages = self.code_call_pages;
         conversation.compacted = self.compacted;
         conversation.compacted_pages = self.compacted_pages;
         conversation.admitted_tool_ids = self.admitted_tool_ids;
@@ -1441,9 +1699,11 @@ impl Detached {
         let (code_calls, code_calls_skip) = paging.code_calls.page(
             &self.code_calls,
             self.code_calls_omitted,
+            self.code_call_pages.as_ref(),
             records,
             paging.stored.as_ref(),
         )?;
+        let code_calls_bytes = self.code_calls_bytes();
         let groups = paged_groups(&self.messages);
         let paged = if groups.is_empty() {
             paging.paged = Pages::default();
@@ -1466,6 +1726,7 @@ impl Detached {
             )?,
             code_calls,
             code_calls_skip,
+            code_calls_bytes,
             compacted: paging.compacted.page(
                 &mut self.compacted,
                 &mut self.compacted_pages,
@@ -1786,40 +2047,87 @@ pub(super) struct RoundPages {
     pages: Pages<history::CodeRound>,
     omitted: u64,
     skip: usize,
+    deferred: usize,
+    adopted: Option<Sequence>,
 }
 
 impl RoundPages {
+    fn adopt(pages: Option<&CodeCallPages>, omitted: u64) -> Result<Self> {
+        let Some(pages) = pages else {
+            return Ok(Self {
+                omitted,
+                ..Self::default()
+            });
+        };
+        let log = SequenceLog::resume(&pages.sequence)
+            .ok_or_else(|| provider_error("Claude code round pages are not resumable"))?;
+        assert_eq!(
+            log.len(),
+            pages.len,
+            "a resumed code round log holds its entries"
+        );
+        Ok(Self {
+            pages: Pages {
+                items: Vec::new(),
+                log,
+                released: 0,
+            },
+            omitted,
+            skip: pages.skip,
+            deferred: pages.rounds(),
+            adopted: Some(pages.sequence.clone()),
+        })
+    }
+
+    fn forget(&mut self, omitted: u64) -> bool {
+        let dropped = omitted
+            .checked_sub(self.omitted)
+            .and_then(|dropped| usize::try_from(dropped).ok())
+            .filter(|dropped| *dropped <= self.deferred + self.pages.items.len());
+        let Some(dropped) = dropped else {
+            return false;
+        };
+        let deferred = dropped.min(self.deferred);
+        let held = dropped - deferred;
+        self.deferred -= deferred;
+        self.pages.items.drain(..held);
+        self.pages.released = self.pages.released.saturating_sub(held);
+        self.skip += dropped;
+        self.omitted = omitted;
+        true
+    }
+
     fn page(
         &mut self,
         rounds: &[history::CodeRound],
         omitted: u64,
+        pages: Option<&CodeCallPages>,
         records: &mut Vec<EncodedPayload>,
         stored: Option<&HashSet<String>>,
     ) -> Result<(Sequence, usize)> {
-        let dropped = omitted
-            .checked_sub(self.omitted)
-            .and_then(|dropped| usize::try_from(dropped).ok())
-            .filter(|dropped| *dropped <= self.pages.items.len());
-        match dropped {
-            Some(dropped) => {
-                self.pages.items.drain(..dropped);
-                self.pages.released = self.pages.released.saturating_sub(dropped);
-                self.skip += dropped;
-            }
-            None => *self = Self::default(),
+        let forgot = self.forget(omitted);
+        let adopted = pages.is_none_or(|pages| {
+            self.adopted.as_ref() == Some(&pages.sequence) && self.skip == pages.skip
+        });
+        if !forgot || !adopted || self.deferred != pages.map_or(0, CodeCallPages::rounds) {
+            *self = Self::adopt(pages, omitted)?;
         }
-        self.omitted = omitted;
-        let unchanged = self.pages.unchanged(rounds, self.skip);
-        if self.skip + unchanged < self.pages.log.floor() {
-            *self = Self {
-                omitted,
-                ..Self::default()
-            };
+        let mut base = self.skip + self.deferred;
+        if base + self.pages.unchanged(rounds, base) < self.pages.log.floor() {
+            assert!(
+                pages.is_none(),
+                "an adopted code round log starts past its floor"
+            );
+            *self = Self::adopt(None, omitted)?;
+            base = 0;
         }
-        let unchanged = self.pages.unchanged(rounds, self.skip);
-        let sequence = self
-            .pages
-            .page(rounds, self.skip, unchanged, records, stored)?;
+        let unchanged = self.pages.unchanged(rounds, base);
+        let sequence = self.pages.page(rounds, base, unchanged, records, stored)?;
+        assert_eq!(
+            self.pages.log.len(),
+            base + rounds.len(),
+            "a paged code round log ends with its rounds"
+        );
         Ok((sequence, self.skip))
     }
 

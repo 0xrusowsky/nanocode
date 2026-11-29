@@ -104,6 +104,8 @@ pub(super) fn fork(
         if let Some(parent) = &state.policy {
             durable::unpage(&mut snapshot.conversation, parent.as_ref()).await?;
         }
+        durable::materialize_code_calls(state.policy.as_deref(), &mut snapshot.conversation)
+            .await?;
 
         snapshot.tasks = None;
         snapshot.conversation.pending_continuation = false;

@@ -20,7 +20,7 @@ use nanocode_durability_core::StateStore;
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
 
-use super::{Cost, Host, Reopen, Shape, opened, queued, row_bytes_max, submitted};
+use super::{Cost, Host, Loaded, Reopen, Shape, opened, queued, row_bytes_max, submitted};
 use crate::{memory, rng::Rng};
 
 const TOOL: &str = "lookup";
@@ -285,9 +285,11 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
     let before = host.meter.cost();
     let live = memory::Heap::reset_peak();
     let pages = nanocode_durability::sim::hydrated_receipt_pages();
+    let loaded = nanocode::claude::sim::conversation_loaded();
     let driven = crate::inboxstress::pumped(&mut pump, inbox.drive(Some(&request)))
         .await
         .map_err(|error| format!("the first turn after the reopen: {error}"))?;
+    let conversation = Loaded::since(loaded);
     let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
     let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
     let first = host
@@ -307,6 +309,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         first,
         heap,
         receipts,
+        conversation,
     };
     Ok((reopen, row_bytes_max(&host).await?))
 }

@@ -342,6 +342,19 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn sequence_references(
+        &self,
+        _sequence: nanocode_durability::Sequence,
+        _from: usize,
+    ) -> PolicyFuture<'_, Vec<nanocode_durability::EncodedPayload>> {
+        Box::pin(async {
+            Err(NanocodeError::UnsupportedCapability {
+                capability: "sequence_references",
+            })
+        })
+    }
+
+    #[doc(hidden)]
     fn load_records(
         &self,
         _records: Vec<nanocode_durability::EncodedPayload>,

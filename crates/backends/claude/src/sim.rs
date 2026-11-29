@@ -15,6 +15,7 @@ pub enum Mutation {
     AgentReopenReadsHistory,
     FirstTurnRestoresHistory,
     HandEnvironmentIgnored,
+    FirstTurnRehydratesConversation,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -25,4 +26,51 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+std::thread_local! {
+    static FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn release_formats(released: bool) {
+    FORMATS_RELEASED.set(released);
+    assert_eq!(
+        FORMATS_RELEASED.get(),
+        released,
+        "a seed's thread holds the Claude formats it released"
+    );
+}
+
+pub(crate) fn formats_released() -> bool {
+    FORMATS_RELEASED.get()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub keys: u64,
+    pub bytes: u64,
+}
+
+std::thread_local! {
+    static CONVERSATION_LOADED: std::cell::Cell<Loaded> = const {
+        std::cell::Cell::new(Loaded { keys: 0, bytes: 0 })
+    };
+}
+
+#[must_use]
+pub fn conversation_loaded() -> Loaded {
+    CONVERSATION_LOADED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn loaded(keys: u64, bytes: u64) {
+    CONVERSATION_LOADED.with(|loaded| {
+        let before = loaded.get();
+        let after = Loaded {
+            keys: before.keys + keys,
+            bytes: before.bytes + bytes,
+        };
+        assert!(after.keys >= before.keys, "loaded keys only grow");
+        assert!(after.bytes >= before.bytes, "loaded bytes only grow");
+        loaded.set(after);
+    });
 }

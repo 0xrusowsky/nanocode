@@ -115,7 +115,7 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 5] = [
     ),
 ];
 
-const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 2] = [
+const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [
     (
         "agent_reopen_reads_history",
         ClaudeMutation::AgentReopenReadsHistory,
@@ -123,6 +123,10 @@ const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 2] = [
     (
         "first_turn_restores_history",
         ClaudeMutation::FirstTurnRestoresHistory,
+    ),
+    (
+        "first_turn_rehydrates_conversation",
+        ClaudeMutation::FirstTurnRehydratesConversation,
     ),
 ];
 
