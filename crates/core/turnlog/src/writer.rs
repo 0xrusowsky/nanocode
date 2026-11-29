@@ -4146,7 +4146,13 @@ impl Writing {
             writer.measured = Some(measured);
             let inline = inline_bytes(&writer.buffer)?;
             let size = measured.size(packed.plain - inline.min(packed.plain), rewrite);
-            if written || (!declined && writer.decide(self.ratio, tail, size, rewrite)) {
+            let unmeasured =
+                written && crate::sim::mutated(crate::sim::Mutation::EstimatedTrialWrites);
+            if due
+                || bound
+                || unmeasured
+                || (!declined && writer.decide(self.ratio, tail, size, rewrite))
+            {
                 snapshot = Some(Partitioned {
                     head: packed,
                     index,

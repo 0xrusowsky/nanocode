@@ -121,6 +121,7 @@ pub fn probe(scope: &str, limit: Option<usize>, ratio: usize) {
     }
     drop(log);
     probe.declined();
+    probe.estimated();
 }
 
 impl Probe<'_> {
@@ -182,6 +183,40 @@ impl Probe<'_> {
             "{} reads {rows} rows in a commit whose snapshot trial it declines",
             self.scope
         );
+    }
+
+    fn estimated(&self) {
+        let grown = Self {
+            disk: Disk::new(),
+            scope: self.scope,
+            limit: self.limit,
+            ratio: self.ratio,
+        };
+        let (_, log) = grown.opened(None);
+        for turn in 0..INDEXED_KEYS {
+            let before = grown.copied();
+            let keys = (0..PLACED_KEYS)
+                .map(|at| key(turn * PLACED_KEYS + at))
+                .collect::<Vec<_>>();
+            let mut records = stored_records(self.scope, &keys);
+            records.push(Record::Checkpoint {
+                payload: format!("{PROBE_STATE} {turn}"),
+                revision: turn + 1,
+                state: PROBE_STATE.to_owned(),
+            });
+            let snapshots = ready(log.stats()).snapshots;
+            grown.committed(&log, records.clone());
+            if ready(log.stats()).snapshots > snapshots {
+                let (_, measuring) = before.opened(None);
+                before.committed(&measuring, records);
+                assert!(
+                    ready(measuring.stats()).snapshots > 0,
+                    "{} writes its first snapshot at turn {turn} of a growing state, where a trial that measures the head declines it",
+                    self.scope
+                );
+                return;
+            }
+        }
     }
 
     fn committed(&self, log: &TurnLog, records: Vec<Record>) {
