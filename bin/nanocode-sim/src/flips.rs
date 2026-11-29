@@ -1170,6 +1170,10 @@ async fn storm_turn(storm: Storm) -> Stormed {
     let step = Duration::from_millis(step_ms);
     nanocode_platform::sleep(Duration::from_millis(late_ms)).await;
     let scoped = facts.scoped(&format!("storm.{id}"), false);
+    scoped
+        .replay()
+        .await
+        .map_err(|error| format!("a replay of {id}'s facts answers {error}"))?;
     let mut fold = fold_facts::<Transcript>(&*scoped)
         .await
         .map_err(|error| format!("the session fold of {id} answers {error}"))?;

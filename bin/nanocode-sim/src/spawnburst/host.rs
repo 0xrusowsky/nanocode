@@ -64,6 +64,7 @@ pub(super) struct FaultHost {
     parent_scans: AtomicU64,
     child_appends: AtomicU64,
     scoped_scans: Atom<BTreeMap<String, u64>>,
+    scoped_bytes: Atom<BTreeMap<String, u64>>,
     digest: AtomicU64,
     calm: AtomicBool,
     poisoned: AtomicBool,
@@ -71,8 +72,12 @@ pub(super) struct FaultHost {
 
 impl FaultHost {
     pub(super) fn new(seed: u64, faults: Faults, parent: &'static str) -> Self {
+        Self::over(MemoryLog::new(), seed, faults, parent)
+    }
+
+    pub(super) fn over(log: MemoryLog, seed: u64, faults: Faults, parent: &'static str) -> Self {
         Self {
-            log: MemoryLog::new(),
+            log,
             parent,
             seed,
             faults,
@@ -84,6 +89,7 @@ impl FaultHost {
             parent_scans: AtomicU64::new(0),
             child_appends: AtomicU64::new(0),
             scoped_scans: Atom::default(),
+            scoped_bytes: Atom::default(),
             calm: AtomicBool::new(true),
             poisoned: AtomicBool::new(false),
             digest: AtomicU64::new(fnv(FNV_OFFSET, &seed.to_le_bytes())),
@@ -130,6 +136,21 @@ impl FaultHost {
     pub(super) fn scans_of(&self, scope: &str) -> u64 {
         self.scoped_scans
             .read(|scans| scans.get(scope).copied().unwrap_or(0))
+    }
+
+    pub(super) fn bytes_of(&self, scope: &str) -> u64 {
+        self.scoped_bytes
+            .read(|bytes| bytes.get(scope).copied().unwrap_or(0))
+    }
+
+    pub(super) fn copied(&self) -> MemoryLog {
+        self.log.copied()
+    }
+
+    fn read_bytes(&self, scope: &str, rows: &[(u64, String)]) {
+        let bytes: u64 = rows.iter().map(|(_, body)| body.len() as u64).sum();
+        self.scoped_bytes
+            .update(|read| *read.entry(scope.to_owned()).or_insert(0) += bytes);
     }
 
     fn scanned(&self, scope: &str) {
@@ -193,7 +214,9 @@ impl LogHost for FaultHost {
         self.scanned(scope);
         Box::pin(async move {
             nanocode_platform::sleep(delay).await;
-            self.log.scan(scope, from, to).await
+            let rows = self.log.scan(scope, from, to).await?;
+            self.read_bytes(scope, &rows);
+            Ok(rows)
         })
     }
 

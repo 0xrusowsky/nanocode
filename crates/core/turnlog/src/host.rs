@@ -824,6 +824,14 @@ impl MemoryLog {
         self.memory.read(|memory| memory.writes)
     }
 
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        let memory = self.memory.read(Clone::clone);
+        Self {
+            memory: Atom::new(memory),
+        }
+    }
+
     pub fn truncate(&self, seq: u64) {
         self.memory.update(|memory| {
             memory.rows = memory

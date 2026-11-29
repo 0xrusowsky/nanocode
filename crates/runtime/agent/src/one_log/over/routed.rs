@@ -10,7 +10,7 @@ use super::{OneLogOver, Serving, children::Spawns};
 use crate::durability::{
     ChildScopes, Committed, FactLogs, OwnedState, OwnerId, OwnerToken, StateCommit, StateStore,
     StoreError, StoreFuture, StoreRecord, StoredState,
-    facts::{Append, FactLog, FoldError, Replay, Snapshot},
+    facts::{Append, FactLog, FoldError, Opening, Replay, Snapshot},
 };
 
 pub(super) struct Routed(pub(super) Arc<OneLogOver>);
@@ -107,23 +107,20 @@ impl RoutedFact {
         })
     }
 
-    async fn replayed(&self, cached: Option<(&str, u32)>) -> Result<Replay, StoreError> {
-        self.aimed().await?.replayed_here(cached).await
-    }
-
-    async fn replayed_here(&self, cached: Option<(&str, u32)>) -> Result<Replay, StoreError> {
-        let mut serving = self.over.fresh().await?;
+    async fn asked<T, F, Fut>(&self, ask: F) -> Result<T, StoreError>
+    where
+        F: Fn(Arc<dyn FactLog>) -> Fut,
+        Fut: Future<Output = Result<T, StoreError>>,
+    {
+        let aimed = self.aimed().await?;
+        let mut serving = aimed.over.fresh().await?;
         let mut tries = 0;
         loop {
             tries += 1;
-            let log = self.on(&serving)?;
-            let answer = match cached {
-                Some((family, format)) => log.replay_cached(family, format).await,
-                None => log.replay().await,
-            };
+            let answer = ask(aimed.on(&serving)?).await;
             match answer {
                 Err(error) if tries == 1 && moved(&serving, &error) => {
-                    serving = self.over.rerouted(&serving).await?;
+                    serving = aimed.over.rerouted(&serving).await?;
                 }
                 answer => return answer,
             }
@@ -150,7 +147,7 @@ fn once(write: &Arc<Slot<Append>>) -> Append {
 
 impl FactLog for RoutedFact {
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
-        Box::pin(self.replayed(None))
+        Box::pin(self.asked(|log| async move { log.replay().await }))
     }
 
     fn replay_cached<'a>(
@@ -158,7 +155,23 @@ impl FactLog for RoutedFact {
         family: &'a str,
         format: u32,
     ) -> StoreFuture<'a, Result<Replay, StoreError>> {
-        Box::pin(self.replayed(Some((family, format))))
+        Box::pin(self.asked(move |log| async move { log.replay_cached(family, format).await }))
+    }
+
+    fn replay_head<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
+        Box::pin(self.asked(move |log| async move { log.replay_head(family, format).await }))
+    }
+
+    fn opening<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<Opening, StoreError>> {
+        Box::pin(self.asked(move |log| async move { log.opening(family, format).await }))
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {

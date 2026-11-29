@@ -739,8 +739,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
     }
     match (scenario, wiring::Wiring::forced()) {
-        (Scenario::SpawnBurst, Some(wiring::Wiring::Routed))
-        | (Scenario::Flips, Some(wiring::Wiring::Plain)) => return None,
+        (Scenario::Flips, Some(wiring::Wiring::Plain)) => return None,
         _ => {}
     }
     match (scenario, mutation) {

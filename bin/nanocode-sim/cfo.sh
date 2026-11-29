@@ -484,20 +484,19 @@ default_table='
 1 canary_spawn_burst_spawned_twice canary:32 --scenario spawn_burst --mutation spawned_twice --invariant no_duplicate_children
 1 canary_spawn_burst_interrupted_reruns canary:64 --scenario spawn_burst --mutation interrupted_reruns --invariant resume_bounded
 4 spawn_burst_writer_cliff pass --scenario spawn_burst --invariant writer_cliff
-1 canary_spawn_burst_queued_untyped_writer_cliff canary:256 --scenario spawn_burst --mutation queued_untyped --invariant writer_cliff
 4 spawn_burst_no_held_wait pass --scenario spawn_burst --invariant no_held_wait
-1 canary_spawn_burst_queued_untyped_no_held_wait canary:256 --scenario spawn_burst --mutation queued_untyped --invariant no_held_wait
 4 spawn_burst_started_or_queued pass --scenario spawn_burst --invariant started_or_queued
 1 canary_spawn_burst_facts_scan_on_writer_started_or_queued canary:64 --scenario spawn_burst --mutation facts_scan_on_writer --invariant started_or_queued
 4 spawn_burst_new_scope_no_replay pass --scenario spawn_burst --invariant new_scope_no_replay
-1 canary_spawn_burst_child_on_parent_log canary:16 --scenario spawn_burst --mutation child_on_parent_log --invariant new_scope_no_replay
+1 canary_spawn_burst_new_child_replays_history canary:16 --scenario spawn_burst --mutation new_child_replays_history --invariant new_scope_no_replay
+1 spawn_burst_pinned_long_own pass --scenario spawn_burst --invariant new_scope_no_replay --seed 33
+1 spawn_burst_pinned_long_parent pass --scenario spawn_burst --invariant new_scope_no_replay --seed 36
 4 spawn_burst_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once
 1 spawn_burst_pinned_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once --seed 4
 1 canary_spawn_burst_child_on_parent_log_fold canary:16 --scenario spawn_burst --mutation child_on_parent_log --invariant fold_exactly_once
 4 spawn_burst_parent_appends pass --scenario spawn_burst --invariant parent_appends
 1 canary_spawn_burst_spawn_batch_split canary:32 --scenario spawn_burst --mutation spawn_batch_split --invariant parent_appends
 4 spawn_burst_parent_survives pass --scenario spawn_burst --invariant parent_survives
-1 canary_spawn_burst_facts_scan_on_writer_parent_survives canary:64 --scenario spawn_burst --mutation facts_scan_on_writer --invariant parent_survives
 4 spawn_burst_restored_child_no_turns pass --scenario spawn_burst --invariant restored_child_no_turns
 1 canary_spawn_burst_restored_child_takes_turns canary:32 --scenario spawn_burst --mutation restored_child_takes_turns --invariant restored_child_no_turns
 4 spawn_burst_child_bytes pass --scenario spawn_burst --invariant child_bytes

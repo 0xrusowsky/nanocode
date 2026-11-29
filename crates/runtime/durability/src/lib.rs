@@ -21,9 +21,9 @@ pub mod facts {
     pub use nanocode_durability_core::{
         Append, Base, BlobRef, BlockRef, DIGEST_BYTES, Decision, Digest, Divergence, DurableFold,
         EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError, Folded, Input, InputKind,
-        Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Replay, Seen, Snapshot, Start,
-        StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact, fold_facts,
-        referenced,
+        Intent, IntentTarget, Marker, ModelOut, Opening, Outcome, OwnedFact, Replay, Seen,
+        Snapshot, Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value, Values, commit_fact,
+        fold_facts, referenced,
     };
 }
 

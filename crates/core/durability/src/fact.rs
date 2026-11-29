@@ -554,6 +554,26 @@ impl<F: DurableFold> Folded<F> {
     }
 
     #[must_use]
+    pub fn over(mut values: Values) -> Self {
+        values.reindex();
+        let folded = Self {
+            state: F::default(),
+            seq: 0,
+            applied: 0,
+            values,
+        };
+        assert_eq!(
+            folded.seq, 0,
+            "a fold over a log's blobs starts before every fact"
+        );
+        assert_eq!(
+            folded.applied, 0,
+            "a fold over a log's blobs has applied no fact"
+        );
+        folded
+    }
+
+    #[must_use]
     pub fn seen_through(mut self, head: u64) -> Self {
         assert!(
             head >= self.seq,

@@ -15,7 +15,7 @@ use crate::{
     durability::{
         ChildPlace, ChildScopes, Committed, FactLogs, OwnedState, OwnerId, OwnerToken, StateCommit,
         StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
-        facts::{Append, FactLog, Replay, Snapshot},
+        facts::{Append, FactLog, Opening, Replay, Snapshot},
     },
     thread_scope::sim,
 };
@@ -564,6 +564,14 @@ impl FactLog for ChildFact {
         format: u32,
     ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
         Box::pin(async move { self.on().await?.replay_head(family, format).await })
+    }
+
+    fn opening<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<Opening, StoreError>> {
+        Box::pin(async move { self.on().await?.opening(family, format).await })
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {

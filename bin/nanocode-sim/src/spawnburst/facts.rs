@@ -5,7 +5,7 @@ use std::sync::{
 
 use nanocode_backend_codex::durability::{CodexDecision, CodexFacts};
 use nanocode_durability_core::{
-    Append, Decision, Fact, FactLog, OwnedFact, Replay, Snapshot, StoreError, StoreFuture,
+    Append, Decision, Fact, FactLog, Opening, OwnedFact, Replay, Snapshot, StoreError, StoreFuture,
 };
 use nanocode_sync::Atom;
 use serde_json::json;
@@ -38,16 +38,33 @@ impl Watched {
         let scans = self.host.scans_of(&self.scope);
         let started = nanocode_platform::now();
         let replayed = replay.await?;
+        self.record(scans, started, replayed.facts.len() as u64);
+        Ok(replayed)
+    }
+
+    fn record(&self, scans: u64, started: nanocode_platform::Instant, facts: u64) {
         let held = nanocode_platform::now().saturating_duration_since(started);
         let record = Replayed {
             scans: self.host.scans_of(&self.scope) - scans,
             held_ms: u64::try_from(held.as_millis())
                 .expect("a virtual replay fits in u64 milliseconds"),
-            facts: replayed.facts.len() as u64,
+            facts,
             opening: !self.opened.swap(true, Ordering::Relaxed),
         };
         self.replays.update(|replays| replays.push(record));
-        Ok(replayed)
+    }
+
+    async fn opened(&self, family: &str, format: u32) -> Result<Opening, StoreError> {
+        let scans = self.host.scans_of(&self.scope);
+        let started = nanocode_platform::now();
+        let opened = self.log.opening(family, format).await?;
+        let facts = match &opened {
+            Opening::Replayed { replay, .. } | Opening::Indexed { replay, .. } => {
+                replay.facts.len() as u64
+            }
+        };
+        self.record(scans, started, facts);
+        Ok(opened)
     }
 }
 
@@ -62,6 +79,22 @@ impl FactLog for Watched {
         format: u32,
     ) -> StoreFuture<'a, Result<Replay, StoreError>> {
         Box::pin(self.watched(self.log.replay_cached(family, format)))
+    }
+
+    fn replay_head<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
+        self.log.replay_head(family, format)
+    }
+
+    fn opening<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<Opening, StoreError>> {
+        Box::pin(self.opened(family, format))
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {

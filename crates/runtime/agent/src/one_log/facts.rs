@@ -9,7 +9,7 @@ use crate::durability::{
     StoreError, StoreFuture,
     facts::{
         Append, Decision, Digest, EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError,
-        Marker, OwnedFact, Replay, Snapshot, StoredFact, Value,
+        Marker, Opening, OwnedFact, Replay, Snapshot, StoredFact, Value, Values,
     },
 };
 
@@ -32,10 +32,11 @@ pub mod sim {
         IntentOptional,
         AbandonUnsettled,
         RememberedSkipsTail,
+        NewChildReplaysHistory,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 12] = [
+        pub const ALL: [Self; 13] = [
             Self::CommitBuffered,
             Self::UnseenSkipped,
             Self::IntentReplayed,
@@ -48,6 +49,7 @@ pub mod sim {
             Self::IntentOptional,
             Self::AbandonUnsettled,
             Self::RememberedSkipsTail,
+            Self::NewChildReplaysHistory,
         ];
 
         #[must_use]
@@ -66,6 +68,7 @@ pub mod sim {
                 Self::IntentOptional => "intent_optional",
                 Self::AbandonUnsettled => "abandon_unsettled",
                 Self::RememberedSkipsTail => "remembered_skips_tail",
+                Self::NewChildReplaysHistory => "new_child_replays_history",
             }
         }
 
@@ -233,6 +236,50 @@ impl OneLog {
         self.replayed_after(scope, cached).await
     }
 
+    async fn opening_of(
+        &self,
+        scope: &Scope,
+        family: &str,
+        format: u32,
+    ) -> Result<Opening, StoreError> {
+        if let Some((head, values)) = self.fresh(scope).await {
+            nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+                monotonic_counter.nc.facts.opened_fresh = 1_u64
+            });
+            let replay = Replay {
+                snapshot: None,
+                facts: Vec::new(),
+                blobs: std::collections::BTreeMap::new(),
+            };
+            return Ok(Opening::Indexed {
+                replay,
+                values,
+                head,
+            });
+        }
+        let (replay, head) = self.replayed_cached(scope, family, format).await?;
+        Ok(Opening::Replayed { replay, head })
+    }
+
+    async fn fresh(&self, scope: &Scope) -> Option<(u64, Values)> {
+        if scope.turns || sim::mutated(sim::Mutation::NewChildReplaysHistory) {
+            return None;
+        }
+        let key = (scope.state.clone(), scope.turns);
+        if self
+            .remembered
+            .read(|remembered| remembered.contains_key(&key))
+        {
+            return None;
+        }
+        let state = scope.state.clone();
+        self.log
+            .read(move |fold| {
+                (!fold.logs_facts(&state)).then(|| (fold.next_fact() - 1, fold.values().clone()))
+            })
+            .await
+    }
+
     fn remember(&self, scope: &Scope, snapshot: Snapshot) {
         let key = (scope.state.clone(), scope.turns);
         let snapshot = Arc::new(snapshot);
@@ -344,6 +391,14 @@ impl FactLog for Scoped {
         format: u32,
     ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
         Box::pin(self.log.replayed_cached(&self.scope, family, format))
+    }
+
+    fn opening<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<Opening, StoreError>> {
+        Box::pin(self.log.opening_of(&self.scope, family, format))
     }
 
     fn append<'a>(&'a self, after: u64, write: Append) -> StoreFuture<'a, Result<u64, StoreError>> {

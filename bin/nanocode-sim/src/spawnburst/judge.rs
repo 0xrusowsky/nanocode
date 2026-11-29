@@ -137,6 +137,15 @@ pub(super) struct Verdict {
     parent_layout: bool,
     misplaced: Vec<String>,
     bytes: Option<Measured>,
+    late: Option<Late>,
+}
+
+#[derive(Debug)]
+pub(super) struct Late {
+    pub(super) history_facts: u64,
+    pub(super) scans: u64,
+    pub(super) bytes: u64,
+    pub(super) opened: Result<(), String>,
 }
 
 #[derive(Debug)]
@@ -177,6 +186,10 @@ impl Verdict {
 
     pub(super) fn spawned(&mut self, spawned: Option<Vec<String>>) {
         self.spawned = spawned;
+    }
+
+    pub(super) fn late(&mut self, late: Late) {
+        self.late = Some(late);
     }
 
     pub(super) fn replayed(&mut self, replays: Vec<Replayed>) {
@@ -377,6 +390,14 @@ impl Verdict {
     }
 
     fn new_scope_no_replay(&self) -> Option<String> {
+        if let Some(late) = &self.late
+            && late.scans > 0
+        {
+            return Some(format!(
+                "a child spawned after {} history facts scanned {} segments ({} bytes) of the parent's log to open and commit its first fact (opened: {:?})",
+                late.history_facts, late.scans, late.bytes, late.opened
+            ));
+        }
         if self.parent_layout {
             return None;
         }

@@ -6,8 +6,8 @@ use nanocode::{
     turnlog::{EffectCall, LogHost, OneLog, Policy, facts_sim},
 };
 use nanocode_durability_core::{
-    BlockRef, Decision, DurableFold, EffectResult, Fact, FactLog, FoldError, Folded, Input,
-    InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome as Finished, OwnedFact, Seen,
+    BlockRef, Decision, DurableFold, EffectResult, Fact, FactLog, FactLogs, FoldError, Folded,
+    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome as Finished, OwnedFact, Seen,
     StateStore, TurnStatus, VALUE_INLINE_BYTES, commit_fact, fold_facts,
 };
 use nanocode_sync::block_on;
@@ -424,20 +424,18 @@ impl World {
         let log = Arc::clone(self.log.as_ref().expect("the facts log is open"));
         let logs = StateStore::facts(&log.store())
             .ok_or_else(|| "a OneLog store offers no fact log".to_owned())?;
+        self.replayed_off_writer(&log, &*logs)?;
         let late = logs.scoped(LATE_CHILD, false);
         let opening = block_on(log.stats());
         let folded = block_on(fold_facts::<Ledger>(&*late))
             .map_err(|error| format!("a new scope's facts fold on open: {error}"))?;
         let opened = block_on(log.stats());
-        let scanned = opened.pages - opening.pages;
-        let unheld = opened.pages_unheld - opening.pages_unheld;
-        if scanned != unheld {
+        if opened.pages != opening.pages {
             return Err(format!(
-                "opening a new scope's facts scanned {} sealed fact segments on the log's writer",
-                scanned - unheld
+                "opening a new scope's facts scanned {} sealed fact segments",
+                opened.pages - opening.pages
             ));
         }
-        self.stats.sealed_unheld += unheld;
         let fact = Fact::ModelOut(ModelOut {
             turn: "late".to_owned(),
             response: value(rng),
@@ -447,7 +445,7 @@ impl World {
         let committed = block_on(log.stats());
         if committed.pages != opened.pages {
             return Err(format!(
-                "a new scope's first fact rescanned {} sealed fact segments its open had read",
+                "a new scope's first fact scanned {} sealed fact segments",
                 committed.pages - opened.pages
             ));
         }
@@ -458,6 +456,22 @@ impl World {
             ));
         }
         self.stats.late_children += 1;
+        Ok(())
+    }
+
+    fn replayed_off_writer(&mut self, log: &OneLog, logs: &dyn FactLogs) -> Result<(), String> {
+        let before = block_on(log.stats());
+        block_on(logs.scoped(SCOPE, true).replay())
+            .map_err(|error| format!("a full replay of the thread's facts: {error}"))?;
+        let after = block_on(log.stats());
+        let scanned = after.pages - before.pages;
+        let unheld = after.pages_unheld - before.pages_unheld;
+        if scanned > 0 && unheld == 0 {
+            return Err(format!(
+                "a full replay scanned all {scanned} of its sealed segment pages on the log's writer"
+            ));
+        }
+        self.stats.sealed_unheld += unheld;
         Ok(())
     }
 

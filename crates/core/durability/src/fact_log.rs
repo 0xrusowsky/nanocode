@@ -4,13 +4,25 @@ use serde_json::value::RawValue;
 
 use crate::{
     Digest, DurableFold, FactSink, FoldError, Folded, OwnedFact, Snapshot, StoreError, StoreFuture,
-    StoredFact,
+    StoredFact, Values,
 };
 
 pub struct Replay {
     pub snapshot: Option<Snapshot>,
     pub facts: Vec<(u64, StoredFact)>,
     pub blobs: BTreeMap<Digest, Box<RawValue>>,
+}
+
+pub enum Opening {
+    Replayed {
+        replay: Replay,
+        head: u64,
+    },
+    Indexed {
+        replay: Replay,
+        values: Values,
+        head: u64,
+    },
 }
 
 pub type Append = Box<dyn FnOnce(Replay, &mut dyn FactSink) -> Result<u64, FoldError> + Send>;
@@ -41,6 +53,17 @@ pub trait FactLog: Send + Sync {
             let snapshot = replay.snapshot.as_ref().map_or(0, |snapshot| snapshot.seq);
             let head = fact.max(snapshot);
             Ok((replay, head))
+        })
+    }
+
+    fn opening<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<Opening, StoreError>> {
+        Box::pin(async move {
+            let (replay, head) = self.replay_head(family, format).await?;
+            Ok(Opening::Replayed { replay, head })
         })
     }
 
@@ -96,6 +119,36 @@ fn folded<F: DurableFold>(replay: Replay) -> Result<Folded<F>, FoldError> {
     Folded::open(snapshot, facts, blob).map(|(folded, _)| folded)
 }
 
+fn indexed<F: DurableFold>(replay: Replay, values: Values) -> Result<Folded<F>, FoldError> {
+    let Replay {
+        snapshot,
+        facts,
+        blobs,
+    } = replay;
+    assert!(
+        facts
+            .iter()
+            .all(|(_, fact)| !matches!(fact, crate::Fact::Marker(crate::Marker::Blob { .. }))),
+        "an indexed replay holds its blobs in its values, never as markers"
+    );
+    let start = match snapshot {
+        Some(snapshot) => folded(Replay {
+            snapshot: Some(Snapshot { values, ..snapshot }),
+            facts: Vec::new(),
+            blobs: BTreeMap::new(),
+        })?,
+        None => Folded::over(values),
+    };
+    caught_up(
+        start,
+        Replay {
+            snapshot: None,
+            facts,
+            blobs,
+        },
+    )
+}
+
 fn caught_up<F: DurableFold>(
     folded: Folded<F>,
     mut unseen: Replay,
@@ -116,8 +169,14 @@ fn caught_up<F: DurableFold>(
 }
 
 pub async fn fold_facts<F: DurableFold>(log: &dyn FactLog) -> Result<Folded<F>, StoreError> {
-    let (replay, head) = log.replay_head(F::FAMILY, F::FORMAT).await?;
-    let folded = folded(replay).map_err(StoreError::from)?;
+    let (folded, head) = match log.opening(F::FAMILY, F::FORMAT).await? {
+        Opening::Replayed { replay, head } => (folded(replay).map_err(StoreError::from)?, head),
+        Opening::Indexed {
+            replay,
+            values,
+            head,
+        } => (indexed(replay, values).map_err(StoreError::from)?, head),
+    };
     if crate::sim::mutated(crate::sim::Mutation::FoldStopsAtOwnFact) {
         return Ok(folded);
     }
