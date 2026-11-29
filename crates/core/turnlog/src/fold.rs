@@ -545,6 +545,7 @@ pub struct Fold {
     unsequenced_blobs: u32,
     state_names: Vec<String>,
     state_index: BTreeMap<String, u32>,
+    state_last: Vec<u64>,
     derived_calls: BTreeMap<String, Option<u32>>,
     values: Values,
     filters: BTreeMap<u64, Box<[u64]>>,
@@ -3572,6 +3573,7 @@ impl Fold {
         let id = u32::try_from(self.state_names.len())
             .expect("a log holds fewer states than u32 counts");
         self.state_names.push(state.to_owned());
+        self.state_last.push(0);
         self.state_index.insert(state.to_owned(), id);
         id
     }
@@ -3767,6 +3769,12 @@ impl Fold {
     }
 
     #[must_use]
+    pub fn last_fact(&self, state: &str) -> Option<u64> {
+        let id = *self.state_index.get(state)?;
+        self.state_last.get(id as usize).copied()
+    }
+
+    #[must_use]
     pub fn cache_due(&self, state: &str) -> bool {
         if crate::sim::mutated(crate::sim::Mutation::CacheNeverDue) {
             return false;
@@ -3892,6 +3900,9 @@ impl Fold {
                     *self.uncached.entry(state.to_owned()).or_default() += bytes;
                 }
                 let state = state.as_deref().map(|state| self.state_id(state));
+                if let Some(id) = state {
+                    self.state_last[id as usize] = *seq;
+                }
                 if *seq > self.folded_through
                     || crate::sim::mutated(crate::sim::Mutation::SealedRelowered)
                 {
@@ -3940,7 +3951,8 @@ impl Fold {
                 })?;
                 self.blob_seqs.clone_from(blob_seqs);
                 for state in states {
-                    self.state_id(state);
+                    let id = self.state_id(state) as usize;
+                    self.state_last[id] = self.state_last[id].max(*through);
                 }
                 if *through < self.fact_base {
                     return Err(invalid(format!(

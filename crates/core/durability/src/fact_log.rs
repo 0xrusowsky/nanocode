@@ -99,6 +99,10 @@ impl FactSink for Forward<'_> {
         self.0.cache_due()
     }
 
+    fn values(&self) -> Option<&Values> {
+        self.0.values()
+    }
+
     fn cache(&mut self, snapshot: &Snapshot) -> Result<Vec<(u64, StoredFact)>, FoldError> {
         self.0.cache(snapshot)
     }
@@ -198,7 +202,10 @@ where
         .append(
             after,
             Box::new(move |unseen, sink| {
-                let folded = caught_up(folded, unseen)?;
+                let mut folded = caught_up(folded, unseen)?;
+                if let Some(values) = sink.values() {
+                    folded = folded.indexed_through(sink.next() - 1, values)?;
+                }
                 let mut forward = Forward(sink);
                 let (mut folded, seq) = folded.commit(&mut forward, fact)?;
                 if forward.cache_due() {

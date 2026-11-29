@@ -33,10 +33,12 @@ pub mod sim {
         AbandonUnsettled,
         RememberedSkipsTail,
         NewChildReplaysHistory,
+        SiblingBlobsUnseen,
+        OpeningSkipsOwnTail,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 13] = [
+        pub const ALL: [Self; 15] = [
             Self::CommitBuffered,
             Self::UnseenSkipped,
             Self::IntentReplayed,
@@ -50,6 +52,8 @@ pub mod sim {
             Self::AbandonUnsettled,
             Self::RememberedSkipsTail,
             Self::NewChildReplaysHistory,
+            Self::SiblingBlobsUnseen,
+            Self::OpeningSkipsOwnTail,
         ];
 
         #[must_use]
@@ -69,6 +73,8 @@ pub mod sim {
                 Self::AbandonUnsettled => "abandon_unsettled",
                 Self::RememberedSkipsTail => "remembered_skips_tail",
                 Self::NewChildReplaysHistory => "new_child_replays_history",
+                Self::SiblingBlobsUnseen => "sibling_blobs_unseen",
+                Self::OpeningSkipsOwnTail => "opening_skips_own_tail",
             }
         }
 
@@ -102,6 +108,10 @@ const fn point_of(fact: &StoredFact) -> Point {
         | Fact::Decision(_)
         | Fact::Marker(_) => Point::Progress,
     }
+}
+
+fn tail_unseen(fold: &Fold, scope: &Scope, after: u64) -> bool {
+    scope.turns || fold.last_fact(&scope.state).is_some_and(|last| last > after)
 }
 
 fn unseen(fold: &Fold, scope: &Scope) -> u64 {
@@ -157,6 +167,20 @@ pub(crate) struct Scope {
     pub(crate) turns: bool,
 }
 
+enum Cached {
+    Remembered(Snapshot),
+    Stored(Option<Snapshot>),
+}
+
+impl Cached {
+    const fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::Remembered(snapshot) => Some(snapshot),
+            Self::Stored(snapshot) => snapshot.as_ref(),
+        }
+    }
+}
+
 struct Scoped {
     log: Arc<OneLog>,
     scope: Scope,
@@ -195,6 +219,10 @@ impl FactSink for Observed<'_> {
             .cache_state(self.state, snapshot)
             .map_err(FoldError::Sink)
     }
+
+    fn values(&self) -> Option<&Values> {
+        (!sim::mutated(sim::Mutation::SiblingBlobsUnseen)).then(|| self.writing.fold().values())
+    }
 }
 
 impl OneLog {
@@ -204,12 +232,7 @@ impl OneLog {
             .map(|(replay, _)| replay)
     }
 
-    async fn replayed_cached(
-        &self,
-        scope: &Scope,
-        family: &str,
-        format: u32,
-    ) -> Result<(Replay, u64), StoreError> {
+    async fn cached(&self, scope: &Scope, family: &str, format: u32) -> Result<Cached, StoreError> {
         let key = (scope.state.clone(), scope.turns);
         let remembered = self
             .remembered
@@ -219,18 +242,7 @@ impl OneLog {
             nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
                 monotonic_counter.nc.facts.replays_remembered = 1_u64
             });
-            if sim::mutated(sim::Mutation::RememberedSkipsTail) {
-                let head = remembered.seq;
-                let replay = Replay {
-                    snapshot: Some(Snapshot::clone(&remembered)),
-                    facts: Vec::new(),
-                    blobs: std::collections::BTreeMap::new(),
-                };
-                return Ok((replay, head));
-            }
-            return self
-                .replayed_after(scope, Some(Snapshot::clone(&remembered)))
-                .await;
+            return Ok(Cached::Remembered(Snapshot::clone(&remembered)));
         }
         nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
             monotonic_counter.nc.facts.replays_cached = 1_u64
@@ -240,7 +252,48 @@ impl OneLog {
             .cached_state(&scope.state)
             .await?
             .filter(|snapshot| snapshot.family == family && snapshot.format == format);
-        self.replayed_after(scope, cached).await
+        Ok(Cached::Stored(cached))
+    }
+
+    async fn replayed_from(
+        &self,
+        scope: &Scope,
+        cached: Cached,
+    ) -> Result<(Replay, u64), StoreError> {
+        match cached {
+            Cached::Remembered(remembered) if sim::mutated(sim::Mutation::RememberedSkipsTail) => {
+                let head = remembered.seq;
+                let replay = Replay {
+                    snapshot: Some(remembered),
+                    facts: Vec::new(),
+                    blobs: std::collections::BTreeMap::new(),
+                };
+                Ok((replay, head))
+            }
+            Cached::Remembered(remembered) => self.replayed_after(scope, Some(remembered)).await,
+            Cached::Stored(stored) => self.replayed_after(scope, stored).await,
+        }
+    }
+
+    async fn replayed_cached(
+        &self,
+        scope: &Scope,
+        family: &str,
+        format: u32,
+    ) -> Result<(Replay, u64), StoreError> {
+        let cached = self.cached(scope, family, format).await?;
+        self.replayed_from(scope, cached).await
+    }
+
+    async fn tail_seen(&self, scope: &Scope, after: u64) -> Option<(u64, Values)> {
+        let scope = scope.clone();
+        self.log
+            .read(move |fold| {
+                let seen = !tail_unseen(fold, &scope, after)
+                    || sim::mutated(sim::Mutation::OpeningSkipsOwnTail);
+                (!scope.turns && seen).then(|| (fold.next_fact() - 1, fold.values().clone()))
+            })
+            .await
     }
 
     async fn opening_of(
@@ -264,7 +317,22 @@ impl OneLog {
                 head,
             });
         }
-        let (replay, head) = self.replayed_cached(scope, family, format).await?;
+        let cached = self.cached(scope, family, format).await?;
+        if let Some(snapshot) = cached.snapshot()
+            && let Some((head, values)) = self.tail_seen(scope, snapshot.seq).await
+        {
+            let replay = Replay {
+                snapshot: Some(snapshot.clone()),
+                facts: Vec::new(),
+                blobs: std::collections::BTreeMap::new(),
+            };
+            return Ok(Opening::Indexed {
+                replay,
+                values,
+                head,
+            });
+        }
+        let (replay, head) = self.replayed_from(scope, cached).await?;
         Ok(Opening::Replayed { replay, head })
     }
 
@@ -346,7 +414,8 @@ impl OneLog {
                 writing.secure().await?;
                 let mut facts = Vec::new();
                 let after = after.max(unseen(writing.fold(), scope));
-                if after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped) {
+                let read = tail_unseen(writing.fold(), scope, after);
+                if read && (after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped)) {
                     writing
                         .facts_from(after, |seq, held, fact| {
                             if in_scope(scope, held, fact) {

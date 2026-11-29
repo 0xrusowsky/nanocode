@@ -66,10 +66,12 @@ pub enum OneLogFactsMutation {
     RememberedSkipsTail,
     FactsScanOnWriter,
     FoldStopsAtOwnFact,
+    SiblingBlobsUnseen,
+    OpeningSkipsOwnTail,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -89,6 +91,8 @@ impl OneLogFactsMutation {
         Self::RememberedSkipsTail,
         Self::FactsScanOnWriter,
         Self::FoldStopsAtOwnFact,
+        Self::SiblingBlobsUnseen,
+        Self::OpeningSkipsOwnTail,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -118,6 +122,8 @@ impl OneLogFactsMutation {
             Self::RememberedSkipsTail => "remembered_skips_tail",
             Self::FactsScanOnWriter => "facts_scan_on_writer",
             Self::FoldStopsAtOwnFact => "fold_stops_at_own_fact",
+            Self::SiblingBlobsUnseen => "sibling_blobs_unseen",
+            Self::OpeningSkipsOwnTail => "opening_skips_own_tail",
         }
     }
 
@@ -143,6 +149,8 @@ impl OneLogFactsMutation {
             Self::IntentOptional => facts_sim::Mutation::IntentOptional,
             Self::AbandonUnsettled => facts_sim::Mutation::AbandonUnsettled,
             Self::RememberedSkipsTail => facts_sim::Mutation::RememberedSkipsTail,
+            Self::SiblingBlobsUnseen => facts_sim::Mutation::SiblingBlobsUnseen,
+            Self::OpeningSkipsOwnTail => facts_sim::Mutation::OpeningSkipsOwnTail,
             Self::None
             | Self::FoldReadsUnlogged
             | Self::FactsScanOnWriter
@@ -430,6 +438,13 @@ impl World {
         let folded = block_on(fold_facts::<Ledger>(&*late))
             .map_err(|error| format!("a new scope's facts fold on open: {error}"))?;
         let opened = block_on(log.stats());
+        let head = block_on(log.read(|fold| fold.next_fact() - 1));
+        if folded.seq() != head {
+            return Err(format!(
+                "a new scope's fold stops at fact {} before the log head {head}",
+                folded.seq()
+            ));
+        }
         if opened.pages != opening.pages {
             return Err(format!(
                 "opening a new scope's facts scanned {} sealed fact segments",

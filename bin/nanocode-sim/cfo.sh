@@ -532,6 +532,8 @@ default_table='
 1 canary_one_log_facts_abandon_unsettled canary:8 --scenario one_log_facts --mutation abandon_unsettled
 1 canary_one_log_facts_cache_inline canary:8 --scenario one_log_facts --mutation cache_inline
 1 canary_one_log_facts_facts_scan_on_writer canary:8 --scenario one_log_facts --mutation facts_scan_on_writer
+1 canary_one_log_facts_sibling_blobs_unseen canary:8 --scenario one_log_facts --mutation sibling_blobs_unseen
+1 canary_one_log_facts_opening_skips_own_tail canary:8 --scenario one_log_facts --mutation opening_skips_own_tail
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2

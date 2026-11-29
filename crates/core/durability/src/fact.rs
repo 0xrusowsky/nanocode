@@ -386,6 +386,10 @@ pub trait FactSink {
     fn cache(&mut self, _snapshot: &Snapshot) -> Result<Vec<(u64, StoredFact)>, FoldError> {
         Ok(Vec::new())
     }
+
+    fn values(&self) -> Option<&Values> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -420,6 +424,26 @@ impl Values {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.digests.is_empty()
+    }
+
+    pub fn caught_up(&mut self, seq: u64, log: &Values) -> Result<(), FoldError> {
+        let held = self.digests.len();
+        let last = held.checked_sub(1);
+        if log.digests.len() < held
+            || last.is_some_and(|last| log.digests[last] != self.digests[last])
+        {
+            return Err(FoldError::Decode {
+                seq,
+                reason: format!(
+                    "a fold of {held} blobs is not a prefix of the log's {}",
+                    log.digests.len()
+                ),
+            });
+        }
+        for digest in &log.digests[held..] {
+            self.intern(*digest);
+        }
+        Ok(())
     }
 
     pub fn reindex(&mut self) {
@@ -574,6 +598,16 @@ impl<F: DurableFold> Folded<F> {
     }
 
     #[must_use]
+    pub fn indexed_through(mut self, head: u64, values: &Values) -> Result<Self, FoldError> {
+        assert!(
+            head >= self.seq,
+            "a log's values reach at or past every fact the fold has seen"
+        );
+        self.values.caught_up(head, values)?;
+        self.seq = head;
+        Ok(self)
+    }
+
     pub fn seen_through(mut self, head: u64) -> Self {
         assert!(
             head >= self.seq,
