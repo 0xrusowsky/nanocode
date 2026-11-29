@@ -72,6 +72,7 @@ mod refusals;
 mod repocache;
 mod requestclose;
 mod resident;
+mod retention;
 mod rng;
 mod scale;
 mod scans;
@@ -178,6 +179,7 @@ use crate::{
     plog::{PlogMutation, PlogStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
+    retention::{RetentionMutation, RetentionStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
@@ -221,6 +223,7 @@ enum Scenario {
     CellCalls,
     Live,
     LongThread,
+    Retention,
     RequestClose,
     SteerCarry,
     AntigravityDurable,
@@ -300,6 +303,7 @@ struct Args {
     cell_calls: CellCallsMutation,
     live: LiveMutation,
     long_thread: LongThreadMutation,
+    retention: RetentionMutation,
     request_close: RequestCloseMutation,
     tasks: TasksMutation,
     board: BoardMutation,
@@ -364,7 +368,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|request_close|steer_carry|antigravity_durable|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|steer_carry|antigravity_durable|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -376,6 +380,7 @@ fn usage() -> ExitCode {
        cell_calls: [--mutation {}]
        live: [--mutation {}] [--trace-dir DIR]
        long_thread: [--mutation {}]
+       retention: [--mutation {}]
        request_close: [--mutation {}]
        capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]
        executor: [--mutation {}]
@@ -437,6 +442,7 @@ fn usage() -> ExitCode {
         CellCallsMutation::names(),
         LiveMutation::names(),
         LongThreadMutation::names(),
+        RetentionMutation::names(),
         requestclose::names(),
         TasksMutation::names(),
         BoardMutation::names(),
@@ -538,6 +544,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cell_calls = CellCallsMutation::None;
     let mut live = LiveMutation::None;
     let mut long_thread = LongThreadMutation::None;
+    let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
     let mut tasks = TasksMutation::None;
     let mut board = BoardMutation::None;
@@ -666,6 +673,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "cell_calls" => Scenario::CellCalls,
                     "live" => Scenario::Live,
                     "long_thread" => Scenario::LongThread,
+                    "retention" => Scenario::Retention,
                     "request_close" => Scenario::RequestClose,
                     "steer_carry" => Scenario::SteerCarry,
                     "antigravity_durable" => Scenario::AntigravityDurable,
@@ -762,6 +770,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::CellCalls, Some(name)) => cell_calls = CellCallsMutation::parse(name)?,
         (Scenario::Live, Some(name)) => live = LiveMutation::parse(name)?,
         (Scenario::LongThread, Some(name)) => long_thread = LongThreadMutation::parse(name)?,
+        (Scenario::Retention, Some(name)) => retention = RetentionMutation::parse(name)?,
         (Scenario::Executor, Some(name)) => tasks = TasksMutation::parse(name)?,
         (Scenario::RequestClose, Some(name)) => {
             request_close = RequestCloseMutation::parse(name)?;
@@ -879,6 +888,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cell_calls,
         live,
         long_thread,
+        retention,
         request_close,
         tasks,
         board,
@@ -986,6 +996,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::LongThread {
         return longthread::replay(seed, args.long_thread);
+    }
+    if args.scenario == Scenario::Retention {
+        return retention::replay(seed, args.retention);
     }
     if args.scenario == Scenario::RequestClose {
         return requestclose::replay(seed, args.request_close);
@@ -1481,6 +1494,7 @@ fn mutations() -> ExitCode {
     add("cell_calls", CellCallsMutation::names());
     add("live", LiveMutation::names());
     add("long_thread", LongThreadMutation::names());
+    add("retention", RetentionMutation::names());
     add("request_close", requestclose::names());
     add("executor", TasksMutation::names());
     add("board", BoardMutation::names());
@@ -1579,6 +1593,7 @@ struct Totals {
     cell_calls_totals: CellCallsStats,
     live_totals: LiveStats,
     long_thread_totals: LongThreadStats,
+    retention_totals: RetentionStats,
     request_close_totals: RequestCloseStats,
     steer_carry_totals: CarryStats,
     antigravity_durable_totals: AntigravityStats,
@@ -1652,6 +1667,7 @@ impl Totals {
         self.cell_calls_totals.add(&other.cell_calls_totals);
         self.live_totals.add(&other.live_totals);
         self.long_thread_totals.add(&other.long_thread_totals);
+        self.retention_totals.add(&other.retention_totals);
         self.request_close_totals.add(&other.request_close_totals);
         self.steer_carry_totals.add(&other.steer_carry_totals);
         self.antigravity_durable_totals
@@ -1779,6 +1795,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.long_thread_totals,
+        ),
+        Scenario::Retention => retention::judge(
+            seed,
+            args.retention,
+            args.twice,
+            args.options.verbose,
+            &mut totals.retention_totals,
         ),
         Scenario::RequestClose => requestclose::judge(
             seed,
@@ -2315,6 +2338,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CellCalls && args.cell_calls != CellCallsMutation::None)
         || (args.scenario == Scenario::Live && args.live != LiveMutation::None)
         || (args.scenario == Scenario::LongThread && args.long_thread != LongThreadMutation::None)
+        || (args.scenario == Scenario::Retention && args.retention != RetentionMutation::None)
         || (args.scenario == Scenario::RequestClose
             && args.request_close != RequestCloseMutation::None)
         || (args.scenario == Scenario::Executor && args.tasks != TasksMutation::None)
@@ -2439,6 +2463,7 @@ fn main() -> ExitCode {
         cell_calls_totals,
         live_totals,
         long_thread_totals,
+        retention_totals,
         request_close_totals,
         steer_carry_totals,
         antigravity_durable_totals,
@@ -2560,6 +2585,16 @@ fn main() -> ExitCode {
             args.twice,
             args.long_thread,
             &long_thread_totals,
+        );
+    }
+    if args.scenario == Scenario::Retention {
+        return retention::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.retention,
+            &retention_totals,
         );
     }
     if args.scenario == Scenario::RequestClose {
