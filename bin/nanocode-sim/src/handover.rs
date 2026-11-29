@@ -666,6 +666,74 @@ async fn read_back(run: &Run, process: &Process, events_max: u64) -> u64 {
     checked
 }
 
+async fn moved(run: &Run, holder: &Process, other: &Process, plan: Plan) -> u64 {
+    let Some(mut held) = opened(run, holder, &run.policy).await else {
+        return 0;
+    };
+    appended(run, holder, &held, plan, "held").await;
+    let effect = raw(&json!({ "turn": plan.turn, "phase": "moved" }));
+    let mut reopens = 0;
+    for stale_write in [false, true] {
+        let Some(old) = held.legacy() else {
+            return reopens;
+        };
+        let Some(written) = opened(run, other, &run.policy).await else {
+            return reopens;
+        };
+        appended(run, other, &written, plan, "elsewhere").await;
+        drop(written);
+        if run.wrong.read(Option::is_some) {
+            return reopens;
+        }
+        if stale_write {
+            match old.effect(&plan.id(), effect.clone()).await {
+                Err(StoreError::Fenced) => {}
+                answer => {
+                    flag(
+                        &run.wrong,
+                        format!(
+                            "handover I2: a writer behind another process's write answered {:?}",
+                            answer.map(drop)
+                        ),
+                    );
+                    return reopens;
+                }
+            }
+            if thread_scope_sim::serves(&old) {
+                flag(
+                    &run.wrong,
+                    "handover I2: a writer the store fenced still serves".to_owned(),
+                );
+                return reopens;
+            }
+        }
+        let Some(reopened) = opened(run, holder, &run.policy).await else {
+            return reopens;
+        };
+        let Some(log) = reopened.legacy() else {
+            return reopens;
+        };
+        if Arc::ptr_eq(&log, &old) {
+            flag(
+                &run.wrong,
+                "handover I2: a reopen after another process's write shared the writer it moved past"
+                    .to_owned(),
+            );
+            return reopens;
+        }
+        if let Err(error) = log.effect(&plan.id(), effect.clone()).await {
+            flag(
+                &run.wrong,
+                format!("handover I2: a reopen after another process's write appended: {error}"),
+            );
+            return reopens;
+        }
+        reopens += 1;
+        held = reopened;
+    }
+    reopens
+}
+
 fn stepped(
     world: &World,
     run: &Run,
@@ -684,13 +752,17 @@ fn stepped(
     }
 }
 
-pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
-    let host = Arc::new(Delayed {
+fn delayed(rng: &mut Rng) -> Arc<Delayed> {
+    Arc::new(Delayed {
         log: MemoryLog::new(),
         seed: rng.draw(),
         calls: AtomicU64::new(0),
         slow_until: Atom::new(None),
-    });
+    })
+}
+
+pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
+    let host = delayed(rng);
     let run = Run {
         wrong: Arc::clone(&world.wrong),
         ledger: Atom::default(),
@@ -746,4 +818,17 @@ pub(crate) fn run(rng: &mut Rng, world: &World, stats: &mut ThreadScopeStats) {
     stats.handover_overlaps += run.counts.overlaps.load(Ordering::Relaxed);
     stats.handover_shared += run.counts.shared.load(Ordering::Relaxed);
     stats.handover_queued += run.counts.queued.load(Ordering::Relaxed);
+    if world.wrong.read(Option::is_some) {
+        return;
+    }
+    let elsewhere = delayed(rng);
+    let holder = process(world, &elsewhere, generation + 2);
+    let other = process(world, &elsewhere, generation + 3);
+    let plan = Plan::of(rng, turns, false);
+    let reopens = driven(
+        world,
+        "a reopen after another process's write",
+        moved(&run, &holder, &other, plan),
+    );
+    stats.handover_moved += reopens.unwrap_or(0);
 }

@@ -786,7 +786,11 @@ impl OneLog {
     }
 
     pub(crate) fn superseded(&self) -> bool {
-        self.superseded.load(Ordering::Acquire)
+        self.superseded.load(Ordering::Acquire) || self.log.fenced()
+    }
+
+    pub(crate) async fn current(&self) -> Result<(), StoreError> {
+        self.log.current().await
     }
 
     pub(crate) fn serves(&self) -> bool {

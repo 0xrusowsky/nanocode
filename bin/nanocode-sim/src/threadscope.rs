@@ -320,6 +320,7 @@ pub struct ThreadScopeStats {
     pub handover_queued: u64,
     pub handover_crashes: u64,
     pub handover_acked: u64,
+    pub handover_moved: u64,
 }
 
 impl ThreadScopeStats {
@@ -402,6 +403,7 @@ impl ThreadScopeStats {
         self.handover_queued += other.handover_queued;
         self.handover_crashes += other.handover_crashes;
         self.handover_acked += other.handover_acked;
+        self.handover_moved += other.handover_moved;
     }
 }
 

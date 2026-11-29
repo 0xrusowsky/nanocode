@@ -5,7 +5,7 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -1719,7 +1719,7 @@ impl Follower {
             chains: Chains::default(),
             check: self.snapshot,
             collectable: BTreeSet::new(),
-            fenced: false,
+            fenced: Arc::new(AtomicBool::new(false)),
             floor,
             fold,
             history: std::mem::take(&mut self.history),
@@ -1744,6 +1744,7 @@ impl Follower {
     async fn finish(mut self) -> Result<TurnLog, StoreError> {
         let (riding, riders) = mpsc::unbounded_channel();
         let writer = self.writer(riders).await?;
+        let fenced = Arc::clone(&writer.fenced);
         let Self {
             raw, scope, within, ..
         } = self;
@@ -1775,6 +1776,7 @@ impl Follower {
         #[cfg(target_family = "wasm")]
         nanocode_platform::spawn_local(serving);
         Ok(TurnLog {
+            fenced,
             letters,
             queued,
             queue_depth_max,
@@ -1926,7 +1928,9 @@ impl Writer {
     }
 
     fn live(&self) -> Result<(), StoreError> {
-        if self.fenced && !crate::sim::mutated(crate::sim::Mutation::FencedServesReads) {
+        if self.fenced.load(Ordering::Acquire)
+            && !crate::sim::mutated(crate::sim::Mutation::FencedServesReads)
+        {
             return Err(StoreError::Fenced);
         }
         Ok(())
@@ -1963,7 +1967,7 @@ struct Writer {
     chains: Chains,
     check: usize,
     collectable: BTreeSet<String>,
-    fenced: bool,
+    fenced: Arc<AtomicBool>,
     floor: Option<u64>,
     fold: Fold,
     history: History,
@@ -2025,6 +2029,7 @@ async fn serve(mut writing: Writing, mut letters: mpsc::UnboundedReceiver<Job>) 
 }
 
 pub struct TurnLog {
+    fenced: Arc<AtomicBool>,
     letters: mpsc::UnboundedSender<Job>,
     queued: Arc<AtomicU32>,
     queue_depth_max: Arc<AtomicU32>,
@@ -2566,6 +2571,16 @@ impl TurnLog {
     pub async fn reclaim(&self) -> Result<(), StoreError> {
         self.bounded(Kind::Plain, false, |writing| Box::pin(writing.claimed()))
             .await?
+    }
+
+    pub async fn current(&self) -> Result<(), StoreError> {
+        self.bounded(Kind::Plain, false, |writing| Box::pin(writing.current()))
+            .await?
+    }
+
+    #[must_use]
+    pub fn fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
     }
 
     pub async fn stats(&self) -> Stats {
@@ -3426,6 +3441,22 @@ impl Writing {
         claimed.map(drop)
     }
 
+    pub async fn current(&mut self) -> Result<(), StoreError> {
+        self.writer.live()?;
+        if !self.writer.attempts.is_empty() {
+            return Ok(());
+        }
+        let ahead = self
+            .host
+            .scan(&self.scope, self.writer.next, crate::SCAN_END)
+            .await?;
+        if ahead.is_empty() {
+            return Ok(());
+        }
+        self.writer.fenced.store(true, Ordering::Release);
+        Err(StoreError::Fenced)
+    }
+
     pub async fn secure(&mut self) -> Result<(), StoreError> {
         if self.writer.floor.is_some() {
             self.commit(Point::Floor).await?;
@@ -3671,7 +3702,7 @@ impl Writing {
                 Ok(self.writer.buffer.is_empty().then_some((seq, false)))
             }
             Settled::Other => {
-                self.writer.fenced = true;
+                self.writer.fenced.store(true, Ordering::Release);
                 Err(StoreError::Fenced)
             }
             Settled::Unknown => Err(unsettled(&self.scope, self.writer.next)),
@@ -4267,12 +4298,12 @@ impl Writing {
             Ok(Settled::Attempt(index)) => Ok(index),
             Ok(Settled::Other) => {
                 self.writer.attempts.clear();
-                self.writer.fenced = true;
+                self.writer.fenced.store(true, Ordering::Release);
                 Err(StoreError::Fenced)
             }
             Ok(Settled::Absent) if fenced => {
                 self.writer.attempts.clear();
-                self.writer.fenced = true;
+                self.writer.fenced.store(true, Ordering::Release);
                 Err(error)
             }
             Ok(Settled::Unknown) => Err(unsettled(&self.scope, self.writer.next)),

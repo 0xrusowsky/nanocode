@@ -106,10 +106,17 @@ impl Handles {
                     drop(log);
                     return open().await;
                 }
-                Step::Shared(log) => {
-                    assert!(log.serves(), "a shared writer serves its scope");
+                Step::Shared(log) if sim::mutated(sim::Mutation::SharesMovedWriter) => {
                     return Ok(log);
                 }
+                Step::Shared(log) => match log.current().await {
+                    Ok(()) if log.serves() => return Ok(log),
+                    Ok(()) => {}
+                    Err(StoreError::Fenced) => {
+                        assert!(!log.serves(), "a writer the store fenced never serves");
+                    }
+                    Err(error) => return Err(error),
+                },
                 Step::Lead(flight) => return self.led(scope, flight, open()).await,
                 Step::Wait(flight) => {
                     waited(&flight, within, started).await?;

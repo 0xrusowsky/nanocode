@@ -616,6 +616,7 @@ default_table='
 1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
 1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
 1 canary_thread_scope_second_claim_cold canary:16 --scenario thread_scope --mutation second_claim_cold
+1 canary_thread_scope_shares_moved_writer canary:16 --scenario thread_scope --mutation shares_moved_writer
 1 thread_scope_pinned_handover pass --scenario thread_scope --seed 0
 1 thread_scope_pinned_handover_queued pass --scenario thread_scope --seed 17
 4 flips pass:1024 --scenario flips

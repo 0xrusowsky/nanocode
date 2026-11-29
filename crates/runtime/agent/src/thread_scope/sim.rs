@@ -57,10 +57,11 @@ pub enum Mutation {
     ResidentWriteWholeState,
     StoredNeverPruned,
     PrunedBeforeCached,
+    SharesMovedWriter,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -98,6 +99,7 @@ impl Mutation {
         Self::ResidentWriteWholeState,
         Self::StoredNeverPruned,
         Self::PrunedBeforeCached,
+        Self::SharesMovedWriter,
     ];
 
     #[must_use]
@@ -155,6 +157,7 @@ impl Mutation {
             Self::ResidentWriteWholeState => "resident_write_whole_state",
             Self::StoredNeverPruned => "stored_never_pruned",
             Self::PrunedBeforeCached => "pruned_before_cached",
+            Self::SharesMovedWriter => "shares_moved_writer",
         }
     }
 
