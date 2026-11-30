@@ -415,7 +415,7 @@ impl Sender for Model {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, Error>> {
         Box::pin(async move {
             nanocode_platform::sleep(Duration::from_millis(10)).await;
-            let body = String::from_utf8_lossy(&request.body).into_owned();
+            let body = String::from_utf8_lossy(&request.body.collect().await?).into_owned();
             let step = if self.0.delegated {
                 self.0.delegated_step(&body).await
             } else {
