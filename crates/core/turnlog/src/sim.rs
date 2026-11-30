@@ -107,6 +107,7 @@ thread_local! {
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static APPENDED_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static APPENDS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -316,6 +317,14 @@ pub fn release_written_ahead(released: bool) {
 #[must_use]
 pub fn appended_max() -> u64 {
     APPENDED_MAX.replace(0)
+}
+
+pub fn appends_ahead() -> u64 {
+    APPENDS_AHEAD.get()
+}
+
+pub(crate) fn appended_ahead() {
+    APPENDS_AHEAD.set(APPENDS_AHEAD.get() + 1);
 }
 
 pub(crate) fn appended(bytes: usize) {

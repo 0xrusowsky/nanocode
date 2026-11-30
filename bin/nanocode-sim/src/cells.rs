@@ -1019,6 +1019,7 @@ impl Cells {
         let clean = crashes == 0;
         let floor = u64::from(self.floor || self.live.is_none());
         let before = self.host.appends();
+        let ahead = nanocode_turnlog::sim::appends_ahead();
         self.stats.turns += 1;
         self.trace(&format!(
             "turn {} kind={:?} split={} buffered={} crashes={crashes}",
@@ -1093,7 +1094,8 @@ impl Cells {
             return;
         }
         if clean {
-            let rows = self.host.appends() - before;
+            let rows =
+                self.host.appends() - before - (nanocode_turnlog::sim::appends_ahead() - ahead);
             let expected = turn.kind.rows(turn.buffered) + if turn.buffered { floor } else { 0 };
             let index = turn.kind as usize;
             self.stats.clean[index] += 1;

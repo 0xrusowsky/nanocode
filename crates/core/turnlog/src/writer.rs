@@ -3023,6 +3023,7 @@ async fn write_ahead(
         }
         assert!(end > start, "an append written ahead carries a row");
         crate::sim::appended(bytes);
+        crate::sim::appended_ahead();
         host.append(scope, &rows[start..end]).await?;
         start = end;
     }
