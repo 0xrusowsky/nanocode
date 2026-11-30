@@ -519,11 +519,11 @@ impl PgConnection {
                 Ok(None) => {}
                 Err(error) => return Err(self.broken(error)),
             }
-            match self.stream.read_buf(self.inbox.room()).await {
+            match self.stream.read(self.inbox.room()).await {
                 Ok(0) => {
                     return Err(self.broken(PgError::Io(std::io::ErrorKind::UnexpectedEof.into())));
                 }
-                Ok(_) => {}
+                Ok(read) => self.inbox.filled(read),
                 Err(error) => return Err(self.broken(error.into())),
             }
         }

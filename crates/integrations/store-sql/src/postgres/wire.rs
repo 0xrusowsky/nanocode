@@ -197,18 +197,20 @@ pub(super) fn terminate(out: &mut Vec<u8>) {
 pub(super) struct Inbox {
     bytes: Vec<u8>,
     start: usize,
+    end: usize,
 }
 
 impl Inbox {
     pub(super) fn new() -> Self {
         Self {
-            bytes: Vec::with_capacity(READ_BUFFER_BYTES),
+            bytes: vec![0; READ_BUFFER_BYTES],
             start: 0,
+            end: 0,
         }
     }
 
     pub(super) fn next(&mut self) -> Result<Option<(u8, Range<usize>)>, PgError> {
-        let available = &self.bytes[self.start..];
+        let available = &self.bytes[self.start..self.end];
         let Some(header) = available.get(..HEADER_BYTES) else {
             return Ok(None);
         };
@@ -236,15 +238,27 @@ impl Inbox {
         Body(&self.bytes[range])
     }
 
-    pub(super) fn room(&mut self) -> &mut Vec<u8> {
+    pub(super) fn room(&mut self) -> &mut [u8] {
         if self.start > 0 {
-            self.bytes.drain(..self.start);
+            self.bytes.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
             self.start = 0;
         }
-        if self.bytes.capacity() == self.bytes.len() {
-            self.bytes.reserve(READ_BUFFER_BYTES);
+        if self.end == self.bytes.len() {
+            let message = self
+                .bytes
+                .get(1..HEADER_BYTES)
+                .map(|length| i32::from_be_bytes(length.try_into().expect("four length bytes")))
+                .and_then(|declared| usize::try_from(declared).ok())
+                .map_or(0, |declared| declared + 1);
+            self.bytes
+                .resize(message.max(self.end + READ_BUFFER_BYTES), 0);
         }
-        &mut self.bytes
+        &mut self.bytes[self.end..]
+    }
+
+    pub(super) const fn filled(&mut self, read: usize) {
+        self.end += read;
     }
 }
 

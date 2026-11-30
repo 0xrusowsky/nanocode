@@ -92,6 +92,15 @@ impl Stream {
         }
     }
 
+    pub(super) async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buffer).await,
+            Self::Tls(stream) => stream.read(buffer).await,
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buffer).await,
+        }
+    }
+
     pub(super) async fn read_buf(&mut self, buffer: &mut Vec<u8>) -> io::Result<usize> {
         match self {
             Self::Tcp(stream) => stream.read_buf(buffer).await,
