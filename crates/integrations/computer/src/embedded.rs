@@ -5,7 +5,7 @@ use crate::{
     tool::STOPPED,
     worker::Worker,
 };
-use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use nanocode_io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use nanocode_mcp::RpcError;
 use serde_json::{Map, Value, json};
 use std::{
@@ -42,6 +42,42 @@ pub fn request_permissions() -> Permissions {
     }
 }
 
+pub async fn app_permissions(app: &std::path::Path, request: bool) -> Result<Permissions, String> {
+    let client =
+        crate::driver::McpClient::app(app, "nanocode-cua-driver", env!("CARGO_PKG_VERSION"))
+            .await?;
+    let granted = client
+        .request("nanocode/permissions", json!({"request": request}))
+        .await
+        .map_err(|error| error.to_string())?;
+    let flag = |name: &str| {
+        granted[name]
+            .as_bool()
+            .ok_or_else(|| format!("{} answered no {name} permission: {granted}", app.display()))
+    };
+    Ok(Permissions {
+        accessibility: flag("accessibility")?,
+        screen_recording: flag("screen_recording")?,
+    })
+}
+
+pub async fn relay(app: &std::path::Path) -> Result<(), String> {
+    let (mut reader, mut writer) = crate::bundle::launch(app).await?.into_split();
+    let mut stdin = nanocode_executor::fs::stdin();
+    let mut stdout = nanocode_executor::fs::stdout();
+    let (sent, received) = nanocode_sync::join!(
+        async {
+            let sent = nanocode_io::copy(&mut stdin, &mut writer).await;
+            let _ = writer.shutdown().await;
+            sent
+        },
+        nanocode_io::copy(&mut reader, &mut stdout)
+    );
+    sent.and(received)
+        .map(|_| ())
+        .map_err(|error| format!("relay to {} stopped: {error}", app.display()))
+}
+
 struct Shim {
     engine: Engine<Ax>,
     epochs: HashMap<i64, u64>,
@@ -55,8 +91,12 @@ pub struct Server {
 
 impl Server {
     pub async fn start(_label: &str) -> Result<Self, String> {
+        Self::hosted(Native::default())
+    }
+
+    fn hosted(native: Native) -> Result<Self, String> {
         let shim = Shim {
-            engine: Native::default().pointer(true).engine(Ax::shown()),
+            engine: native.pointer(true).engine(Ax::shown()),
             epochs: HashMap::new(),
             epoch: 0,
         };
@@ -82,6 +122,16 @@ impl Server {
                 "serverInfo": {"name": "nanocode-cua-driver", "version": env!("CARGO_PKG_VERSION")},
             })),
             (Some("ping"), Some(_)) => Ok(json!({})),
+            (Some("nanocode/permissions"), Some(_)) => {
+                let granted = if message["params"]["request"] == true {
+                    request_permissions()
+                } else {
+                    permissions()
+                };
+                Ok(
+                    json!({"accessibility": granted.accessibility, "screen_recording": granted.screen_recording}),
+                )
+            }
             (Some("tools/list"), Some(_)) => Ok(self.tools.clone()),
             (Some("tools/call"), Some(_)) => self
                 .call_tool(
@@ -159,7 +209,7 @@ impl Shim {
         match name {
             "list_apps" => Ok(self.list_apps()),
             "launch_app" => self.launch(args),
-            "list_windows" => Ok(self.windows(args)),
+            "list_windows" => self.windows(args),
             "get_window_state" => self.window_state(args),
             "clipboard_read" => clipboard_read(),
             "clipboard_write" => clipboard_write(args),
@@ -228,25 +278,36 @@ impl Shim {
         ))
     }
 
-    fn windows(&mut self, args: &Value) -> Value {
+    fn windows(&mut self, args: &Value) -> Result<Value, String> {
+        self.engine.ready()?;
         let wanted = args["pid"].as_i64();
-        let windows: Vec<Value> = self
+        let apps: Vec<App> = self
             .engine
             .backend()
             .apps()
             .into_iter()
             .filter(|app| wanted.map_or(app.windows, |pid| app.pid == pid))
-            .filter_map(|app| {
-                let window = macos::window(app.pid)?;
-                Some(json!({
-                    "window_id": macos::window_id(&window)?,
+            .collect();
+        let mut windows = Vec::new();
+        let mut unreadable = Vec::new();
+        for app in apps {
+            match macos::window(app.pid)
+                .and_then(|window| Some((macos::window_id(&window)?, window)))
+            {
+                Some((id, window)) => windows.push(json!({
+                    "window_id": id,
                     "pid": app.pid,
                     "app_name": app.name,
                     "title": macos::title(&window).unwrap_or_default(),
                     "is_on_screen": app.windows,
-                }))
-            })
-            .collect();
+                })),
+                None => unreadable.push(json!({
+                    "pid": app.pid,
+                    "app_name": app.name,
+                    "reason": self.engine.backend().unreadable(app.pid, &app.name),
+                })),
+            }
+        }
         let text = windows
             .iter()
             .map(|window| {
@@ -255,9 +316,20 @@ impl Shim {
                     window["window_id"], window["app_name"], window["pid"], window["title"]
                 )
             })
+            .chain(unreadable.iter().map(|app| {
+                format!(
+                    "unreadable {} (pid {}): {}",
+                    app["app_name"],
+                    app["pid"],
+                    app["reason"].as_str().unwrap_or_default()
+                )
+            }))
             .collect::<Vec<_>>()
             .join("\n");
-        done(text, json!({"windows": windows}))
+        Ok(done(
+            text,
+            json!({"windows": windows, "unreadable": unreadable}),
+        ))
     }
 
     fn snapshot(&mut self, pid: i64, change: Change) -> String {
@@ -642,9 +714,29 @@ fn tools() -> Value {
 }
 
 pub async fn serve_stdio() -> Result<(), String> {
-    let server = Server::start("mcp").await?;
-    let mut reader = BufReader::new(nanocode_executor::fs::stdin());
-    let mut writer = nanocode_executor::fs::stdout();
+    serve(
+        Native::default(),
+        nanocode_executor::fs::stdin(),
+        nanocode_executor::fs::stdout(),
+    )
+    .await
+}
+
+pub async fn serve_socket(path: &std::path::Path) -> Result<(), String> {
+    let stream = nanocode_executor::UnixStream::connect(path)
+        .await
+        .map_err(|error| format!("cannot connect to {}: {error}", path.display()))?;
+    let (reader, writer) = stream.into_split();
+    serve(Native::default().host(crate::bundle::NAME), reader, writer).await
+}
+
+async fn serve(
+    native: Native,
+    reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+) -> Result<(), String> {
+    let server = Server::hosted(native)?;
+    let mut reader = BufReader::new(reader);
     let mut line = String::new();
     loop {
         line.clear();

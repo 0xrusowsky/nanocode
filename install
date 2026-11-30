@@ -43,6 +43,17 @@ fetch() {
   mv "$tmp/$2" "$bin/$2"
   echo "${1%%  *}" > "$bin/.$3.sha256"
 }
+app() {
+  name="${1#*  }"
+  if ! curl -fsSL "$release/$name" -o "$tmp/app.zip"; then echo "nanocode: downloading $name failed" >&2; return 1; fi
+  if [ "$(digest "$tmp/app.zip")" != "${1%%  *}" ]; then echo "nanocode: checksum mismatch for $name" >&2; return 1; fi
+  mkdir "$tmp/nanocode-cua.app"
+  unzip -q "$tmp/app.zip" -d "$tmp/nanocode-cua.app"
+  rm -rf "$bin/nanocode-cua.app"
+  mv "$tmp/nanocode-cua.app" "$bin/nanocode-cua.app"
+  echo "${1%%  *}" > "$bin/.nanocode-cua-app.sha256"
+  echo "nanocode: run nc cua install to set up Nanocode Computer Use" >&2
+}
 pids=
 get() {
   if [ -z "$1" ] || current "$2" "$3" "${1%%  *}"; then return 0; fi
@@ -60,6 +71,7 @@ if [ -z "$line" ]; then echo "nanocode: the release has no build for $target" >&
 frontline="$(asset "nanocode-front-$target" gz)"
 onlyline="$(asset "nanocode-exec-$target" "$packed")"
 driverline="$(asset "nanocode-cua-driver-$target" gz)"
+appline="$(asset "nanocode-cua-app-$target" zip)"
 agent=nanocode
 if [ -n "$frontline" ]; then agent=nanocode-agent; fi
 mkdir -p "$bin"
@@ -69,6 +81,10 @@ get "$line" "$agent" "$agent"
 get "$frontline" nanocode nanocode-front
 get "$onlyline" nanocode-exec nanocode-exec
 get "$driverline" nanocode-cua-driver nanocode-cua-driver
+if [ -n "$appline" ] && ! { [ -d "$bin/nanocode-cua.app" ] && [ "$(cat "$bin/.nanocode-cua-app.sha256" 2>/dev/null)" = "${appline%%  *}" ]; }; then
+  app "$appline" &
+  pids="$pids $!"
+fi
 status=0
 for pid in $pids; do wait "$pid" || status=1; done
 [ $status = 0 ] || exit 1

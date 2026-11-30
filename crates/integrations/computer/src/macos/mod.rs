@@ -6,7 +6,7 @@ use crate::{
 };
 use ax::{
     AX_ACTION_UNSUPPORTED, AX_API_DISABLED, AX_ATTRIBUTE_UNSUPPORTED, AX_CANNOT_COMPLETE,
-    AX_INVALID, AX_NOT_IMPLEMENTED, AX_SUCCESS, AXError, Element,
+    AX_INVALID, AX_NO_VALUE, AX_NOT_IMPLEMENTED, AX_SUCCESS, AXError, Element,
 };
 use nanocode_sys::core_foundation::Object;
 use std::{
@@ -55,9 +55,27 @@ impl Ax {
         }
     }
 
+    pub(crate) fn unreadable(&self, pid: i64, app: &str) -> String {
+        let refused = Element::application(pid as i32).map(|ax| ax.status("AXRole"));
+        match refused {
+            Some(AX_API_DISABLED) => format!(
+                "{} is not allowed to control {app} (System Settings › Privacy & Security › System & App Protection Override › {} › Choose Apps), so nothing ran. Ask the user to allow it, or use another app.",
+                self.host, self.host
+            ),
+            Some(AX_CANNOT_COMPLETE) => {
+                format!("{app} did not answer in time, so nothing was read. Try again.")
+            }
+            Some(AX_SUCCESS | AX_NO_VALUE) => format!("{app} has no window to read."),
+            Some(other) => {
+                format!("{app} refused to be read (accessibility error {other}), so nothing ran.")
+            }
+            None => format!("{app} could not be reached, so nothing ran."),
+        }
+    }
+
     fn no_permission(&self) -> String {
         format!(
-            "Computer use needs Accessibility permission for {} (System Settings › Privacy & Security › Accessibility), so nothing ran. Ask the user to grant it, or continue without it.",
+            "Computer use needs permission to control other apps for {} (System Settings › Privacy & Security › Accessibility, or System & App Protection Override on macOS 27 and later), so nothing ran. Ask the user to grant it and restart that app, or continue without it.",
             self.host
         )
     }
@@ -180,6 +198,9 @@ impl Backend for Ax {
         let ax = Element::application(app.pid as i32)
             .ok_or_else(|| format!("{} could not be reached, so nothing ran.", app.name))?;
         let window = window_of(&ax);
+        if window.is_none() && !matches!(ax.status("AXRole"), AX_SUCCESS) {
+            return Err(self.unreadable(app.pid, &app.name));
+        }
         let focused = ax.element("AXFocusedUIElement");
         let mut budget = Budget {
             nodes: 0,

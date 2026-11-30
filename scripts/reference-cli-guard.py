@@ -105,6 +105,7 @@ def verify(root, attestations=False, core=CORE):
                 required.add(python[0])
                 if lane.startswith('darwin-'):
                     required.add('nanocode-cua-driver-' + triple + '.' + short + '.gz')
+                    required.add('nanocode-cua-app-' + triple + '.' + short + '.zip')
                 optional = {'nanocode-exec-' + triple + '.' + short + ext for ext in ('.gz', '.xz')} | {'nanocode-front-' + triple + '.' + short + '.gz'} if lane.startswith('linux-') else set()
                 require(required <= names and names <= required | optional, lane + ': missing/unexpected assets or revision')
                 required_inputs = {(stem + '.xz', None), (python[0], None)}
@@ -117,7 +118,15 @@ def verify(root, attestations=False, core=CORE):
                 path = assets_dir / asset
                 require(path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(base.resolve()), 'missing, symlink or escaped artifact: ' + str(path))
                 require(filehash(path) == digest, 'archive checksum mismatch: ' + asset)
-                if asset.endswith('.zip'):
+                if asset.startswith('nanocode-cua-app-'):
+                    with zipfile.ZipFile(path) as archive:
+                        members = archive.infolist()
+                        require({m.filename for m in members} == {'Contents/Info.plist', 'Contents/MacOS/nanocode-cua-driver', 'Contents/_CodeSignature/CodeResources', 'Contents/CodeResources'} and len(members) == 4, asset + ': members must be the signed, stapled app bundle')
+                        for member in members:
+                            require(not member.is_dir() and (member.external_attr >> 16) & 0xf000 == 0x8000, asset + ': app members must be regular files')
+                        architecture(archive.read('Contents/MacOS/nanocode-cua-driver'), lane, asset + ':Contents/MacOS/nanocode-cua-driver')
+                    binary_hashes.add(filehash(path))
+                elif asset.endswith('.zip'):
                     with zipfile.ZipFile(path) as archive:
                         members = archive.infolist()
                         require(len(members) == 2 and {m.filename for m in members} == {'nanocode.exe', 'nanocode-python.exe'}, 'ZIP members must be exactly nanocode.exe,nanocode-python.exe')

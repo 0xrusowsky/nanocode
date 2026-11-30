@@ -75,6 +75,46 @@ cli() {
     save "$nkey" "$work/nanocode$exe"
   fi
 }
+cua_app() {
+  driver=$1
+  zip=$2
+  team="${NANOCODE_APPLE_TEAM_ID:?release-cli.sh: set NANOCODE_APPLE_TEAM_ID to the Apple team that signs the computer use app}"
+  "$driver" requirement > /dev/null
+  identity="$(security find-identity -v -p codesigning | awk -v team="($team)\"" 'index($0, "\"Developer ID Application: ") && index($0, team) { print $2 }')"
+  if [ "$(printf '%s\n' "$identity" | grep -c .)" != 1 ]; then
+    echo "release-cli.sh: the keychain needs exactly one Developer ID Application identity for team $team to sign the computer use app" >&2
+    exit 1
+  fi
+  app="$work/nanocode-cua.app"
+  rm -rf "$app" "$work/notarize.zip"
+  "$driver" write-app "$app" "$driver"
+  codesign --force --options runtime --timestamp --sign "$identity" --identifier xyz.nanocode.cua "$app"
+  ditto -c -k --keepParent "$app" "$work/notarize.zip"
+  if [ -n "${NANOCODE_NOTARY_KEY:-}" ]; then
+    set -- --key "$NANOCODE_NOTARY_KEY" --key-id "$NANOCODE_NOTARY_KEY_ID" --issuer "$NANOCODE_NOTARY_ISSUER"
+  else
+    set -- --keychain-profile nanocode-notary
+  fi
+  xcrun notarytool submit "$work/notarize.zip" "$@" --wait --output-format json > "$work/notarize.json"
+  python3 -c 'import json, sys; answer = json.load(open(sys.argv[1])); sys.exit(0 if answer.get("status") == "Accepted" else "release-cli.sh: notarizing the computer use app ended " + str(answer.get("status")) + "; xcrun notarytool log " + str(answer.get("id")) + " says why")' "$work/notarize.json"
+  xcrun stapler staple "$app" >&2
+  "$driver" verify-app "$app"
+  spctl --assess --type execute "$app"
+  python3 - "$app" "$zip" <<'EOF'
+import os, sys, zipfile
+app, out = sys.argv[1:]
+with zipfile.ZipFile(out, 'x') as archive:
+    for folder, folders, names in sorted(os.walk(app)):
+        folders.sort()
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            entry = zipfile.ZipInfo(os.path.relpath(path, app), (1980, 1, 1, 0, 0, 0))
+            entry.external_attr = (os.lstat(path).st_mode & 0xffff) << 16
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            with open(path, 'rb') as stream:
+                archive.writestr(entry, stream.read(), compresslevel=9)
+EOF
+}
 lane() {
   name=$1
   dest="$out/lanes/$name"
@@ -89,12 +129,13 @@ lane() {
       cp "$work/nanocode" "$dest/nanocode-$triple"
       hash="$(digest "$python")"
       cp "$python" "$dest/nanocode-python-$hash"
-      ckey="$(key nanocode-cua-driver "$triple")"
+      ckey="$(key nanocode-cua-driver "$triple" "team ${NANOCODE_APPLE_TEAM_ID:-}")"
       if ! restore "$ckey" "$dest/nanocode-cua-driver-$triple"; then
         built="$(scripts/build-cli.sh nanocode-cua-driver nanocode-cua-driver "$triple")"
         cp "$built" "$dest/nanocode-cua-driver-$triple"
         save "$ckey" "$dest/nanocode-cua-driver-$triple"
       fi
+      cua_app "$dest/nanocode-cua-driver-$triple" "$dest/nanocode-cua-app-$triple.zip"
       printf '%s %s\n' "$pkey" "nanocode-python-$hash" "$nkey" "nanocode-$triple" "$ckey" "nanocode-cua-driver-$triple" > "$dest/.keys"
       ;;
     linux-arm64 | linux-amd64)
@@ -199,6 +240,7 @@ pack_lane() {
     case $base in
       nanocode-python-*) xz -9e -c "$file" > "$dist/$base.xz" & pids="$pids $!" ;;
       nanocode-cua-driver-* | nanocode-front-*) gzip -9 -c "$file" > "$dist/$base.$short.gz" & pids="$pids $!" ;;
+      nanocode-cua-app-*.zip) cp "$file" "$dist/${base%.zip}.$short.zip" ;;
       *)
         gzip -9 -c "$file" > "$dist/$base.$short.gz" & pids="$pids $!"
         xz -9e -c "$file" > "$dist/$base.$short.xz" & pids="$pids $!"

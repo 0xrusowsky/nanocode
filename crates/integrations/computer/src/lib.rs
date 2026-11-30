@@ -1,6 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
 
 mod backend;
+#[cfg(target_os = "macos")]
+pub mod bundle;
 pub mod driver;
 #[cfg(target_os = "macos")]
 pub mod embedded;
@@ -14,9 +16,9 @@ mod mcp;
 mod policy;
 mod state;
 mod tool;
-mod worker;
 #[cfg(target_os = "windows")]
 mod windows;
+mod worker;
 
 pub use backend::{App, Backend, Button, Capabilities, Direction, Pointer, Press, Read, Target};
 pub use engine::{Desktop, Engine, Step, find};
