@@ -37,6 +37,9 @@ const OBSERVER_SPINS_MAX: u64 = 100_000;
 const OVERLAP_CALLS_MAX: u64 = 8;
 const OVERLAP_TICKS: u64 = 8;
 const OVERLAP_TICK_NS: u64 = 1_000_000;
+const IDLE_SESSIONS: Range<u64> = 1..9;
+const CATALOG_TOOLS: Range<u64> = 1..400;
+const CATALOG_FIELDS: Range<u64> = 1..12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellCallsMutation {
@@ -49,10 +52,12 @@ pub enum CellCallsMutation {
     NestedEndsFirst,
     NestedStartsFirst,
     ImageNotInflated,
+    FinishedKeepsCell,
+    TurnKeepsCatalog,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -62,6 +67,8 @@ impl CellCallsMutation {
         Self::NestedEndsFirst,
         Self::NestedStartsFirst,
         Self::ImageNotInflated,
+        Self::FinishedKeepsCell,
+        Self::TurnKeepsCatalog,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -81,6 +88,8 @@ impl CellCallsMutation {
             Self::NestedEndsFirst => "nested_ends_first",
             Self::NestedStartsFirst => "nested_starts_first",
             Self::ImageNotInflated => "image_not_inflated",
+            Self::FinishedKeepsCell => "finished_keeps_cell",
+            Self::TurnKeepsCatalog => "turn_keeps_catalog",
         }
     }
 
@@ -279,6 +288,8 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::ObserverSaveHeld => CodeModeMutation::ObserverSaveHeld,
         CellCallsMutation::NestedEndsFirst => CodeModeMutation::NestedEndsFirst,
         CellCallsMutation::NestedStartsFirst => CodeModeMutation::NestedStartsFirst,
+        CellCallsMutation::FinishedKeepsCell => CodeModeMutation::FinishedKeepsCell,
+        CellCallsMutation::TurnKeepsCatalog => CodeModeMutation::TurnKeepsCatalog,
         _ => CodeModeMutation::None,
     }
 }
@@ -399,6 +410,131 @@ fn observer_save(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resul
             "observer_unheld: a wait was refused as busy because a wait that had passed its yield kept the cell's observer claim while its journal save was stalled"
                 .to_owned(),
         );
+    }
+    Ok(())
+}
+
+struct Forgets(Arc<AtomicU64>);
+
+impl CellJournalSink for Forgets {
+    fn save(&self, _update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn forget(&self, _session_id: &str, _cell_id: u64) -> HostFuture<'static, ()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+struct Catalog(Arc<[Value]>);
+
+impl CodeModeToolset for Catalog {
+    fn nested_tool_metadata(&self) -> Vec<Value> {
+        self.0.to_vec()
+    }
+
+    fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
+        Arc::clone(&self.0)
+    }
+
+    fn execute_nested<'a>(
+        &'a self,
+        name: &'a str,
+        _input: Value,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        panic!("the idle catalog check's cell calls no tool, yet it called {name}")
+    }
+}
+
+fn catalog(rng: &mut Rng, seed: u64, session: u64) -> Arc<[Value]> {
+    let tools = rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end);
+    (0..tools)
+        .map(|tool| {
+            let name = format!("seed{seed}_s{session}_t{tool}");
+            let properties = (0..rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end))
+                .map(|field| (format!("f{field}"), json!({ "type": "string" })))
+                .collect::<serde_json::Map<_, _>>();
+            json!({
+                "kind": "function",
+                "name": name,
+                "tool_name": name,
+                "input_schema": { "type": "object", "properties": properties },
+            })
+        })
+        .collect()
+}
+
+fn idle_catalog(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+    mutate_code_mode(code_mode_mutation(mutation));
+    let mut rng = Rng::derive(seed, "cell_calls_idle_catalog");
+    let forgets = Arc::new(AtomicU64::new(0));
+    let mut runtime = CodeModeRuntime::new_with_turn(Arc::new(AtomicU64::new(1)));
+    runtime.set_journals(CellJournals::with_sink(Arc::new(Forgets(Arc::clone(
+        &forgets,
+    )))));
+    let control = runtime.control();
+    let mut spawned = Vec::new();
+    let sessions = rng.range(IDLE_SESSIONS.start, IDLE_SESSIONS.end);
+    let mut catalogs = Vec::new();
+    for index in 0..sessions {
+        let session = format!("cell-idle-{seed}-{index}");
+        let metadata = catalog(&mut rng, seed, index);
+        catalogs.push((Arc::downgrade(&metadata), metadata.len()));
+        let exec = runtime.execute(
+            "text('idle')",
+            Arc::new(Catalog(metadata)),
+            cell_context(&session, &format!("{session}-exec")),
+        );
+        let mut exec = std::pin::pin!(exec);
+        let execution = spin(&mut exec, &mut spawned, clock)
+            .ok_or_else(|| format!("idle_catalog: session {index}'s exec never finished"))?;
+        if !execution.success || execution.cell.as_ref().is_some_and(|cell| cell.running) {
+            return Err(format!(
+                "idle_catalog: session {index}'s cell did not finish (success {}, running {:?})",
+                execution.success,
+                execution.cell.map(|cell| cell.running)
+            ));
+        }
+    }
+    let kept = |catalogs: &[(std::sync::Weak<[Value]>, usize)]| {
+        catalogs
+            .iter()
+            .filter(|(catalog, _)| catalog.strong_count() > 0)
+            .map(|(_, tools)| *tools)
+            .collect::<Vec<_>>()
+    };
+    let (earlier, latest) = catalogs.split_at(catalogs.len() - 1);
+    let finished = kept(earlier);
+    if !finished.is_empty() {
+        return Err(format!(
+            "finished_cell_catalog: {} of {sessions} idle sessions keep their finished cell's tool catalog ({finished:?} tools)",
+            finished.len()
+        ));
+    }
+    if kept(latest).is_empty() {
+        return Err(
+            "idle_catalog: the runtime dropped the catalog of the turn's latest cell".to_owned(),
+        );
+    }
+    control.begin_turn();
+    let turned = kept(&catalogs);
+    if !turned.is_empty() {
+        return Err(format!(
+            "turn_catalog: the runtime keeps a {turned:?}-tool catalog after the next turn began"
+        ));
+    }
+    let mut forgotten = std::pin::pin!(async {
+        while forgets.load(Ordering::SeqCst) < sessions {
+            nanocode_platform::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    if spin(&mut forgotten, &mut spawned, clock).is_none() {
+        return Err(format!(
+            "finished_cell_forgotten: the next turn forgot {} of {sessions} finished cells' journals",
+            forgets.load(Ordering::SeqCst)
+        ));
     }
     Ok(())
 }
@@ -546,6 +682,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         crate::host::entered(seed, &clock, || observer_save(seed, mutation, &clock))
     };
     let overlapped = nested_concurrency(seed, mutation);
+    let idle = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || idle_catalog(seed, mutation, &clock))
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -554,6 +694,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| admitted)
         .and_then(|()| observed)
         .and_then(|()| overlapped)
+        .and_then(|()| idle)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| {
             host.start_cell(

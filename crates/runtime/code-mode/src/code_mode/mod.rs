@@ -189,7 +189,7 @@ pub struct CodeModeRuntime {
     journals: Option<CellJournals>,
     limits: Limits,
     yields: Yields,
-    catalog: Atom<Option<Arc<NestedCatalog>>>,
+    catalog: Arc<Atom<Option<Arc<NestedCatalog>>>>,
 }
 
 struct NestedCatalog {
@@ -210,6 +210,7 @@ pub struct CodeModeControl {
     preempt_consumed: Arc<AtomicU64>,
     cells: Arc<Atom<CellRegistry>>,
     host: Arc<Slot<EmbeddedHost>>,
+    catalog: Arc<Atom<Option<Arc<NestedCatalog>>>>,
 }
 
 struct EmbeddedHost {
@@ -628,7 +629,7 @@ impl CodeModeRuntime {
                 guard: None,
             },
             yields: Yields::default(),
-            catalog: Atom::new(None),
+            catalog: Arc::default(),
         }
     }
 
@@ -986,6 +987,7 @@ impl CodeModeRuntime {
             preempt_consumed: Arc::clone(&self.preempt_consumed),
             cells: Arc::clone(&self.cells),
             host: Arc::clone(&self.host),
+            catalog: Arc::clone(&self.catalog),
         }
     }
 
@@ -1464,6 +1466,9 @@ impl CodeModeControl {
     }
 
     pub fn begin_turn(&self) {
+        if !crate::sim::mutated(crate::sim::Mutation::TurnKeepsCatalog) {
+            self.catalog.set(None);
+        }
         let finished = self
             .cells
             .update(|registry| std::mem::take(&mut registry.finished));

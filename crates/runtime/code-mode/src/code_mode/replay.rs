@@ -304,7 +304,7 @@ struct Journals {
     held: Atom<Set<String>>,
     restored: Atom<HashMap<String, Arc<Restored>>>,
     pending: Atom<HashMap<String, RestoreGate>>,
-    finished: Atom<Vec<Arc<CellRecord>>>,
+    finished: Atom<Vec<RetiredCell>>,
     dormant: Atom<Vec<(Arc<CellJournal>, Arc<Restored>)>>,
     loaded: Atom<Set<String>>,
     preempted: Atom<Set<String>>,
@@ -318,6 +318,30 @@ pub(super) struct Persistence {
     saving: OnceCell<SavingJobs>,
     saving_stored: Arc<OnceCell<StoredJobs>>,
     queued: Inbox<Arc<JournaledCall>>,
+}
+
+#[derive(Clone)]
+struct RetiredCell {
+    session_id: String,
+    cell_id: u64,
+    sink: Arc<dyn CellJournalSink>,
+    saving: Option<SavingJobs>,
+}
+
+impl RetiredCell {
+    async fn forget_now(&self) {
+        if let Some(jobs) = &self.saving {
+            let (reply, stopped) = oneshot::channel();
+            let stopped = match jobs.send((SavingJob::Stop, Some(reply))) {
+                Ok(()) => stopped.await.is_ok(),
+                Err(_) => false,
+            };
+            if !stopped {
+                unsaved(self.cell_id, &SAVING_STOPPED);
+            }
+        }
+        self.sink.forget(&self.session_id, self.cell_id).await;
+    }
 }
 
 const SAVING_STOPPED: &str = "the journal's saving task stopped";
@@ -517,12 +541,21 @@ impl CellJournals {
 
     pub(super) async fn finished(&self, record: &Arc<CellRecord>) {
         record.update(|status| status.life = CellLife::Retired);
-        if record.persistence.is_none() {
+        let Some(persistence) = &record.persistence else {
             return;
+        };
+        let retired = RetiredCell {
+            session_id: record.session_id.clone(),
+            cell_id: record.cell_id,
+            sink: Arc::clone(&persistence.sink),
+            saving: persistence.saving.get().cloned(),
+        };
+        if crate::sim::mutated(crate::sim::Mutation::FinishedKeepsCell) {
+            std::mem::forget(Arc::clone(record));
         }
         self.0
             .finished
-            .update(|finished| finished.push(Arc::clone(record)));
+            .update(|finished| finished.push(retired.clone()));
         record.mark_finished().await;
     }
 
@@ -1069,6 +1102,15 @@ impl ReplayPlan {
     }
 }
 
+fn unsaved(cell_id: u64, error: &dyn std::fmt::Display) {
+    nanocode_trace::warn!(
+        target: "nanocode_code_mode",
+        cell_id,
+        %error,
+        "a Code Mode cell journal could not be saved, so the cell cannot be resumed after a restart"
+    );
+}
+
 pub(super) fn wall_ms() -> u64 {
     nanocode_platform::system_time()
         .duration_since(nanocode_platform::UNIX_EPOCH)
@@ -1165,12 +1207,7 @@ impl CellRecord {
     }
 
     fn unsaved(&self, error: &dyn std::fmt::Display) {
-        nanocode_trace::warn!(
-            target: "nanocode_code_mode",
-            cell_id = self.cell_id,
-            %error,
-            "a Code Mode cell journal could not be saved, so the cell cannot be resumed after a restart"
-        );
+        unsaved(self.cell_id, error);
     }
 
     async fn save(&self, saving: &mut Saving, started: &[(u64, u8)]) {
@@ -1419,19 +1456,6 @@ impl CellRecord {
             self.unfinished(&error);
         }
         *saving = Saving::Stopped;
-    }
-
-    async fn forget_now(&self) {
-        let Some(persistence) = &self.persistence else {
-            return;
-        };
-        if let Err(error) = persistence.stop().await {
-            self.unsaved(&error);
-        }
-        persistence
-            .sink
-            .forget(&self.session_id, self.cell_id)
-            .await;
     }
 
     pub(super) fn forget(self: &Arc<Self>) {
