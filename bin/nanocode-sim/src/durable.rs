@@ -59,10 +59,12 @@ pub enum DurableMutation {
     TailRewritten,
     LoadSkipsTail,
     FoldDropsTail,
+    FoldSkipsBound,
+    FoldEverySweep,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -81,6 +83,8 @@ impl DurableMutation {
         Self::TailRewritten,
         Self::LoadSkipsTail,
         Self::FoldDropsTail,
+        Self::FoldSkipsBound,
+        Self::FoldEverySweep,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,6 +113,8 @@ impl DurableMutation {
             Self::TailRewritten => "tail_rewritten",
             Self::LoadSkipsTail => "load_skips_tail",
             Self::FoldDropsTail => "fold_drops_tail",
+            Self::FoldSkipsBound => "fold_skips_bound",
+            Self::FoldEverySweep => "fold_every_sweep",
         }
     }
 

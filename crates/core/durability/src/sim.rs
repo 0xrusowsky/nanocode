@@ -22,6 +22,8 @@ pub enum Mutation {
     RowsLoadSkipsTail,
     RowsFoldDropsTail,
     RowsTailUnreleasedDefault,
+    RowsFoldSkipsBound,
+    RowsFoldEverySweep,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -8,8 +8,8 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    OwnerId, OwnerToken, RowStore, Sql, SqlDialect, SqlRow, SqlStatement, StateStore, StoreError,
-    StoreFuture, StoreRecord, Tail,
+    COLD_TAIL_ROWS, OwnerId, OwnerToken, RowStore, Sql, SqlDialect, SqlRow, SqlStatement,
+    StateStore, StoreError, StoreFuture, StoreRecord, Tail,
     sim::{self as durability_sim, Mutation as DurabilityRule},
 };
 use nanocode_sync::{Atom, block_on};
@@ -32,6 +32,11 @@ const FAIL_PPM: u64 = 100_000;
 const RETRIES_MAX: u64 = 64;
 const COLD_CALLS_MAX: u64 = 2;
 const PAGE_SELECT: &str = "INSERT INTO state_pages (id, page, keys, body) SELECT id, ";
+const TAIL_PAGES: u64 = (i64::MAX as u64 >> 1) + 1;
+const LONG_PPM: u64 = 750_000;
+const LONG_EXTRA_MAX: u64 = 96;
+const LONG_COMPACT_PPM: u64 = 20_000;
+const LONG_COLD_PPM: u64 = 4_000;
 
 #[derive(Clone, Default)]
 struct Head {
@@ -61,6 +66,8 @@ struct Effect {
 struct Ledger {
     appended: u64,
     folded: u64,
+    folds: u64,
+    fold_rows: u64,
 }
 
 struct TailHost {
@@ -238,6 +245,10 @@ impl TailHost {
                 })
                 .cloned()
                 .collect();
+            if listed.is_some() && !doomed.is_empty() {
+                ledger.folds += 1;
+                ledger.fold_rows += doomed.len() as u64;
+            }
             for key in doomed {
                 tables.pages.remove(&key);
                 effect.deleted += 1;
@@ -337,7 +348,13 @@ impl TailHost {
                 .collect());
         }
         if sql.starts_with("SELECT CAST(page AS TEXT), CASE WHEN substr(body") {
+            let first = if sql.contains("AND page >= CAST($2") {
+                number(statement, 1)
+            } else {
+                u64::MIN
+            };
             return Ok(pages
+                .filter(|((_, page), _)| *page >= first)
                 .map(|((_, page), (_, body))| row(vec![Some(page.to_string()), Some(body.clone())]))
                 .collect());
         }
@@ -378,6 +395,8 @@ const fn rule(mutation: DurableMutation) -> DurabilityRule {
         DurableMutation::TailRewritten => DurabilityRule::RowsTailRewritten,
         DurableMutation::LoadSkipsTail => DurabilityRule::RowsLoadSkipsTail,
         DurableMutation::FoldDropsTail => DurabilityRule::RowsFoldDropsTail,
+        DurableMutation::FoldSkipsBound => DurabilityRule::RowsFoldSkipsBound,
+        DurableMutation::FoldEverySweep => DurabilityRule::RowsFoldEverySweep,
         _ => DurabilityRule::None,
     }
 }
@@ -425,6 +444,31 @@ fn writer(
     Err("acquiring the tail state stayed busy".to_owned())
 }
 
+fn tail_rows(host: &TailHost) -> usize {
+    host.tables
+        .get()
+        .pages
+        .range((STATE.to_owned(), TAIL_PAGES)..=(STATE.to_owned(), u64::MAX))
+        .count()
+}
+
+fn bounded(host: &TailHost, when: &str) -> Result<(), String> {
+    let rows = tail_rows(host);
+    if rows > COLD_TAIL_ROWS {
+        return Err(format!(
+            "a cold load {when} replays {rows} tail rows, more than {COLD_TAIL_ROWS}"
+        ));
+    }
+    let ledger = *host.ledger.get();
+    if ledger.folds * COLD_TAIL_ROWS as u64 > ledger.fold_rows {
+        return Err(format!(
+            "{} folds {when} took only {} tail rows, where each fold waits for {COLD_TAIL_ROWS}",
+            ledger.folds, ledger.fold_rows
+        ));
+    }
+    Ok(())
+}
+
 fn reads(
     store: &mut RowStore<TailHost>,
     host: &TailHost,
@@ -442,6 +486,9 @@ fn reads(
             Err(StoreError::Busy) => continue,
             Err(error) => return Err(format!("reading every record {when} failed: {error}")),
         };
+        if cold {
+            bounded(host, when)?;
+        }
         if cold && used > COLD_CALLS_MAX {
             return Err(format!(
                 "a cold load of {} records {when} took {used} round trips, not at most {COLD_CALLS_MAX}",
@@ -512,6 +559,7 @@ fn compacted(writer: &mut Writer, host: &TailHost) -> Result<(), String> {
         Ok(_) | Err(StoreError::Busy) => {}
         Err(error) => return Err(format!("compacting the tail state failed: {error}")),
     }
+    bounded(host, "after a compaction")?;
     let ledger = *host.ledger.get();
     if ledger.folded > ledger.appended {
         return Err(format!(
@@ -581,6 +629,28 @@ fn steps(rng: &mut Rng, host: &Arc<TailHost>) -> Result<(), String> {
             let mut cold = store(host, rng, Tail::Column)?;
             reads(&mut cold, host, &model, true, "on a cold load")?;
         }
+    }
+    if rng.chance(LONG_PPM) {
+        writers += 1;
+        current = writer(host, rng, Tail::Rows, writers)?;
+        let appends = COLD_TAIL_ROWS as u64 + rng.range(1, LONG_EXTRA_MAX + 1);
+        for _ in 0..appends {
+            next += 1;
+            let record = StoreRecord {
+                key: format!("key-{next}"),
+                value: next.to_string().into(),
+            };
+            committed(&mut current, host, &mut model, &[record])?;
+            if rng.chance(LONG_COMPACT_PPM) {
+                compacted(&mut current, host)?;
+            }
+            if rng.chance(LONG_COLD_PPM) {
+                let mut cold = store(host, rng, Tail::Column)?;
+                reads(&mut cold, host, &model, true, "on a cold load after many appends")?;
+            }
+        }
+        let mut cold = store(host, rng, Tail::Column)?;
+        reads(&mut cold, host, &model, true, "on a cold load after many appends")?;
     }
     compacted(&mut current, host)?;
     let mut cold = store(host, rng, Tail::Column)?;

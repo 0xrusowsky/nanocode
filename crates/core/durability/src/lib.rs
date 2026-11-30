@@ -21,7 +21,7 @@ pub use fact::{
 pub use fact_log::{Append, FactLog, FactLogs, Opening, Replay, commit_fact, fold_facts};
 pub use kv::{KeyValue, KeyValueStore, Versioned};
 pub use payload::EncodedPayload;
-pub use row::{Examined, PageCodec, RowStore, Tail};
+pub use row::{COLD_TAIL_ROWS, Examined, PageCodec, RowStore, Tail};
 pub use migrated::Migrated;
 pub use sql::{
     Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlRow,

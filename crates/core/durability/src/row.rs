@@ -25,6 +25,8 @@ type Dialects = [&'static str; 2];
 
 const SEAL_BYTES: usize = 16 * 1024;
 
+pub const COLD_TAIL_ROWS: usize = 1_024;
+
 const ROWS: &str = "state_rows";
 const PAGES: &str = "state_pages";
 
@@ -193,6 +195,10 @@ const PAGE: Dialects = [
 const BODIES: Dialects = [
     "SELECT CAST(page AS TEXT), body FROM state_pages WHERE id = ?1 ORDER BY page",
     "SELECT CAST(page AS TEXT), CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text ORDER BY page",
+];
+const TAIL_BODIES: Dialects = [
+    "SELECT CAST(page AS TEXT), body FROM state_pages WHERE id = ?1 AND page >= CAST(?2 AS INTEGER) ORDER BY page",
+    "SELECT CAST(page AS TEXT), CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text AND page >= CAST($2::text AS BIGINT) ORDER BY page",
 ];
 const TAIL_ROW: Dialects = [
     "INSERT INTO state_pages (id, page, keys, body) SELECT id, CAST(?5 AS INTEGER), ?6, ?7 FROM state_rows WHERE id = ?1 AND owner = ?2 AND fence = CAST(?3 AS INTEGER) AND revision = CAST(?4 AS INTEGER)",
@@ -485,6 +491,15 @@ impl Index {
         self.states
             .get(state)
             .map(|held| held.listed.iter().copied().collect())
+    }
+
+    fn tail_rows(&self, state: &str) -> usize {
+        self.states.get(state).map_or(0, |held| {
+            held.listed
+                .iter()
+                .filter(|page| **page >= TAIL_PAGES)
+                .count()
+        })
     }
 
     fn current(&self, state: &str, bytes: usize, pages: u64, revision: u64) -> Option<bool> {
@@ -1486,6 +1501,18 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 self.ensure(write.state_id).await?;
             }
         }
+        if self.tail == Tail::Rows
+            && !self.lent
+            && !crate::sim::mutated(crate::sim::Mutation::RowsFoldSkipsBound)
+        {
+            for write in writes.iter().flatten() {
+                let state = write.state_id.to_owned();
+                let rows = self.index.call(move |index| index.tail_rows(&state)).await;
+                if rows >= COLD_TAIL_ROWS {
+                    self.fold_tail(write.state_id, write.owner).await?;
+                }
+            }
+        }
         let mut fresh = self.fresh(writes).await;
         let (ttl, _) = self.lease_params();
         for (at, write) in writes.iter().enumerate() {
@@ -1892,6 +1919,32 @@ impl<H: Sql + ?Sized> RowStore<H> {
             self.statement(&BODIES, vec![state_id]),
         ];
         let results = self.run(SqlAccess::Read, "row_examine", statements).await?;
+        self.examining(state_id, &results, dead, false)
+    }
+
+    async fn fold_tail(&mut self, state_id: &str, owner: &OwnerToken) -> Result<(), StoreError> {
+        let first = TAIL_PAGES.to_string();
+        let statements = vec![
+            self.statement(&STATE, vec![state_id]),
+            self.statement(&TAIL_BODIES, vec![state_id, &first]),
+        ];
+        let results = self.run(SqlAccess::Read, "row_fold", statements).await?;
+        match self.examining(state_id, &results, &HashSet::new(), true)? {
+            Some(examined) if examined.worth() => {
+                self.compact(&examined, owner).await?;
+            }
+            _ => self.load(state_id).await?,
+        }
+        Ok(())
+    }
+
+    fn examining(
+        &self,
+        state_id: &str,
+        results: &[Vec<SqlRow>],
+        dead: &HashSet<&str>,
+        tail_only: bool,
+    ) -> Result<Option<Examined>, StoreError> {
         let Some(row) = single(&results[0])? else {
             return Ok(None);
         };
@@ -1909,25 +1962,15 @@ impl<H: Sql + ?Sized> RowStore<H> {
         let mut kept = Packer::default();
         let mut folding: Vec<(u64, Vec<(&str, &str)>)> = Vec::new();
         let mut column = Vec::new();
-        let mut tail_bytes = 0;
-        let mut counted = 0_usize;
         for (page, body) in &bodies {
             let records = decode_records(body)?;
-            let size: usize = records
-                .iter()
-                .map(|(key, value)| record_bytes(key, value.len()))
-                .sum();
             match page {
-                Some(page) if *page >= TAIL_PAGES && size < SEAL_BYTES => {
-                    tail_bytes += size;
-                    folding.push((*page, records.clone()));
-                }
-                Some(page) if *page < TAIL_PAGES => counted += 1,
+                Some(page) if *page >= TAIL_PAGES => folding.push((*page, records.clone())),
                 Some(_) => {}
-                None => {
-                    tail_bytes += size;
-                    column.clone_from(&records);
-                }
+                None => column.clone_from(&records),
+            }
+            if tail_only {
+                continue;
             }
             for (key, value) in records {
                 if !seen.insert(key) {
@@ -1943,10 +1986,14 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 kept.push(self, key, value)?;
             }
         }
-        let rewrite = unpacked || (dead_bytes > 0 && dead_bytes >= live_bytes);
+        let rewrite = !tail_only && (unpacked || (dead_bytes > 0 && dead_bytes >= live_bytes));
+        let bound = folding.len() >= COLD_TAIL_ROWS
+            && !crate::sim::mutated(crate::sim::Mutation::RowsFoldSkipsBound);
+        let every =
+            !folding.is_empty() && crate::sim::mutated(crate::sim::Mutation::RowsFoldEverySweep);
         let plan = if rewrite {
             Plan::Rewrite
-        } else if tail_bytes > SEAL_BYTES && folding.len() > counted {
+        } else if bound || every {
             let rows: Vec<u64> = folding.iter().map(|(page, _)| *page).collect();
             if crate::sim::mutated(crate::sim::Mutation::RowsFoldDropsTail) {
                 folding.pop();
