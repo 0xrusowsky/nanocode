@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,4 +91,71 @@ impl Json {
 
 fn write_str(text: &str, out: &mut String) {
     out.push_str(&serde_json::to_string(text).unwrap_or_default());
+}
+
+pub(crate) fn write_text<W: Write>(text: &str, out: &mut W) -> io::Result<()> {
+    serde_json::to_writer(out, text).map_err(io::Error::from)
+}
+
+enum Frame<'a> {
+    Items(std::slice::Iter<'a, Value>),
+    Fields(std::vec::IntoIter<(&'a String, &'a Value)>),
+}
+
+pub(crate) fn write_sorted<W: Write>(value: &Value, out: &mut W) -> io::Result<()> {
+    let mut stack: Vec<(Frame<'_>, bool)> = Vec::new();
+    let mut next = Some(value);
+    loop {
+        if let Some(value) = next.take() {
+            match value {
+                Value::Null => out.write_all(b"null")?,
+                Value::Bool(true) => out.write_all(b"true")?,
+                Value::Bool(false) => out.write_all(b"false")?,
+                Value::Number(number) => write!(out, "{number}")?,
+                Value::String(text) => write_text(text, out)?,
+                Value::Array(items) => {
+                    out.write_all(b"[")?;
+                    stack.push((Frame::Items(items.iter()), true));
+                }
+                Value::Object(map) => {
+                    out.write_all(b"{")?;
+                    let mut fields = map.iter().collect::<Vec<_>>();
+                    fields.sort_by(|left, right| left.0.cmp(right.0));
+                    stack.push((Frame::Fields(fields.into_iter()), true));
+                }
+            }
+        }
+        let Some((frame, first)) = stack.last_mut() else {
+            return Ok(());
+        };
+        let separate = !std::mem::replace(first, false);
+        match frame {
+            Frame::Items(items) => match items.next() {
+                Some(item) => {
+                    if separate {
+                        out.write_all(b", ")?;
+                    }
+                    next = Some(item);
+                }
+                None => {
+                    out.write_all(b"]")?;
+                    stack.pop();
+                }
+            },
+            Frame::Fields(fields) => match fields.next() {
+                Some((key, item)) => {
+                    if separate {
+                        out.write_all(b", ")?;
+                    }
+                    write_text(key, out)?;
+                    out.write_all(b":")?;
+                    next = Some(item);
+                }
+                None => {
+                    out.write_all(b"}")?;
+                    stack.pop();
+                }
+            },
+        }
+    }
 }

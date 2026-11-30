@@ -9,6 +9,7 @@ use nanocode_durability::facts::{
 use nanocode_tool_host::ToolOutput;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
+use std::sync::Arc;
 
 fn policy(error: impl std::fmt::Display) -> NanocodeError {
     NanocodeError::InvalidExecutionPolicy(error.to_string())
@@ -102,14 +103,14 @@ impl Inner {
         facts.read(move |fold| fold.answered(&turn, call)).await
     }
 
-    pub(crate) async fn sync_facts(&self, contents: &[Content]) -> Result<()> {
+    pub(crate) async fn sync_facts(&self, contents: &Arc<Vec<Content>>) -> Result<()> {
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
         if crate::sim::mutated(crate::sim::Mutation::FactSyncSkipped) {
             return Ok(());
         }
-        let sent = contents.to_vec();
+        let sent = Arc::clone(contents);
         let decided_now = facts
             .read(move |fold| decision(fold.contents(), &sent, fold.ready()))
             .await??;

@@ -223,7 +223,7 @@ impl Inner {
             }
             None => None,
         };
-        let body = Request {
+        let request = Request {
             contents: &state.contents,
             extra,
             prefix: &config.prefix,
@@ -235,8 +235,9 @@ impl Inner {
             max_output_tokens,
             execution: state.last_execution.as_deref(),
             labels: !config.client.endpoint().route.is_vertex(),
-        }
-        .encode();
+        };
+        let body = request.body();
+        let facts = request.facts();
         emit(
             events,
             AgentEventKind::ModelCallStarted,
@@ -281,7 +282,7 @@ impl Inner {
         };
         let reply = config
             .client
-            .stream(&profile.model, &body, &mut on_part)
+            .stream_contents(&profile.model, body, &facts, &mut on_part)
             .await;
         let reply = match reply {
             Ok(reply) => reply,
@@ -367,7 +368,7 @@ impl Inner {
         let _ = std::fs::create_dir_all(logs);
         let mut full = String::new();
         let mut compact = String::new();
-        for (index, content) in state.transcript.iter().enumerate() {
+        for (index, content) in state.transcript.iter().flatten().enumerate() {
             let line = content.to_json().encode();
             full.push_str(&line);
             full.push('\n');
@@ -459,8 +460,10 @@ impl Inner {
             summary.trim(),
             self.config.logs.is_some(),
         );
-        state.contents = vec![Content::user(vec![Part::text(text.clone())])];
-        state.transcript.push(Content::user(vec![Part::text(text)]));
+        state.contents = Arc::new(vec![Content::user(vec![Part::text(text.clone())])]);
+        if let Some(transcript) = state.transcript.as_mut() {
+            transcript.push(Content::user(vec![Part::text(text)]));
+        }
         state.step += 1;
         state.prompt_tokens = 0;
         state.streak = 0;

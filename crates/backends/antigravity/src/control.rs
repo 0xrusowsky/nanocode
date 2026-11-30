@@ -818,7 +818,7 @@ impl Inner {
             }
         }
         state.step += 1;
-        match state.contents.last_mut() {
+        match Arc::make_mut(&mut state.contents).last_mut() {
             Some(last)
                 if last.role == "user"
                     && (last
@@ -827,7 +827,9 @@ impl Inner {
                         .all(|part| part.function_response.is_none())
                         || crate::sim::mutated(crate::sim::Mutation::SteerJoinsResponses)) =>
             {
-                state.transcript.push(Content::user(parts.clone()));
+                if let Some(transcript) = state.transcript.as_mut() {
+                    transcript.push(Content::user(parts.clone()));
+                }
                 last.parts.extend(parts);
             }
             _ => state.push(Content::user(parts)),

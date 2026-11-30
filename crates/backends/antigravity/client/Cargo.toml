@@ -10,6 +10,7 @@ publish.workspace = true
 description = "Gemini generateContent wire format, SSE streaming, retries and context caching for the Antigravity backend"
 
 [dependencies]
+nanocode-bytes.workspace = true
 nanocode-digest.workspace = true
 nanocode-google-auth.workspace = true
 nanocode-home.workspace = true

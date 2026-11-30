@@ -74,7 +74,7 @@ pub(crate) struct Progress {
 
 #[derive(Clone, Default)]
 pub struct State {
-    pub(crate) contents: Vec<Content>,
+    pub(crate) contents: Arc<Vec<Content>>,
     pub(crate) step: u64,
     pub(crate) calls: u64,
     pub(crate) streak: u32,
@@ -85,7 +85,7 @@ pub struct State {
     pub(crate) executions: u64,
     pub(crate) operation: Option<String>,
     pub(crate) progress: Progress,
-    pub(crate) transcript: Vec<Content>,
+    pub(crate) transcript: Option<Vec<Content>>,
 }
 
 pub(crate) const OPEN: u8 = 0;
@@ -176,8 +176,10 @@ pub(crate) fn response(call: &FunctionCall, key: &str, body: String) -> Part {
 
 impl State {
     pub(crate) fn push(&mut self, content: Content) {
-        self.transcript.push(content.clone());
-        self.contents.push(content);
+        if let Some(transcript) = self.transcript.as_mut() {
+            transcript.push(content.clone());
+        }
+        Arc::make_mut(&mut self.contents).push(content);
     }
 
     pub(crate) fn settle(&mut self) {
@@ -195,8 +197,7 @@ impl State {
         }
         let contents: Vec<Content> = payload
             .get("contents")
-            .cloned()
-            .map(serde_json::from_value)
+            .map(Vec::<Content>::deserialize)
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
@@ -231,8 +232,8 @@ impl State {
             .unwrap_or(!contents.is_empty());
         Ok(Self {
             settings_sent,
-            transcript: contents.clone(),
-            contents,
+            transcript: None,
+            contents: Arc::new(contents),
             step: number("step"),
             calls: number("calls"),
             streak,
@@ -406,11 +407,15 @@ impl Driver {
         });
         let profile = config.profile.clone();
         let thinking = config.thinking;
+        let fresh = State {
+            transcript: config.logs.is_some().then(Vec::new),
+            ..State::default()
+        };
         Self {
             inner: Arc::new(Inner {
                 config,
-                state: Atom::default(),
-                settled: Atom::default(),
+                state: Atom::new(fresh.clone()),
+                settled: Atom::new(fresh),
                 profile: Atom::new(profile),
                 thinking: Atom::new(thinking),
                 turns: Atom::default(),
@@ -428,6 +433,12 @@ impl Driver {
     pub fn restore_payload(self, payload: &Value) -> Result<Self> {
         let mut state = State::restored(payload)?;
         state.settle();
+        state.transcript = self
+            .inner
+            .config
+            .logs
+            .is_some()
+            .then(|| state.contents.to_vec());
         if let Some(thinking) = payload
             .get("thinking")
             .filter(|thinking| !thinking.is_null())

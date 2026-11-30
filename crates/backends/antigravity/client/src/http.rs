@@ -1,3 +1,4 @@
+use crate::body::ContentsBody;
 use crate::plan::{self, PLAN_LOGIN_COMMAND, PlanAuth};
 use crate::project::{Projects, Saved, Store};
 use crate::sse::SseDecoder;
@@ -6,7 +7,7 @@ use crate::wire::{GenerateResponse, Part, Reply, merge_parts};
 use nanocode_google_auth::GoogleAuth;
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
-use nanocode_http::layer::{Request, Sender};
+use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_sync::StreamExt;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -699,14 +700,20 @@ impl Endpoint {
         }
     }
 
-    fn request_hint(&self, status: u16, body: &str, path: &str, request: &str) -> Option<String> {
+    fn request_hint(&self, status: u16, body: &str, path: &str, hint: Hint<'_>) -> Option<String> {
         let failure = classify(status, body);
         if matches!(self.route, Route::Antigravity { .. } | Route::GoogleAiPlan) {
-            let request = serde_json::from_str::<Value>(request).ok();
-            let model = request
-                .as_ref()
-                .and_then(|value| value.get("model"))
-                .and_then(Value::as_str);
+            let request = match hint {
+                Hint::Request(request) => serde_json::from_str::<Value>(request).ok(),
+                Hint::Model(_) => None,
+            };
+            let model = match hint {
+                Hint::Model(model) => Some(model),
+                Hint::Request(_) => request
+                    .as_ref()
+                    .and_then(|value| value.get("model"))
+                    .and_then(Value::as_str),
+            };
             return self.hint(
                 if status == 401 {
                     Failure::Reauth
@@ -910,7 +917,8 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        body: &str,
+        body: &RequestBody,
+        hint: Hint<'_>,
     ) -> Result<nanocode_http::layer::Response, Attempt> {
         let (headers, token) = self
             .endpoint
@@ -923,7 +931,7 @@ impl Client {
                 method,
                 url: self.url(path),
                 headers,
-                body: body.as_bytes().to_vec().into(),
+                body: body.clone(),
             })
             .await
             .map_err(|error| Attempt::Retry(ClientError::Transport(error.detail().to_owned())))?;
@@ -946,7 +954,6 @@ impl Client {
             }
             _ => false,
         };
-        let body_request = body;
         let body = collect(response.body).await.unwrap_or_default();
         let body = String::from_utf8_lossy(&body).into_owned();
         let failure = classify(status.as_u16(), &body);
@@ -957,7 +964,7 @@ impl Client {
                 && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504));
         let hint = self
             .endpoint
-            .request_hint(status.as_u16(), &body, path, body_request);
+            .request_hint(status.as_u16(), &body, path, hint);
         let error = ClientError::Status {
             status: status.as_u16(),
             body,
@@ -980,13 +987,14 @@ impl Client {
         &self,
         method: Method,
         path: &str,
-        body: &str,
+        body: &RequestBody,
+        hint: Hint<'_>,
     ) -> Result<nanocode_http::layer::Response, ClientError> {
         let mut delay = self.retry.initial;
         let mut attempt = 0;
         let mut disabled = self.service_disabled_backoff().iter();
         loop {
-            match self.send_once(method.clone(), path, body).await {
+            match self.send_once(method.clone(), path, body, hint).await {
                 Ok(response) => return Ok(response),
                 Err(Attempt::Fatal(error)) => match disabled.next() {
                     Some(wait) if error.failure() == Failure::ServiceDisabled => {
@@ -1012,7 +1020,10 @@ impl Client {
         path: &str,
         body: &str,
     ) -> Result<serde_json::Value, ClientError> {
-        let response = self.send(method, path, body).await?;
+        let request = RequestBody::from(body.to_owned());
+        let response = self
+            .send(method, path, &request, Hint::Request(body))
+            .await?;
         let bytes = collect(response.body)
             .await
             .map_err(|error| ClientError::Transport(error.detail().to_owned()))?;
@@ -1027,11 +1038,7 @@ impl Client {
                 return Ok(Cow::Borrowed(body));
             }
         };
-        if !model.starts_with("gemini-") {
-            return Err(ClientError::InvalidRequest(format!(
-                "the subscription route currently supports Gemini models only, not {model}; choose an exact Gemini model ID available to your Antigravity account"
-            )));
-        }
+        subscription_model(model)?;
         let mut request: serde_json::Map<String, Value> = serde_json::from_str(body)
             .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
         request.remove("serviceAccount");
@@ -1041,15 +1048,10 @@ impl Client {
                 .and_then(|config| config.get("thinkingConfig"))
                 .is_some_and(|config| config.get("thinkingLevel").is_some())
         {
-            return Err(ClientError::InvalidRequest(
-                "Gemini 2 models require a numeric thinkingBudget, not thinkingLevel; supply a compatible generationConfig or choose a Gemini 3 or later model".to_owned(),
-            ));
+            return Err(gemini_2_thinking_level());
         }
         if request.contains_key("cachedContent") {
-            return Err(ClientError::InvalidRequest(
-                "Antigravity subscription requests do not support explicit cachedContent"
-                    .to_owned(),
-            ));
+            return Err(subscription_cached_content());
         }
         let session = self
             .subscription_session
@@ -1070,11 +1072,7 @@ impl Client {
                 .and_then(|index| index.parse::<i32>().ok())
                 .and_then(|index| index.checked_add(1))
                 .filter(|index| *index >= 0)
-                .ok_or_else(|| {
-                    ClientError::InvalidRequest(
-                        "Antigravity trajectory labels require a valid last_step_index".to_owned(),
-                    )
-                })?;
+                .ok_or_else(invalid_step)?;
             let millis = nanocode_platform::unix_millis();
             match labels
                 .and_then(|labels| labels.get("cascade_id"))
@@ -1131,7 +1129,105 @@ impl Client {
         body: &str,
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, ClientError> {
-        let body = self.request_body(model, body)?;
+        let body = RequestBody::from(self.request_body(model, body)?.into_owned());
+        self.stream_request(model, &body, on_part).await
+    }
+
+    pub async fn stream_contents(
+        &self,
+        model: &str,
+        body: ContentsBody,
+        facts: &BodyFacts,
+        on_part: &mut (dyn FnMut(&Part) + Send),
+    ) -> Result<Reply, ClientError> {
+        let body = self.contents_body(model, body, facts)?;
+        self.stream_request(model, &body, on_part).await
+    }
+
+    fn contents_body(
+        &self,
+        model: &str,
+        body: ContentsBody,
+        facts: &BodyFacts,
+    ) -> Result<RequestBody, ClientError> {
+        let stream = cfg!(target_family = "wasm");
+        let encode = |error: std::io::Error| {
+            ClientError::InvalidRequest(format!("encode the request: {error}"))
+        };
+        let project = match &self.endpoint.route {
+            Route::Antigravity { project } => project,
+            Route::GoogleAiPlan => {
+                let text = body.encode().map_err(encode)?;
+                return plan::request(model, &text).map(RequestBody::from);
+            }
+            Route::GeminiApi | Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
+                return body.into_request_body(stream).map_err(encode);
+            }
+        };
+        let wrap = self.subscription_wrap(model, project, facts)?;
+        body.wrapped(&wrap.prefix, &wrap.field, &wrap.suffix)
+            .into_request_body(stream)
+            .map_err(encode)
+    }
+
+    fn subscription_wrap(
+        &self,
+        model: &str,
+        project: &str,
+        facts: &BodyFacts,
+    ) -> Result<Wrap, ClientError> {
+        subscription_model(model)?;
+        if model.starts_with("gemini-2") && facts.thinking_level {
+            return Err(gemini_2_thinking_level());
+        }
+        if facts.cached {
+            return Err(subscription_cached_content());
+        }
+        let session = self
+            .subscription_session
+            .as_ref()
+            .expect("subscription session");
+        let text = |value: &str| Value::String(value.to_owned()).to_string();
+        let request_id = match facts
+            .trajectory
+            .as_ref()
+            .filter(|trajectory| !trajectory.id.is_empty())
+        {
+            Some(trajectory) => {
+                let step = i32::try_from(trajectory.step)
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or_else(invalid_step)?;
+                let millis = nanocode_platform::unix_millis();
+                match trajectory.cascade.as_str() {
+                    "" => format!("agent/{millis}/{}/{step}", trajectory.id),
+                    cascade => format!("agent/{cascade}/{millis}/{}/{step}", trajectory.id),
+                }
+            }
+            None => format!("agent/{}", nanocode_platform::uuid_v4()),
+        };
+        let mut suffix = format!(
+            ",\"userAgent\":\"antigravity\",\"requestType\":\"agent\",\"requestId\":{}",
+            text(&request_id)
+        );
+        if !project.is_empty() {
+            suffix.push_str(",\"project\":");
+            suffix.push_str(&text(project));
+        }
+        suffix.push('}');
+        Ok(Wrap {
+            prefix: format!("{{\"model\":{},\"request\":", text(model)),
+            field: format!(", \"sessionId\":{}", text(session)),
+            suffix,
+        })
+    }
+
+    async fn stream_request(
+        &self,
+        model: &str,
+        body: &RequestBody,
+        on_part: &mut (dyn FnMut(&Part) + Send),
+    ) -> Result<Reply, ClientError> {
         let path = self
             .endpoint
             .model_path(model, "streamGenerateContent?alt=sse");
@@ -1139,7 +1235,7 @@ impl Client {
         let mut attempt = 0;
         let mut disabled = self.service_disabled_backoff().iter();
         loop {
-            match self.stream_once(&path, &body, on_part).await {
+            match self.stream_once(&path, body, model, on_part).await {
                 Ok(reply) => return Ok(reply),
                 Err((false, error)) if error.failure() == Failure::ServiceDisabled => {
                     match disabled.next() {
@@ -1163,10 +1259,14 @@ impl Client {
     async fn stream_once(
         &self,
         path: &str,
-        body: &str,
+        body: &RequestBody,
+        model: &str,
         on_part: &mut (dyn FnMut(&Part) + Send),
     ) -> Result<Reply, (bool, ClientError)> {
-        let response = match self.send_once(Method::POST, path, body).await {
+        let response = match self
+            .send_once(Method::POST, path, body, Hint::Model(model))
+            .await
+        {
             Ok(response) => response,
             Err(Attempt::Retry(error)) => return Err((true, error)),
             Err(Attempt::Fatal(error)) => return Err((false, error)),
@@ -1312,4 +1412,57 @@ async fn collect(
         bytes.extend_from_slice(&chunk?);
     }
     Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+enum Hint<'a> {
+    Request(&'a str),
+    Model(&'a str),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BodyFacts {
+    pub cached: bool,
+    pub thinking_level: bool,
+    pub trajectory: Option<Trajectory>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Trajectory {
+    pub cascade: String,
+    pub id: String,
+    pub step: u64,
+}
+
+struct Wrap {
+    prefix: String,
+    field: String,
+    suffix: String,
+}
+
+fn subscription_model(model: &str) -> Result<(), ClientError> {
+    if model.starts_with("gemini-") {
+        return Ok(());
+    }
+    Err(ClientError::InvalidRequest(format!(
+        "the subscription route currently supports Gemini models only, not {model}; choose an exact Gemini model ID available to your Antigravity account"
+    )))
+}
+
+fn gemini_2_thinking_level() -> ClientError {
+    ClientError::InvalidRequest(
+        "Gemini 2 models require a numeric thinkingBudget, not thinkingLevel; supply a compatible generationConfig or choose a Gemini 3 or later model".to_owned(),
+    )
+}
+
+fn subscription_cached_content() -> ClientError {
+    ClientError::InvalidRequest(
+        "Antigravity subscription requests do not support explicit cachedContent".to_owned(),
+    )
+}
+
+fn invalid_step() -> ClientError {
+    ClientError::InvalidRequest(
+        "Antigravity trajectory labels require a valid last_step_index".to_owned(),
+    )
 }

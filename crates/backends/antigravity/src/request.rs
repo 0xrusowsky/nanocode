@@ -1,5 +1,7 @@
-use crate::profile::Profile;
-use nanocode_backend_antigravity_client::{Content, Json};
+use std::sync::Arc;
+
+use crate::profile::{Profile, Thinking};
+use nanocode_backend_antigravity_client::{BodyFacts, Content, ContentsBody, Json, Trajectory};
 
 pub struct Ids {
     pub cascade: String,
@@ -37,7 +39,7 @@ impl Prefix {
 }
 
 pub struct Request<'a> {
-    pub contents: &'a [Content],
+    pub contents: &'a Arc<Vec<Content>>,
     pub extra: Option<&'a Content>,
     pub prefix: &'a Prefix,
     pub cached: Option<&'a str>,
@@ -51,64 +53,82 @@ pub struct Request<'a> {
 }
 
 impl Request<'_> {
-    pub fn encode(&self) -> String {
-        let mut contents = self
-            .contents
-            .iter()
-            .map(Content::to_json)
-            .collect::<Vec<_>>();
-        if let Some(extra) = self.extra {
-            contents.push(extra.to_json());
+    pub fn body(&self) -> ContentsBody {
+        ContentsBody::new(Arc::clone(self.contents), self.extra.cloned(), self.tail())
+    }
+
+    pub fn facts(&self) -> BodyFacts {
+        BodyFacts {
+            cached: self.cached.is_some(),
+            thinking_level: matches!(self.profile.thinking, Thinking::Level(_)),
+            trajectory: self.labels.then(|| Trajectory {
+                cascade: self.ids.cascade.clone(),
+                id: self.ids.trajectory.clone(),
+                step: self.step,
+            }),
         }
-        let mut fields = vec![("contents".to_owned(), Json::Array(contents))];
+    }
+
+    fn tail(&self) -> String {
+        let mut out = String::from("]");
         match self.cached {
-            Some(name) => fields.push(("cachedContent".to_owned(), Json::str(name))),
+            Some(name) => {
+                out.push_str(", \"cachedContent\":");
+                Json::str(name).write(&mut out);
+            }
             None => {
-                fields.push(("systemInstruction".to_owned(), self.prefix.system.clone()));
-                fields.push(("tools".to_owned(), self.prefix.tools.clone()));
+                out.push_str(", \"systemInstruction\":");
+                self.prefix.system.write(&mut out);
+                out.push_str(", \"tools\":");
+                self.prefix.tools.write(&mut out);
             }
         }
+        if let Some(labels) = self.labels() {
+            out.push_str(", \"labels\":");
+            labels.write(&mut out);
+        }
+        out.push_str(", \"generationConfig\":");
+        self.profile
+            .generation(self.max_output_tokens)
+            .write(&mut out);
+        out.push('}');
+        out
+    }
+
+    fn labels(&self) -> Option<Json> {
         let flag = |value: bool| Json::str(if value { "true" } else { "false" });
-        fields.extend(self.labels.then(|| {
-            (
-                "labels".to_owned(),
-                Json::Object(
-                    [
-                        ("cascade_id", Json::str(self.ids.cascade.clone())),
-                        ("client", Json::str("antigravity-cli")),
-                        (
-                            "goog-originating-logical-product-id",
-                            Json::str("48c6cd67-05ce-4112-a170-ad8e0c7c136c"),
-                        ),
-                        ("goog-originating-service-id", Json::str("a153-a454-6272")),
-                    ]
-                    .into_iter()
-                    .chain(
-                        self.execution
-                            .map(|execution| ("last_execution_id", Json::str(execution))),
-                    )
-                    .chain([
-                        ("last_step_index", Json::str(self.step.to_string())),
-                        ("model_enum", Json::str(self.profile.model_enum)),
-                        (
-                            "request_id",
-                            Json::str(format!("{}-{}", self.ids.trajectory, self.call)),
-                        ),
-                        ("root_cascade_id", Json::str(self.ids.cascade.clone())),
-                        ("trajectory_id", Json::str(self.ids.trajectory.clone())),
-                        ("used_claude", flag(false)),
-                        ("used_claude_conservative", flag(false)),
-                        ("used_non_gemini_model", flag(!self.profile.gemini)),
-                    ])
-                    .map(|(key, value)| (key.to_owned(), value))
-                    .collect(),
-                ),
+        self.labels.then(|| {
+            Json::Object(
+                [
+                    ("cascade_id", Json::str(self.ids.cascade.clone())),
+                    ("client", Json::str("antigravity-cli")),
+                    (
+                        "goog-originating-logical-product-id",
+                        Json::str("48c6cd67-05ce-4112-a170-ad8e0c7c136c"),
+                    ),
+                    ("goog-originating-service-id", Json::str("a153-a454-6272")),
+                ]
+                .into_iter()
+                .chain(
+                    self.execution
+                        .map(|execution| ("last_execution_id", Json::str(execution))),
+                )
+                .chain([
+                    ("last_step_index", Json::str(self.step.to_string())),
+                    ("model_enum", Json::str(self.profile.model_enum)),
+                    (
+                        "request_id",
+                        Json::str(format!("{}-{}", self.ids.trajectory, self.call)),
+                    ),
+                    ("root_cascade_id", Json::str(self.ids.cascade.clone())),
+                    ("trajectory_id", Json::str(self.ids.trajectory.clone())),
+                    ("used_claude", flag(false)),
+                    ("used_claude_conservative", flag(false)),
+                    ("used_non_gemini_model", flag(!self.profile.gemini)),
+                ])
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
             )
-        }));
-        fields.push((
-            "generationConfig".to_owned(),
-            self.profile.generation(self.max_output_tokens),
-        ));
-        Json::Object(fields).encode()
+        })
     }
 }

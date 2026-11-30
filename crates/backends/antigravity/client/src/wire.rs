@@ -1,4 +1,6 @@
-use crate::json::Json;
+use std::io::{self, Write};
+
+use crate::json::{Json, write_sorted, write_text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -144,6 +146,87 @@ impl Part {
         }
         Json::Object(fields)
     }
+
+    pub fn write_json<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let mut fields = Fields::new(out);
+        if let Some(text) = &self.text {
+            write_text(text, fields.key(b"text")?)?;
+        }
+        if let Some(call) = &self.function_call {
+            let out = fields.key(b"functionCall")?;
+            write_named(out, call.id.as_deref(), &call.name, b"args", &call.args)?;
+        }
+        if let Some(response) = &self.function_response {
+            let out = fields.key(b"functionResponse")?;
+            write_named(
+                out,
+                response.id.as_deref(),
+                &response.name,
+                b"response",
+                &response.response,
+            )?;
+        }
+        if let Some(thought) = self.thought {
+            let out = fields.key(b"thought")?;
+            out.write_all(if thought { b"true" } else { b"false" })?;
+        }
+        if let Some(signature) = &self.thought_signature {
+            write_text(signature, fields.key(b"thoughtSignature")?)?;
+        }
+        fields.finish()
+    }
+}
+
+fn write_named<W: Write>(
+    out: &mut W,
+    id: Option<&str>,
+    name: &str,
+    field: &[u8],
+    value: &Value,
+) -> io::Result<()> {
+    out.write_all(b"{")?;
+    if let Some(id) = id {
+        out.write_all(b"\"id\":")?;
+        write_text(id, out)?;
+        out.write_all(b", ")?;
+    }
+    out.write_all(b"\"name\":")?;
+    write_text(name, out)?;
+    out.write_all(b", \"")?;
+    out.write_all(field)?;
+    out.write_all(b"\":")?;
+    write_sorted(value, out)?;
+    out.write_all(b"}")
+}
+
+struct Fields<'a, W: Write> {
+    out: &'a mut W,
+    first: bool,
+}
+
+impl<'a, W: Write> Fields<'a, W> {
+    const fn new(out: &'a mut W) -> Self {
+        Self { out, first: true }
+    }
+
+    fn key(&mut self, name: &[u8]) -> io::Result<&mut W> {
+        let open: &[u8] = if std::mem::replace(&mut self.first, false) {
+            b"{\""
+        } else {
+            b", \""
+        };
+        self.out.write_all(open)?;
+        self.out.write_all(name)?;
+        self.out.write_all(b"\":")?;
+        Ok(self.out)
+    }
+
+    fn finish(self) -> io::Result<()> {
+        if self.first {
+            self.out.write_all(b"{")?;
+        }
+        self.out.write_all(b"}")
+    }
 }
 
 impl Content {
@@ -169,6 +252,19 @@ impl Content {
                 Json::Array(self.parts.iter().map(Part::to_json).collect()),
             ),
         ])
+    }
+
+    pub fn write_json<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        out.write_all(b"{\"role\":")?;
+        write_text(&self.role, out)?;
+        out.write_all(b", \"parts\":[")?;
+        for (index, part) in self.parts.iter().enumerate() {
+            if index > 0 {
+                out.write_all(b", ")?;
+            }
+            part.write_json(out)?;
+        }
+        out.write_all(b"]}")
     }
 
     pub fn calls(&self) -> impl Iterator<Item = &FunctionCall> {
