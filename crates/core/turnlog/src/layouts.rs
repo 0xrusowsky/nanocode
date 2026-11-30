@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use nanocode_digest::Blake3;
 use nanocode_sys::base64::{URL_SAFE_NO_PAD, encoded_length};
 
@@ -8,12 +10,25 @@ const COMPACTED_HISTORY_RELEASE: Release = Release::Unreleased;
 const SEGMENT_ENDS_RELEASE: Release = Release::Unreleased;
 const PAGED_ROOT_RELEASE: Release = Release::Unreleased;
 const FINISHED_INDEX_RELEASE: Release = Release::Unreleased;
+const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
+const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
+const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
+const PAGED_ROOT_DEFAULT: Written = Written::Unwritten;
+const FINISHED_INDEX_DEFAULT: Written = Written::Unwritten;
+const NONE_OPTED: u8 = 0;
+static OPTED: AtomicU8 = AtomicU8::new(NONE_OPTED);
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
 pub const CHILD_SCOPE_DIGEST_BYTES: usize = 16;
 pub const CHILD_SCOPE_CHARS: usize = match encoded_length(CHILD_SCOPE_DIGEST_BYTES, false) {
     Some(chars) => chars,
     None => panic!("a child scope digest encodes to a bounded key"),
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Written {
+    Written,
+    Unwritten,
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Layout {
@@ -52,6 +67,22 @@ impl Layout {
             Self::PagedRoot => PAGED_ROOT_RELEASE,
             Self::FinishedIndex => FINISHED_INDEX_RELEASE,
         }
+    }
+
+    #[must_use]
+    pub const fn default_written(self) -> Written {
+        match self {
+            Self::ChildScopes => CHILD_SCOPES_DEFAULT,
+            Self::Compacted => COMPACTED_HISTORY_DEFAULT,
+            Self::SegmentEnds => SEGMENT_ENDS_DEFAULT,
+            Self::PagedRoot => PAGED_ROOT_DEFAULT,
+            Self::FinishedIndex => FINISHED_INDEX_DEFAULT,
+        }
+    }
+
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1 << self as u8
     }
 }
 
@@ -99,9 +130,38 @@ impl Formats {
         Ok(layout)
     }
 
+    pub fn opt_in(layout: Layout) -> Result<(), LayoutError> {
+        let layout = if crate::sim::mutated(crate::sim::Mutation::OptInUnreleased) {
+            layout
+        } else {
+            Self::layout(layout)?
+        };
+        OPTED.fetch_or(layout.bit(), Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn opted() -> u8 {
+        OPTED.load(Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn writes(layout: Layout) -> bool {
-        Self::layout(layout).is_ok()
+        Self::written(layout, Self::opted())
+    }
+
+    #[must_use]
+    pub fn written(layout: Layout, opted: u8) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::OptInUnreleased) && opted & layout.bit() != 0 {
+            return true;
+        }
+        let Ok(layout) = Self::layout(layout) else {
+            return false;
+        };
+        crate::sim::released(layout)
+            || layout.release() == Release::Unreleased
+            || layout.default_written() == Written::Written
+            || opted & layout.bit() != 0
     }
 }
 

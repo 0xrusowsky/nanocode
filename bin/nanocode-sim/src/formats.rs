@@ -9,8 +9,8 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::block_on;
 use nanocode_turnlog::{
-    Encoder, Format, FormatError, Formats, LogHost, MemoryLog, Point, Record, Release, SCAN_END,
-    Stamp,
+    Encoder, Format, FormatError, Formats, Layout, LogHost, MemoryLog, Point, Record, Release,
+    SCAN_END, Stamp, Written,
     sim::{self as log_sim, Mutation as Rule},
     tagged_row,
 };
@@ -46,14 +46,16 @@ pub enum FormatsMutation {
     WritesUnreleasedFormat,
     StateFormatUnreleasedDefault,
     DefaultReadOnlyFormat,
+    OptInUnreleased,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
         Self::DefaultReadOnlyFormat,
+        Self::OptInUnreleased,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -68,6 +70,7 @@ impl FormatsMutation {
             Self::WritesUnreleasedFormat => "writes_unreleased_format",
             Self::StateFormatUnreleasedDefault => "state_format_unreleased_default",
             Self::DefaultReadOnlyFormat => "default_read_only_format",
+            Self::OptInUnreleased => "opt_in_unreleased",
         }
     }
 
@@ -85,23 +88,26 @@ impl FormatsMutation {
                 Rule::None
             }
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
+            Self::OptInUnreleased => Rule::OptInUnreleased,
         }
     }
 
     const fn gate(self) -> Gate {
         match self {
             Self::DefaultReadOnlyFormat => Gate::Read,
-            Self::None | Self::WritesUnreleasedFormat | Self::StateFormatUnreleasedDefault => {
-                Gate::Deployed
-            }
+            Self::None
+            | Self::WritesUnreleasedFormat
+            | Self::StateFormatUnreleasedDefault
+            | Self::OptInUnreleased => Gate::Deployed,
         }
     }
 
     const fn durability(self) -> durability_sim::Mutation {
         match self {
-            Self::None | Self::WritesUnreleasedFormat | Self::DefaultReadOnlyFormat => {
-                durability_sim::Mutation::None
-            }
+            Self::None
+            | Self::WritesUnreleasedFormat
+            | Self::DefaultReadOnlyFormat
+            | Self::OptInUnreleased => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -456,6 +462,32 @@ fn defaults_gate(root: &Path, gate: Gate) -> Result<(), String> {
     Ok(())
 }
 
+fn opt_ins() -> Result<(), String> {
+    let every = Layout::ALL
+        .iter()
+        .fold(u8::MIN, |bits, layout| bits | layout.bit());
+    for (layout, release) in Formats::layouts() {
+        let reads = Formats::layout(layout).is_ok();
+        let by_default = reads
+            && (release == Release::Unreleased || layout.default_written() == Written::Written);
+        if Formats::written(layout, every) != reads
+            || Formats::written(layout, u8::MIN) != by_default
+        {
+            return Err(format!(
+                "formats: layout {} is written without a release that reads it and a default or opt-in that names it",
+                layout.name()
+            ));
+        }
+        if !reads && Formats::opt_in(layout).is_ok() {
+            return Err(format!(
+                "formats: an opt-in to layout {} is accepted though no release reads it",
+                layout.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn refusals() -> Result<(), String> {
     let writable = Formats::writable();
     for (format, _) in Formats::all() {
@@ -650,6 +682,7 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
     durability_sim::mutate(mutation.durability());
     let root = tidy::workspace_root();
     let checked = refusals()
+        .and_then(|()| opt_ins())
         .and_then(|()| defaults_gate(&root, mutation.gate()))
         .and_then(|()| corpus(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))

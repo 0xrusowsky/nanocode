@@ -37,7 +37,7 @@ pub use host::{
 };
 pub use image::{FileIo, Header, Image, ImageOptions, Medium};
 pub use layouts::{
-    CHILD_SCOPE_CHARS, CHILD_SCOPE_DIGEST_BYTES, Layout, LayoutError, child_scope_key,
+    CHILD_SCOPE_CHARS, CHILD_SCOPE_DIGEST_BYTES, Layout, LayoutError, Written, child_scope_key,
     child_scope_keyed,
 };
 pub use patch::{apply as apply_patch, diff as diff_patch};
