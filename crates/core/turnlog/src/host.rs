@@ -213,8 +213,9 @@ const ARCHIVE: Dialects = [
 const ARCHIVE_DATA: &str = "UPDATE nanocode_log SET body = $3::text, data = decode($4::text, 'base64') WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT)";
 const EXTEND: Dialects = [
     "UPDATE nanocode_log SET seq = CAST(?3 AS INTEGER), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?4 AS INTEGER)) || ?5 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1 AND seq > CAST(?2 AS INTEGER)) RETURNING CAST(seq AS TEXT)",
-    "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text AND seq > CAST($2::text AS BIGINT)) RETURNING CAST(seq AS TEXT)",
+    "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND CAST($3::text AS BIGINT) = CAST($2::text AS BIGINT) + 1 AND NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text AND seq > CAST($2::text AS BIGINT)) RETURNING CAST(seq AS TEXT)",
 ];
+const EXTEND_PAST_NEXT: &str = "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text AND seq > CAST($2::text AS BIGINT)) RETURNING CAST(seq AS TEXT)";
 const EXTEND_HOLES: Dialects = [
     "UPDATE nanocode_log SET seq = CAST(?3 AS INTEGER), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?4 AS INTEGER)) || ?5 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER) RETURNING CAST(seq AS TEXT)",
     "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)",
@@ -399,11 +400,14 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         if let Some((cut, tail)) = &numbers.binary {
             params.extend([cut.as_str(), tail.as_str()]);
         }
-        let holes = crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles);
-        SqlStatement {
-            sql: self.pick(if holes { &EXTEND_HOLES } else { &EXTEND }),
-            params,
-        }
+        let sql = if crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles) {
+            self.pick(&EXTEND_HOLES)
+        } else if self.binary() && crate::sim::mutated(crate::sim::Mutation::ExtendsPastNext) {
+            EXTEND_PAST_NEXT
+        } else {
+            self.pick(&EXTEND)
+        };
+        SqlStatement { sql, params }
     }
 
     fn inserted(

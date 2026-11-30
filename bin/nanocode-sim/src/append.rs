@@ -22,6 +22,7 @@ use crate::{
 
 mod checkpoints;
 mod queue;
+mod raced;
 
 const COMMITS: Range<u64> = 1..8;
 const LOST_MAX: u64 = 5;
@@ -43,6 +44,9 @@ const LOG_INSERT: &str = "INSERT INTO nanocode_log (scope, seq, body";
 const LOG_INSERT_DATA: &str = "INSERT INTO nanocode_log (scope, seq, body, data)";
 const ON_CONFLICT: &str = "ON CONFLICT (scope, seq) DO NOTHING";
 const END_GUARD: &str = "seq >= CAST($2::text AS BIGINT))";
+const LOG_EXTEND: &str = "UPDATE nanocode_log SET seq = ";
+const EXTEND_GUARD: &str = "seq > CAST($2::text AS BIGINT))";
+const EXTEND_NEXT: &str = "CAST($3::text AS BIGINT) = CAST($2::text AS BIGINT) + 1";
 const INSERTED_GUARD: &str = "SELECT CAST(concat(";
 const ROWS_READ: &str = "SELECT CAST(seq AS TEXT)";
 const RANGES_READ: &str = "AND seq = ANY(ARRAY(SELECT generate_series(";
@@ -74,10 +78,11 @@ pub enum AppendMutation {
     RangesPerStatement,
     RangesTextOrder,
     CheckpointPlainInsert,
+    ExtendsPastNext,
 }
 
 impl AppendMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::RetrySkipsReadBack,
         Self::ConflictSkipsReadBack,
@@ -92,6 +97,7 @@ impl AppendMutation {
         Self::RangesPerStatement,
         Self::RangesTextOrder,
         Self::CheckpointPlainInsert,
+        Self::ExtendsPastNext,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -116,6 +122,7 @@ impl AppendMutation {
             Self::RangesPerStatement => "ranges_per_statement",
             Self::RangesTextOrder => "ranges_text_order",
             Self::CheckpointPlainInsert => "checkpoint_plain_insert",
+            Self::ExtendsPastNext => "extends_past_next",
         }
     }
 
@@ -143,6 +150,7 @@ impl AppendMutation {
             Self::RangesPerStatement => Rule::RangesPerStatement,
             Self::RangesTextOrder => Rule::RangesTextOrder,
             Self::CheckpointPlainInsert => Rule::CheckpointPlainInsert,
+            Self::ExtendsPastNext => Rule::ExtendsPastNext,
         }
     }
 }
@@ -168,6 +176,9 @@ pub struct AppendStats {
     pub settle_rows_read: u64,
     pub checkpoint_races: u64,
     pub checkpoint_waits: u64,
+    pub races: u64,
+    pub race_waits: u64,
+    pub race_refusals: u64,
 }
 
 impl AppendStats {
@@ -191,6 +202,9 @@ impl AppendStats {
         self.settle_rows_read += other.settle_rows_read;
         self.checkpoint_races += other.checkpoint_races;
         self.checkpoint_waits += other.checkpoint_waits;
+        self.races += other.races;
+        self.race_waits += other.race_waits;
+        self.race_refusals += other.race_refusals;
     }
 }
 
@@ -208,6 +222,51 @@ struct Fault {
 }
 
 type Rows = BTreeMap<(String, u64), String>;
+type Moved = BTreeMap<(String, u64), (String, u64)>;
+
+struct Txn {
+    rows: Rows,
+    ours: BTreeSet<u64>,
+    moved: Moved,
+}
+
+#[derive(Clone)]
+struct Held {
+    before: Rows,
+    after: Rows,
+    moved: Moved,
+    answer: Result<Vec<Vec<SqlRow>>, StoreError>,
+    committed: bool,
+}
+
+impl Held {
+    fn holds_tuple(&self, key: &(String, u64)) -> bool {
+        self.moved.contains_key(key)
+            || self
+                .before
+                .get(key)
+                .is_some_and(|body| self.after.get(key) != Some(body))
+    }
+
+    fn holds_key(&self, key: &(String, u64)) -> bool {
+        self.holds_tuple(key) || (self.after.contains_key(key) && !self.before.contains_key(key))
+    }
+
+    fn apply(&self, rows: &mut Rows) {
+        for key in self
+            .before
+            .keys()
+            .filter(|key| !self.after.contains_key(*key))
+        {
+            rows.remove(key);
+        }
+        for (key, body) in &self.after {
+            if self.before.get(key) != Some(body) {
+                rows.insert(key.clone(), body.clone());
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Flight {
@@ -237,6 +296,9 @@ struct Database {
     loads: u64,
     reads: u64,
     scanned: Option<Scanned>,
+    hold_next: bool,
+    held: Option<Held>,
+    waits: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -391,49 +453,139 @@ impl Database {
         Ok(scope_rows(&self.rows, scope, from, u64::MAX))
     }
 
+    fn open(&self) -> Option<&Held> {
+        self.held.as_ref().filter(|held| !held.committed)
+    }
+
+    fn wait(&mut self, txn: &mut Txn) {
+        let Some(held) = self.held.as_mut().filter(|held| !held.committed) else {
+            return;
+        };
+        held.committed = true;
+        held.apply(&mut self.rows);
+        held.apply(&mut txn.rows);
+        self.waits += 1;
+    }
+
+    fn finish_held(&mut self) {
+        if let Some(held) = self.held.as_mut().filter(|held| !held.committed) {
+            held.committed = true;
+            held.apply(&mut self.rows);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        txn: &mut Txn,
+        statement: &SqlStatement<'_>,
+    ) -> Result<Vec<SqlRow>, StoreError> {
+        let sql = statement.sql;
+        let key = (param(statement, 0).to_owned(), number(param(statement, 1)));
+        let body = written_body(statement, sql.starts_with(LOG_INSERT_DATA));
+        let past = (key.0.clone(), key.1)..=(key.0.clone(), u64::MAX);
+        let blocked =
+            |rows: &Rows| sql.contains(END_GUARD) && rows.range(past.clone()).next().is_some();
+        let waited = !blocked(&txn.rows) && self.open().is_some_and(|held| held.holds_key(&key));
+        if waited {
+            self.wait(txn);
+        }
+        if txn.rows.contains_key(&key) && self.late.contains(&key) {
+            if !sql.contains(ON_CONFLICT) {
+                return Err(StoreError::Backend(
+                    "duplicate key value violates unique constraint".to_owned(),
+                ));
+            }
+            return Ok(Vec::new());
+        }
+        if txn.rows.contains_key(&key) {
+            if !sql.contains(ON_CONFLICT) {
+                self.duplicates += 1;
+                return Err(StoreError::Backend(
+                    "duplicate key value violates unique constraint".to_owned(),
+                ));
+            }
+            self.conflicts += 1;
+            return Ok(Vec::new());
+        }
+        if !waited && blocked(&txn.rows) {
+            return Ok(Vec::new());
+        }
+        txn.ours.insert(key.1);
+        let seq = key.1;
+        txn.rows.insert(key, body);
+        Ok(vec![vec![Some(seq.to_string())]])
+    }
+
+    fn extend(
+        &mut self,
+        txn: &mut Txn,
+        statement: &SqlStatement<'_>,
+    ) -> Result<Vec<SqlRow>, StoreError> {
+        let sql = statement.sql;
+        let scope = param(statement, 0).to_owned();
+        let (row, seq) = (number(param(statement, 1)), number(param(statement, 2)));
+        let cut = usize::try_from(number(param(statement, 3)))
+            .unwrap_or_else(|error| panic!("an extension's cut fits in usize: {error}"));
+        let (from, to) = ((scope.clone(), row), (scope.clone(), seq));
+        if sql.contains(EXTEND_NEXT) && seq != row + 1 {
+            return Ok(Vec::new());
+        }
+        let later = (scope.clone(), row + 1)..=(scope, u64::MAX);
+        if !txn.rows.contains_key(&from)
+            || (sql.contains(EXTEND_GUARD) && txn.rows.range(later).next().is_some())
+        {
+            return Ok(Vec::new());
+        }
+        if self.open().is_some_and(|held| held.holds_tuple(&from)) {
+            self.wait(txn);
+            if !txn.rows.contains_key(&from) {
+                return Ok(Vec::new());
+            }
+        }
+        if self.open().is_some_and(|held| held.holds_key(&to)) {
+            self.wait(txn);
+        }
+        if txn.rows.contains_key(&to) {
+            return Err(StoreError::Backend(
+                "duplicate key value violates unique constraint".to_owned(),
+            ));
+        }
+        let body = txn
+            .rows
+            .remove(&from)
+            .unwrap_or_else(|| panic!("row {row} was read before it moved"));
+        let kept = body.len().checked_sub(cut).unwrap_or_else(|| {
+            panic!(
+                "an extension cuts {cut} of row {row}'s {} bytes",
+                body.len()
+            )
+        });
+        txn.rows.insert(
+            to.clone(),
+            format!("{}{}", &body[..kept], param(statement, 4)),
+        );
+        txn.moved.insert(from, to);
+        Ok(vec![vec![Some(seq.to_string())]])
+    }
+
     fn write(
         &mut self,
-        rows: &mut Rows,
-        ours: &mut BTreeSet<u64>,
+        txn: &mut Txn,
         statement: &SqlStatement<'_>,
     ) -> Result<Vec<SqlRow>, StoreError> {
         let sql = statement.sql;
         if sql.starts_with(LOG_INSERT) {
-            let key = (param(statement, 0).to_owned(), number(param(statement, 1)));
-            let body = written_body(statement, sql.starts_with(LOG_INSERT_DATA));
-            if rows.contains_key(&key) && self.late.contains(&key) {
-                if !sql.contains(ON_CONFLICT) {
-                    return Err(StoreError::Backend(
-                        "duplicate key value violates unique constraint".to_owned(),
-                    ));
-                }
-                return Ok(Vec::new());
-            }
-            if rows.contains_key(&key) {
-                if !sql.contains(ON_CONFLICT) {
-                    self.duplicates += 1;
-                    return Err(StoreError::Backend(
-                        "duplicate key value violates unique constraint".to_owned(),
-                    ));
-                }
-                self.conflicts += 1;
-                return Ok(Vec::new());
-            }
-            let past = (key.0.clone(), key.1)..=(key.0.clone(), u64::MAX);
-            if sql.contains(END_GUARD) && rows.range(past).next().is_some() {
-                return Ok(Vec::new());
-            }
-            ours.insert(key.1);
-            let seq = key.1;
-            rows.insert(key, body);
-            return Ok(vec![vec![Some(seq.to_string())]]);
+            return self.insert(txn, statement);
+        }
+        if sql.starts_with(LOG_EXTEND) {
+            return self.extend(txn, statement);
         }
         if sql.starts_with(INSERTED_GUARD) {
             let written = param(statement, 1)
                 .trim_matches(|c| c == '{' || c == '}')
                 .split(',')
                 .map(number)
-                .filter(|seq| ours.contains(seq))
+                .filter(|seq| txn.ours.contains(seq))
                 .count();
             if written as u64 != number(param(statement, 2)) {
                 return Err(StoreError::Backend(
@@ -445,7 +597,11 @@ impl Database {
         if sql.starts_with(ARCHIVE_PLAIN) || sql.starts_with(ARCHIVE_DATA) {
             let key = (param(statement, 0).to_owned(), number(param(statement, 1)));
             let body = written_body(statement, sql.starts_with(ARCHIVE_DATA));
-            if let Some(stored) = rows.get_mut(&key) {
+            if txn.rows.contains_key(&key) && self.open().is_some_and(|held| held.holds_tuple(&key))
+            {
+                self.wait(txn);
+            }
+            if let Some(stored) = txn.rows.get_mut(&key) {
                 *stored = body;
             }
             return Ok(Vec::new());
@@ -453,7 +609,27 @@ impl Database {
         if sql.starts_with(DROP_ROWS) {
             let scope = param(statement, 0).to_owned();
             let dropped = number(param(statement, 1))..number(param(statement, 2));
-            rows.retain(|(at, seq), _| *at != scope || !dropped.contains(seq));
+            let seen = txn
+                .rows
+                .range((scope.clone(), dropped.start)..(scope.clone(), dropped.end))
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let moved = self
+                .open()
+                .filter(|held| seen.iter().any(|key| held.holds_tuple(key)))
+                .map(|held| held.moved.clone());
+            if let Some(moved) = moved {
+                self.wait(txn);
+                for key in seen {
+                    let newest = moved.get(&key).cloned().unwrap_or(key);
+                    if dropped.contains(&newest.1) {
+                        txn.rows.remove(&newest);
+                    }
+                }
+                return Ok(Vec::new());
+            }
+            txn.rows
+                .retain(|(at, seq), _| *at != scope || !dropped.contains(seq));
             return Ok(Vec::new());
         }
         assert!(
@@ -488,12 +664,27 @@ impl Database {
             .iter()
             .filter(|statement| statement.sql.starts_with(LOG_INSERT))
             .count();
-        let mut rows = self.rows.clone();
-        let mut ours = BTreeSet::new();
+        let hold = self.held.is_none() && std::mem::take(&mut self.hold_next);
+        let mut txn = Txn {
+            rows: self.rows.clone(),
+            ours: BTreeSet::new(),
+            moved: Moved::new(),
+        };
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            results.push(self.write(&mut rows, &mut ours, statement)?);
+            results.push(self.write(&mut txn, statement)?);
         }
+        if hold {
+            self.held = Some(Held {
+                before: self.rows.clone(),
+                after: txn.rows,
+                moved: txn.moved,
+                answer: Ok(results.clone()),
+                committed: false,
+            });
+            return Ok(results);
+        }
+        let rows = txn.rows;
         if inserts == 0 {
             self.rows = rows;
             return Ok(results);
@@ -538,18 +729,40 @@ impl Sql for Model {
         _operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        if !self.database.read(|database| database.migrating) && checkpoints::handles(statements)
-        {
+        if !self.database.read(|database| database.migrating) && checkpoints::handles(statements) {
             return Box::pin(checkpoints::transaction(&self.checkpoints, statements));
         }
-        let (answer, pause, delay) = self.database.update(|database| {
+        let (answer, pause, delay, held) = self.database.update(|database| {
             let inserts = statements
                 .iter()
                 .filter(|statement| statement.sql.starts_with(LOG_INSERT))
                 .count();
             let pause = inserts > 0 && std::mem::take(&mut database.pause_next);
-            (database.run(statements), pause, database.delay)
+            let open = database.held.is_some();
+            let answer = database.run(statements);
+            let held = !open && database.held.is_some();
+            if !held {
+                database.finish_held();
+            }
+            (answer, pause, database.delay, held)
         });
+        if held {
+            return Box::pin(std::future::poll_fn(move |context| {
+                let committed = self.database.update(|database| {
+                    database
+                        .held
+                        .take_if(|held| held.committed)
+                        .map(|held| held.answer)
+                });
+                match committed {
+                    Some(answer) => std::task::Poll::Ready(answer),
+                    None => {
+                        context.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                }
+            }));
+        }
         if let Some(delay) = delay {
             return Box::pin(async move {
                 nanocode_platform::sleep(delay).await;
@@ -1113,7 +1326,10 @@ async fn world(
             Ok(()) => match world.conflicting(rng).await {
                 Ok(()) => match world.queue(clock, rng).await {
                     Ok(()) => match world.ranged(rng).await {
-                        Ok(()) => world.checkpoints(rng).await.err(),
+                        Ok(()) => match world.checkpoints(rng).await {
+                            Ok(()) => world.raced(rng).await.err(),
+                            Err(wrong) => Some(wrong),
+                        },
                         Err(wrong) => Some(wrong),
                     },
                     Err(wrong) => Some(wrong),
@@ -1129,6 +1345,7 @@ async fn world(
         stats.landed_unanswered = database.landed_unanswered;
         stats.multi_row_appends = database.multi_row_appends;
         stats.late_landings = database.late_landings;
+        stats.race_waits = database.waits;
     });
     (wrong, stats)
 }
@@ -1147,7 +1364,10 @@ fn seeded(seed: u64, clock: &Arc<Clock>, mutation: AppendMutation) -> Outcome {
             migrating: true,
             ..Database::default()
         }),
-        checkpoints: Atom::new(checkpoints::Table::new(Rng::derive(seed, "append checkpoints"))),
+        checkpoints: Atom::new(checkpoints::Table::new(Rng::derive(
+            seed,
+            "append checkpoints",
+        ))),
     });
     log_sim::mutate(mutation.rule());
     log_sim::force(stamped.then_some(Format::Stamped));
