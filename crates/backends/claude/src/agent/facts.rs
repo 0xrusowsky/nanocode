@@ -1,4 +1,5 @@
 use super::*;
+use crate::MessageView;
 use crate::durability::{ClaudeDecision, ClaudeFacts, ClaudeFold};
 use nanocode_durability::facts::{
     Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact,
@@ -30,19 +31,26 @@ fn folded_template(template: &MessagesRequest) -> MessagesRequest {
     template
 }
 
-fn common_prefix(left: &[Message], right: &[Message]) -> usize {
+fn common_prefix(left: &[Message], right: &[MessageView<'static>]) -> usize {
     left.iter()
         .zip(right)
-        .take_while(|(left, right)| left == right)
+        .take_while(|(left, right)| *left == &***right)
         .count()
 }
 
-fn common_suffix(left: &[Message], right: &[Message]) -> usize {
+fn common_suffix(left: &[Message], right: &[MessageView<'static>]) -> usize {
     left.iter()
         .rev()
         .zip(right.iter().rev())
-        .take_while(|(left, right)| left == right)
+        .take_while(|(left, right)| *left == &***right)
         .count()
+}
+
+fn owned(view: MessageView<'static>) -> Message {
+    match view {
+        MessageView::Borrowed(message) => message.clone(),
+        MessageView::Shared(message) => Arc::unwrap_or_clone(message),
+    }
 }
 
 fn result_of(id: &str) -> impl FnOnce(&ClaudeFold) -> Option<ContentBlock> + Send + 'static {
@@ -120,7 +128,7 @@ impl State {
         };
         let live = messages[known..]
             .iter()
-            .map(|message| message.clone().into_message())
+            .map(HistoryMessage::view)
             .collect::<Vec<_>>();
         Self::unload_stored(loaded);
         self.splice_facts(facts, known, live).await?;
@@ -138,7 +146,7 @@ impl State {
             true => self.load_stored(std::slice::from_ref(message)).await?,
             false => Vec::new(),
         };
-        let results = message.clone().into_message();
+        let results = message.view();
         Self::unload_stored(loaded);
         for id in unrendered {
             if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
@@ -154,7 +162,7 @@ impl State {
         &self,
         facts: &ClaudeFacts,
         known: usize,
-        live: Vec<Message>,
+        live: Vec<MessageView<'static>>,
     ) -> Result<()> {
         let (prefix, suffix, folded, open, mut live) = facts
             .read(move |fold| {
@@ -169,13 +177,13 @@ impl State {
             for message in live.into_iter().skip(prefix) {
                 let (queued, message) = facts
                     .read(move |fold| {
-                        let queued = fold.queued().position(|queued| *queued == message);
+                        let queued = fold.queued().position(|queued| *queued == *message);
                         (queued, message)
                     })
                     .await?;
                 let decision = match queued.map(u32::try_from).transpose() {
                     Ok(Some(input)) => ClaudeDecision::Admitted { input },
-                    Ok(None) => ClaudeDecision::Message(message),
+                    Ok(None) => ClaudeDecision::Message(owned(message)),
                     Err(_) => return Err(provider_error("queued inputs outgrow u32")),
                 };
                 facts.commit(decided(decision)).await?;
@@ -190,7 +198,7 @@ impl State {
             to: index(folded - suffix)?,
             messages: {
                 live.truncate(live.len() - suffix);
-                live.split_off(prefix)
+                live.split_off(prefix).into_iter().map(owned).collect()
             },
         };
         facts.commit(decided(decision)).await.map(drop)
