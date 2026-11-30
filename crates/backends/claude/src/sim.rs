@@ -21,6 +21,7 @@ pub enum Mutation {
     ModelOutInline,
     CodeOnlyToolsStayStatic,
     IdentifiedRefused,
+    FormatUnreleasedDefault,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -1730,7 +1730,7 @@ impl Detached {
     }
 
     fn code_calls_bytes(&self) -> Option<u64> {
-        if !crate::sim::formats_released()
+        if !crate::formats::writes(crate::formats::CODE_CALL_PAGES)
             || (self.code_calls.is_empty() && self.code_call_pages.is_none())
         {
             return None;
