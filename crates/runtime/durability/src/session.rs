@@ -2729,7 +2729,7 @@ impl Driver {
         if let Some(format) = self.state_format {
             next.write_format(format)?;
         }
-        next.read_spine(
+        next.prepare_seal(
             &mut *self.store,
             &self.state_id,
             &mut self.committed_records,

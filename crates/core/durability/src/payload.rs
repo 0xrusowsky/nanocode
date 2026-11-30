@@ -636,6 +636,7 @@ impl EncodedPayload {
         if self.content().is_some() {
             return Ok(self.clone());
         }
+        crate::sim::record_read();
         let record = store
             .read_shared_records(state_id, std::slice::from_ref(&self.key().to_owned()))
             .await?
@@ -651,6 +652,7 @@ impl EncodedPayload {
         if self.content().is_some() {
             return Ok(self.clone());
         }
+        crate::sim::record_read();
         let record = reader
             .read_shared_records(state_id, std::slice::from_ref(&self.key().to_owned()))
             .await?
@@ -688,6 +690,7 @@ impl EncodedPayload {
                 .collect();
         }
         let keys: Vec<_> = values.iter().map(|value| value.key().to_owned()).collect();
+        crate::sim::record_read();
         let records = reader.read_shared_records(state_id, &keys).await?;
         if records.len() != values.len() {
             return Err(Error::InvalidState("record batch length mismatch".into()));
@@ -1117,6 +1120,7 @@ impl RecordSource for Noting<'_, '_> {
         keys: &'a [String],
     ) -> crate::StoreFuture<'a, std::result::Result<Vec<Option<Arc<str>>>, crate::StoreError>> {
         Box::pin(async move {
+            crate::sim::record_read();
             let records = self.store.read_shared_records(state_id, keys).await?;
             for (key, record) in keys.iter().zip(&records) {
                 if record.is_some() {
@@ -1149,6 +1153,7 @@ impl<S: crate::StateStore + ?Sized> RecordSource for Overlay<'_, S> {
             let read = if missing.is_empty() {
                 Vec::new()
             } else {
+                crate::sim::record_read();
                 self.store.read_shared_records(state_id, &missing).await?
             };
             if read.len() != missing.len() {
@@ -1179,6 +1184,7 @@ impl RecordSource for dyn crate::StateReader + '_ {
         state_id: &'a str,
         keys: &'a [String],
     ) -> crate::StoreFuture<'a, std::result::Result<Vec<Option<Arc<str>>>, crate::StoreError>> {
+        crate::sim::record_read();
         self.read_shared_records(state_id, keys)
     }
 }

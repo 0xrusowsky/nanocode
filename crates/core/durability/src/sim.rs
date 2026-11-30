@@ -28,6 +28,9 @@ pub enum Mutation {
     RowsSweepDropsShared,
     SealedInline,
     ProbeSkipsNode,
+    SpineOneByOne,
+    ConversionDropsId,
+    ConversionRepeats,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -43,6 +46,16 @@ pub fn mutated(mutation: Mutation) -> bool {
 std::thread_local! {
     static STATE_FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TAIL_ROWS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORD_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[must_use]
+pub fn record_reads() -> u64 {
+    RECORD_READS.get()
+}
+
+pub(crate) fn record_read() {
+    RECORD_READS.set(RECORD_READS.get() + 1);
 }
 
 pub fn release_state_formats(released: bool) {

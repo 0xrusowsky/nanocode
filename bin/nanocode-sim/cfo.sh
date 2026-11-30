@@ -545,6 +545,9 @@ default_table='
 1 canary_formats_parts_snapshotted canary:32 --scenario formats --mutation parts_snapshotted
 1 canary_formats_sealed_inline canary:8 --scenario formats --mutation sealed_inline
 1 canary_formats_probe_skips_node canary:8 --scenario formats --mutation probe_skips_node
+1 canary_formats_spine_one_by_one canary:8 --scenario formats --mutation spine_one_by_one
+1 canary_formats_conversion_drops_id canary:8 --scenario formats --mutation conversion_drops_id
+1 canary_formats_conversion_repeats canary:8 --scenario formats --mutation conversion_repeats
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 1 canary_memory_model_out_inline canary:2:2 --scenario memory --mutation model_out_inline
 1 canary_memory_budget_overrun canary:1:1 --scenario memory --mutation budget_overrun

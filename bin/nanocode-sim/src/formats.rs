@@ -57,10 +57,13 @@ pub enum FormatsMutation {
     ClaudeFormatUnreleasedDefault,
     SealedInline,
     ProbeSkipsNode,
+    SpineOneByOne,
+    ConversionDropsId,
+    ConversionRepeats,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -74,6 +77,9 @@ impl FormatsMutation {
         Self::ClaudeFormatUnreleasedDefault,
         Self::SealedInline,
         Self::ProbeSkipsNode,
+        Self::SpineOneByOne,
+        Self::ConversionDropsId,
+        Self::ConversionRepeats,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -97,6 +103,9 @@ impl FormatsMutation {
             Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
             Self::SealedInline => "sealed_inline",
             Self::ProbeSkipsNode => "probe_skips_node",
+            Self::SpineOneByOne => "spine_one_by_one",
+            Self::ConversionDropsId => "conversion_drops_id",
+            Self::ConversionRepeats => "conversion_repeats",
         }
     }
 
@@ -116,7 +125,10 @@ impl FormatsMutation {
             | Self::RowTailUnreleasedDefault
             | Self::ClaudeFormatUnreleasedDefault
             | Self::SealedInline
-            | Self::ProbeSkipsNode => Rule::None,
+            | Self::ProbeSkipsNode
+            | Self::SpineOneByOne
+            | Self::ConversionDropsId
+            | Self::ConversionRepeats => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -140,7 +152,10 @@ impl FormatsMutation {
             | Self::RowTailUnreleasedDefault
             | Self::ClaudeFormatUnreleasedDefault
             | Self::SealedInline
-            | Self::ProbeSkipsNode => Gate::Deployed,
+            | Self::ProbeSkipsNode
+            | Self::SpineOneByOne
+            | Self::ConversionDropsId
+            | Self::ConversionRepeats => Gate::Deployed,
         }
     }
 
@@ -161,6 +176,9 @@ impl FormatsMutation {
             Self::RowTailUnreleasedDefault => durability_sim::Mutation::RowsTailUnreleasedDefault,
             Self::SealedInline => durability_sim::Mutation::SealedInline,
             Self::ProbeSkipsNode => durability_sim::Mutation::ProbeSkipsNode,
+            Self::SpineOneByOne => durability_sim::Mutation::SpineOneByOne,
+            Self::ConversionDropsId => durability_sim::Mutation::ConversionDropsId,
+            Self::ConversionRepeats => durability_sim::Mutation::ConversionRepeats,
         }
     }
 
@@ -183,6 +201,8 @@ pub struct FormatsStats {
     pub durable_pages: u64,
     pub paged_head_bytes: u64,
     pub paged_probe_pages: u64,
+    pub paged_round_trips: u64,
+    pub converted_bytes: u64,
 }
 
 impl FormatsStats {
@@ -199,6 +219,12 @@ impl FormatsStats {
         }
         if other.paged_probe_pages > self.paged_probe_pages {
             self.paged_probe_pages = other.paged_probe_pages;
+        }
+        if other.paged_round_trips > self.paged_round_trips {
+            self.paged_round_trips = other.paged_round_trips;
+        }
+        if other.converted_bytes > self.converted_bytes {
+            self.converted_bytes = other.converted_bytes;
         }
     }
 }

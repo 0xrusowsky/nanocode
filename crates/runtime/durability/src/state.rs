@@ -126,7 +126,19 @@ impl DurableState {
         state_id: &str,
         read: &mut HashSet<String>,
     ) -> Result<()> {
-        self.journal.read_receipt_spine(store, state_id, read).await
+        self.journal
+            .read_receipt_spine(store, state_id, read)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn prepare_seal(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        read: &mut HashSet<String>,
+    ) -> Result<()> {
+        self.journal.prepare_seal(store, state_id, read).await
     }
 
     pub(crate) async fn probe(
@@ -238,9 +250,9 @@ impl DurableState {
         reader: &mut dyn StateReader,
         state_id: &str,
     ) -> Result<()> {
-        while let Some(page) = self.journal.unread_receipt_spine() {
-            let loaded = page.read(reader, state_id).await?;
-            self.journal.absorb_receipt_reads(vec![loaded])?;
+        if let Some(spine) = self.journal.unread_receipt_spine() {
+            let loaded = EncodedPayload::read_many(&spine, reader, state_id).await?;
+            self.journal.absorb_receipt_reads(loaded)?;
         }
         let mut pages = self.journal.receipt_pages();
         while !pages.is_empty() {

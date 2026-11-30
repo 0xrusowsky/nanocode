@@ -19,6 +19,10 @@ const WINDOW: u64 = 16;
 const GROWTH_MAX: u64 = 2;
 const STEER_PPM: u64 = 200_000;
 const FANOUT: u64 = 16;
+const SPINE_BATCHES: u64 = 1;
+const DESCENT_BATCHES: u64 = 2;
+const CONVERTED: u64 = FANOUT * FANOUT + POINTS[0];
+const CONTINUED: u64 = 2 * FANOUT * FANOUT + FANOUT;
 
 struct Live {
     store: MemoryStore,
@@ -48,12 +52,43 @@ fn encoded(text: String) -> Result<EncodedPayload, String> {
         .map_err(|error| format!("sealed head: a payload encodes: {error}"))
 }
 
+fn spine_ref_bytes() -> Result<u64, String> {
+    let reference = encoded("spine".to_owned())?.reference();
+    let text = serde_json::to_string(&reference)
+        .map_err(|error| format!("sealed head: a reference encodes: {error}"))?;
+    Ok(text.len() as u64 + 1)
+}
+
+async fn open(rng: &mut Rng, turns: u64) -> Result<Live, String> {
+    let mut store =
+        MemoryStore::new().map_err(|error| format!("sealed head: a store opens: {error}"))?;
+    let owner = store
+        .acquire(STATE, OwnerId::new())
+        .await
+        .map_err(|error| format!("sealed head: the state is acquired: {error}"))?
+        .owner;
+    let mut live = Live {
+        store,
+        owner,
+        journal: JournalState::default(),
+        steers: Vec::new(),
+    };
+    for number in 0..turns {
+        turn(rng, &mut live, number).await?;
+    }
+    Ok(live)
+}
+
 async fn write(live: &mut Live, transition: Transition) -> Result<(u64, u64), String> {
     let held = live.journal.revision();
     let revision = held + 1;
     live.journal
         .apply_transition(revision, transition)
         .map_err(|error| format!("sealed head: a transition applies: {error}"))?;
+    live.journal
+        .prepare_seal(&mut live.store, STATE, &mut HashSet::new())
+        .await
+        .map_err(|error| format!("sealed head: receipts prepare to seal: {error}"))?;
     live.journal
         .seal_receipts()
         .map_err(|error| format!("sealed head: receipts seal: {error}"))?;
@@ -156,13 +191,108 @@ async fn cold(live: &mut Live) -> Result<JournalState, String> {
         .map_err(|error| format!("sealed head: the stored head opens: {error}"))
 }
 
-async fn probe(live: &mut Live, id: &str) -> Result<(JournalState, u64), String> {
+async fn probe(live: &mut Live, id: &str) -> Result<(JournalState, u64, u64), String> {
     let mut state = cold(live).await?;
+    let before = durability_sim::record_reads();
     let pages = state
         .probe_receipts(&mut live.store, STATE, &mut HashSet::new(), id)
         .await
         .map_err(|error| format!("sealed head: a probe for {id} reads: {error}"))?;
-    Ok((state, pages))
+    Ok((state, pages, durability_sim::record_reads() - before))
+}
+
+async fn hydrate(live: &mut Live) -> Result<(), String> {
+    let mut pages = live.journal.receipt_pages();
+    while !pages.is_empty() {
+        let loaded = EncodedPayload::load_many(&pages, &mut live.store, STATE)
+            .await
+            .map_err(|error| format!("sealed head: receipt pages load: {error}"))?;
+        pages = live
+            .journal
+            .absorb_receipt_pages(loaded)
+            .map_err(|error| format!("sealed head: receipt pages absorb: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn refuses(live: &mut Live, operation_id: &str, sealed: u64) -> Result<(u64, u64), String> {
+    let (state, pages, reads) = probe(live, operation_id).await?;
+    let pages_bound = levels(sealed) + DESCENT_BATCHES;
+    if pages > pages_bound || reads > SPINE_BATCHES + DESCENT_BATCHES {
+        return Err(format!(
+            "sealed head: a cold admission of sealed {operation_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips, over {pages_bound} pages in {}",
+            SPINE_BATCHES + DESCENT_BATCHES
+        ));
+    }
+    if state.operation(operation_id).is_none() || !state.receipts_exclude(operation_id) {
+        return Err(format!(
+            "sealed head: a cold probe after {sealed} sealed operations does not find sealed operation {operation_id}"
+        ));
+    }
+    let mut again = state;
+    let refused = again.apply_transition(
+        again.revision() + 1,
+        Transition::OperationAccepted {
+            operation_id: operation_id.to_owned(),
+            input: encoded(format!("again {operation_id}"))?,
+        },
+    );
+    if refused.is_ok() {
+        return Err(format!(
+            "sealed head: sealed operation {operation_id} is admitted again after {sealed} sealed operations"
+        ));
+    }
+    Ok((reads, pages))
+}
+
+async fn steer_found(live: &mut Live, message_id: &str, sealed: u64) -> Result<u64, String> {
+    let (state, pages, reads) = probe(live, message_id).await?;
+    let found = state
+        .operations()
+        .values()
+        .any(|operation| operation.steer_receipts.contains_key(message_id));
+    if pages > levels(sealed) + DESCENT_BATCHES
+        || reads > SPINE_BATCHES + DESCENT_BATCHES
+        || !found
+        || !state.receipts_exclude_steer(message_id)
+    {
+        return Err(format!(
+            "sealed head: a cold probe for steer {message_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips and finds it: {found}"
+        ));
+    }
+    Ok(reads)
+}
+
+async fn excludes_fresh(live: &mut Live, sealed: u64) -> Result<u64, String> {
+    let fresh = format!("fresh-{sealed}");
+    let (state, pages, reads) = probe(live, &fresh).await?;
+    if pages > levels(sealed)
+        || reads != SPINE_BATCHES
+        || !state.receipts_exclude(&fresh)
+        || state.operation(&fresh).is_some()
+    {
+        return Err(format!(
+            "sealed head: a cold admission of new operation {fresh} after {sealed} sealed operations reads {pages} pages in {reads} round trips and is not excluded"
+        ));
+    }
+    Ok(reads)
+}
+
+async fn reopen(live: &mut Live, sealed: u64) -> Result<(), String> {
+    let mut reopened = cold(live).await?;
+    let before = durability_sim::record_reads();
+    reopened
+        .read_receipt_spine(&mut live.store, STATE, &mut HashSet::new())
+        .await
+        .map_err(|error| format!("sealed head: the receipt spine is read: {error}"))?;
+    let reads = durability_sim::record_reads() - before;
+    if reads != SPINE_BATCHES {
+        return Err(format!(
+            "sealed head: a cold load after {sealed} sealed operations reads the receipt spine in {reads} round trips"
+        ));
+    }
+    live.journal = reopened;
+    Ok(())
 }
 
 async fn dedupes(
@@ -171,80 +301,23 @@ async fn dedupes(
     sealed: u64,
     stats: &mut FormatsStats,
 ) -> Result<(), String> {
-    let bound = 2 * levels(sealed);
     let sampled = format!("op-{}", rng.below(sealed));
+    let mut reads = 0;
     for operation_id in ["op-0".to_owned(), sampled] {
-        let (state, pages) = probe(live, &operation_id).await?;
+        let (read, pages) = refuses(live, &operation_id, sealed).await?;
+        reads = reads.max(read);
         stats.paged_probe_pages = stats.paged_probe_pages.max(pages);
-        if pages > bound {
-            return Err(format!(
-                "sealed head: a cold probe for {operation_id} after {sealed} sealed operations reads {pages} pages, over {bound}"
-            ));
-        }
-        if state.operation(&operation_id).is_none() || !state.receipts_exclude(&operation_id) {
-            return Err(format!(
-                "sealed head: a cold probe after {sealed} sealed operations does not find sealed operation {operation_id}"
-            ));
-        }
-        let mut again = state;
-        let refused = again.apply_transition(
-            again.revision() + 1,
-            Transition::OperationAccepted {
-                operation_id: operation_id.clone(),
-                input: encoded(format!("again {operation_id}"))?,
-            },
-        );
-        if refused.is_ok() {
-            return Err(format!(
-                "sealed head: sealed operation {operation_id} is admitted again after {sealed} sealed operations"
-            ));
-        }
     }
     if let Some(message_id) = live.steers.first().cloned() {
-        let (state, pages) = probe(live, &message_id).await?;
-        let found = state
-            .operations()
-            .values()
-            .any(|operation| operation.steer_receipts.contains_key(&message_id));
-        if pages > bound || !found || !state.receipts_exclude_steer(&message_id) {
-            return Err(format!(
-                "sealed head: a cold probe for steer {message_id} after {sealed} sealed operations reads {pages} pages and finds it: {found}"
-            ));
-        }
+        reads = reads.max(steer_found(live, &message_id, sealed).await?);
     }
-    let fresh = format!("fresh-{sealed}");
-    let (state, pages) = probe(live, &fresh).await?;
-    if pages > levels(sealed)
-        || !state.receipts_exclude(&fresh)
-        || state.operation(&fresh).is_some()
-    {
-        return Err(format!(
-            "sealed head: a cold probe for new operation {fresh} after {sealed} sealed operations reads {pages} pages and is not excluded"
-        ));
-    }
-    let mut reopened = cold(live).await?;
-    reopened
-        .read_receipt_spine(&mut live.store, STATE, &mut HashSet::new())
-        .await
-        .map_err(|error| format!("sealed head: the receipt spine is read: {error}"))?;
-    live.journal = reopened;
-    Ok(())
+    reads = reads.max(excludes_fresh(live, sealed).await?);
+    stats.paged_round_trips = stats.paged_round_trips.max(reads);
+    reopen(live, sealed).await
 }
 
 async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
-    let mut store =
-        MemoryStore::new().map_err(|error| format!("sealed head: a store opens: {error}"))?;
-    let owner = store
-        .acquire(STATE, OwnerId::new())
-        .await
-        .map_err(|error| format!("sealed head: the state is acquired: {error}"))?
-        .owner;
-    let mut live = Live {
-        store,
-        owner,
-        journal: JournalState::default(),
-        steers: Vec::new(),
-    };
+    let mut live = open(rng, 0).await?;
     let (head, _) = turn(rng, &mut live, 0).await?;
     let mut sealed = 1;
     let base = Point {
@@ -253,6 +326,8 @@ async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
         digits: digits(sealed) + digits(live.journal.revision()),
         per_write: 0,
     };
+    dedupes(rng, &mut live, sealed, stats).await?;
+    let per_level = spine_ref_bytes()?;
     let mut first: Option<Point> = None;
     for point in POINTS {
         let mut head = base.head;
@@ -272,7 +347,8 @@ async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
             per_write: window.0 / window.1.max(1),
         };
         stats.paged_head_bytes = stats.paged_head_bytes.max(head);
-        let grown = base.head + at.digits - base.digits;
+        let grown = base.head + at.digits - base.digits
+            + (levels(sealed) - levels(base.sealed)) * per_level;
         if at.head > grown {
             return Err(format!(
                 "sealed head: the head holds {} bytes after {} sealed operations where {} after {} bound it to {grown}",
@@ -294,6 +370,56 @@ async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
     Ok(())
 }
 
+async fn converted(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
+    durability_sim::release_state_formats(false);
+    let mut live = open(rng, CONVERTED).await?;
+    let legacy = live.journal.format();
+    durability_sim::release_state_formats(true);
+    if legacy >= JournalState::NEWEST_FORMAT {
+        return Err(format!(
+            "sealed head: a state written before format {} is released holds format {legacy}",
+            JournalState::NEWEST_FORMAT
+        ));
+    }
+    live.journal = cold(&mut live).await?;
+    if !live.journal.receipts_exclude(&format!("op-{CONVERTED}")) {
+        hydrate(&mut live).await?;
+    }
+    let before = durability_sim::record_reads();
+    let (head, written) = turn(rng, &mut live, CONVERTED).await?;
+    stats.converted_bytes = stats.converted_bytes.max(written);
+    if live.journal.format() != JournalState::NEWEST_FORMAT
+        || durability_sim::record_reads() == before
+    {
+        return Err(format!(
+            "sealed head: the first owner write after format {} is released leaves a format {legacy} state at format {}",
+            JournalState::NEWEST_FORMAT,
+            live.journal.format()
+        ));
+    }
+    let again = durability_sim::record_reads();
+    let (next, _) = turn(rng, &mut live, CONVERTED + 1).await?;
+    let reread = durability_sim::record_reads() - again;
+    if reread != 0 || next > head + digits(CONVERTED + 2) {
+        return Err(format!(
+            "sealed head: an owner write after the conversion reads {reread} records and writes a {next} byte head after {head}"
+        ));
+    }
+    let sealed = CONVERTED + 2;
+    for number in 0..sealed {
+        refuses(&mut live, &format!("op-{number}"), sealed).await?;
+    }
+    for message_id in live.steers.clone() {
+        steer_found(&mut live, &message_id, sealed).await?;
+    }
+    excludes_fresh(&mut live, sealed).await?;
+    reopen(&mut live, sealed).await?;
+    for number in sealed..CONTINUED {
+        turn(rng, &mut live, number).await?;
+    }
+    dedupes(rng, &mut live, CONTINUED, stats).await
+}
+
 pub(super) fn sealed_head(
     seed: u64,
     rng: &mut Rng,
@@ -304,7 +430,11 @@ pub(super) fn sealed_head(
     let task: Task<'_> = {
         let slot = Rc::clone(&slot);
         Box::pin(async move {
-            *slot.borrow_mut() = Some(paged(rng, stats).await);
+            let checked = match paged(rng, stats).await {
+                Ok(()) => converted(rng, stats).await,
+                Err(error) => Err(error),
+            };
+            *slot.borrow_mut() = Some(checked);
         })
     };
     let run =
