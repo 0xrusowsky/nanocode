@@ -158,6 +158,7 @@ default_table='
 1 canary_child_adopts_turn canary:400 --scenario runtime --children remote --mutation child-adopts-turn
 1 canary_cross_family_stays_native canary:100 --scenario runtime --children remote --mutation cross-family-stays-native
 4 runtime_log pass --scenario runtime --store log
+1 runtime_log_pinned_lost_snapshot_answer pass --scenario runtime --store log --seed 48
 4 runtime_log_board pass --scenario runtime --store log --subagents-board
 1 runtime_board_pinned_claim_terminal pass --scenario runtime --subagents-board --seed 1795172135120000028
 1 runtime_kv_remote_pinned_close_message pass --scenario runtime --store kv --children remote --seed 559288643416904524

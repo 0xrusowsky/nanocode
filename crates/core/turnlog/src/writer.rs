@@ -1835,7 +1835,7 @@ async fn read_back(
         let unsectioned = without_sections(&found[start..end]);
         let within = unsectioned.as_slice();
         let landed = match &attempt.sent {
-            Unsettled::Appended(rows) => stamps.landed(within, rows, unknown)?,
+            Unsettled::Appended(rows) => stamps.landed(within, &without_sections(rows), unknown)?,
             Unsettled::Extended {
                 seq, tail, merged, ..
             } => match within {
