@@ -5,7 +5,7 @@ use nanocode_sys::base64::{URL_SAFE_NO_PAD, encoded_length};
 
 use crate::formats::{Formats, Release};
 
-const CHILD_SCOPES_RELEASE: Release = Release::Unreleased;
+const CHILD_SCOPES_RELEASE: Release = Release::First("build-eebf5b4");
 const COMPACTED_HISTORY_RELEASE: Release = Release::First("build-eebf5b4");
 const SEGMENT_ENDS_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_ROOT_RELEASE: Release = Release::First("build-eebf5b4");
@@ -89,6 +89,7 @@ impl Layout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayoutError {
     Unreleased { layout: Layout },
+    Unwritten { layout: Layout },
 }
 
 impl std::fmt::Display for LayoutError {
@@ -97,6 +98,11 @@ impl std::fmt::Display for LayoutError {
             Self::Unreleased { layout } => write!(
                 formatter,
                 "layout {} has no release that reads it, so the previous release would not find what it writes",
+                layout.name()
+            ),
+            Self::Unwritten { layout } => write!(
+                formatter,
+                "layout {} is read by a release but neither its default nor this process's opt-in writes it",
                 layout.name()
             ),
         }
@@ -131,13 +137,22 @@ impl Formats {
     }
 
     pub fn opt_in(layout: Layout) -> Result<(), LayoutError> {
-        let layout = if crate::sim::mutated(crate::sim::Mutation::OptInUnreleased) {
-            layout
-        } else {
-            Self::layout(layout)?
-        };
+        let layout = Self::layout(layout)?;
         OPTED.fetch_or(layout.bit(), Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn writing(layout: Layout) -> Result<Layout, LayoutError> {
+        if crate::sim::mutated(crate::sim::Mutation::ChildScopeIrreversible) {
+            return Ok(layout);
+        }
+        let layout = Self::layout(layout)?;
+        if crate::sim::mutated(crate::sim::Mutation::UnwrittenLayoutAccepted)
+            || Self::writes(layout)
+        {
+            return Ok(layout);
+        }
+        Err(LayoutError::Unwritten { layout })
     }
 
     #[must_use]
@@ -152,9 +167,11 @@ impl Formats {
 
     #[must_use]
     pub fn written(layout: Layout, opted: u8) -> bool {
-        if crate::sim::mutated(crate::sim::Mutation::OptInUnreleased) && opted & layout.bit() != 0 {
-            return true;
-        }
+        let opted = if crate::sim::mutated(crate::sim::Mutation::OptInIgnored) {
+            u8::MIN
+        } else {
+            opted
+        };
         let Ok(layout) = Self::layout(layout) else {
             return false;
         };

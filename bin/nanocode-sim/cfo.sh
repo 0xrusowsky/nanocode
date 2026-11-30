@@ -517,7 +517,8 @@ default_table='
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_state_format_unreleased_default canary:8 --scenario formats --mutation state_format_unreleased_default
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
-1 canary_formats_opt_in_unreleased canary:8 --scenario formats --mutation opt_in_unreleased
+1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
+1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice

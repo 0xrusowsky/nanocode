@@ -69,7 +69,7 @@ impl ChildScope {
 
     pub fn checked(self) -> Result<Self, LayoutError> {
         if self == Self::Own {
-            let layout = Formats::layout(Layout::ChildScopes)?;
+            let layout = Formats::writing(Layout::ChildScopes)?;
             assert_eq!(layout, Layout::ChildScopes);
         }
         assert!(

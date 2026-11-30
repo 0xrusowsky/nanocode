@@ -46,16 +46,18 @@ pub enum FormatsMutation {
     WritesUnreleasedFormat,
     StateFormatUnreleasedDefault,
     DefaultReadOnlyFormat,
-    OptInUnreleased,
+    OptInIgnored,
+    UnwrittenLayoutAccepted,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
         Self::DefaultReadOnlyFormat,
-        Self::OptInUnreleased,
+        Self::OptInIgnored,
+        Self::UnwrittenLayoutAccepted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -70,7 +72,8 @@ impl FormatsMutation {
             Self::WritesUnreleasedFormat => "writes_unreleased_format",
             Self::StateFormatUnreleasedDefault => "state_format_unreleased_default",
             Self::DefaultReadOnlyFormat => "default_read_only_format",
-            Self::OptInUnreleased => "opt_in_unreleased",
+            Self::OptInIgnored => "opt_in_ignored",
+            Self::UnwrittenLayoutAccepted => "unwritten_layout_accepted",
         }
     }
 
@@ -88,7 +91,8 @@ impl FormatsMutation {
                 Rule::None
             }
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
-            Self::OptInUnreleased => Rule::OptInUnreleased,
+            Self::OptInIgnored => Rule::OptInIgnored,
+            Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
         }
     }
 
@@ -98,7 +102,8 @@ impl FormatsMutation {
             Self::None
             | Self::WritesUnreleasedFormat
             | Self::StateFormatUnreleasedDefault
-            | Self::OptInUnreleased => Gate::Deployed,
+            | Self::OptInIgnored
+            | Self::UnwrittenLayoutAccepted => Gate::Deployed,
         }
     }
 
@@ -107,7 +112,8 @@ impl FormatsMutation {
             Self::None
             | Self::WritesUnreleasedFormat
             | Self::DefaultReadOnlyFormat
-            | Self::OptInUnreleased => durability_sim::Mutation::None,
+            | Self::OptInIgnored
+            | Self::UnwrittenLayoutAccepted => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -475,6 +481,12 @@ fn opt_ins() -> Result<(), String> {
         {
             return Err(format!(
                 "formats: layout {} is written without a release that reads it and a default or opt-in that names it",
+                layout.name()
+            ));
+        }
+        if Formats::writing(layout).is_ok() != Formats::writes(layout) {
+            return Err(format!(
+                "formats: layout {} is accepted as writable where the writer would not write it",
                 layout.name()
             ));
         }
