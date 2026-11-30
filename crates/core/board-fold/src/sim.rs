@@ -171,6 +171,7 @@ pub enum Mutation {
     TextLimitOffByOne,
     TextLimitStuck,
     RowBoundIgnored,
+    JsonSnapshotDropsEntries,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -255,6 +255,7 @@ default_table='
 1 canary_board_text_limit_off_by_one canary:20 --scenario board --mutation text_limit_off_by_one
 1 canary_board_text_limit_stuck canary:20 --scenario board --mutation text_limit_stuck
 1 canary_board_row_bound_ignored canary:20 --scenario board --mutation row_bound_ignored
+1 canary_board_json_snapshot_drops_entries canary:20 --scenario board --mutation json_snapshot_drops_entries
 1 canary_board_steer_by_claim_follows canary:40 --scenario board_steer --mutation steer_by_claim_follows
 1 canary_board_steer_to_terminal canary:40 --scenario board_steer --mutation steer_to_terminal
 1 canary_board_finish_ignores_steers canary:40 --scenario board_steer --mutation finish_ignores_steers

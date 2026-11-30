@@ -5,6 +5,7 @@ use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, Variant
 use serde::ser::{self, Serialize};
 use serde::{Deserialize, Serializer};
 
+use crate::sim::{Mutation, mutated};
 use crate::{
     Entry, EventId, Fold, Rejection, Task, TaskId, access, intent, messages, mirror, steer, watch,
 };
@@ -34,31 +35,10 @@ const SECTIONS: [&str; 10] = [
 ];
 const SECTIONS_BEFORE_RETAIN: usize = 9;
 
-#[derive(Debug)]
-pub struct Error(String);
+pub type Error = serde_json::Error;
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl ser::Error for Error {
-    fn custom<T: fmt::Display>(message: T) -> Self {
-        Self(message.to_string())
-    }
-}
-
-impl de::Error for Error {
-    fn custom<T: fmt::Display>(message: T) -> Self {
-        Self(message.to_string())
-    }
-}
-
-fn fail<T>(message: impl Into<String>) -> Result<T, Error> {
-    Err(Error(message.into()))
+fn fail<T>(message: impl fmt::Display) -> Result<T, Error> {
+    Err(de::Error::custom(message))
 }
 
 struct Pairs<'a, K, V>(&'a BTreeMap<K, V>);
@@ -259,7 +239,7 @@ pub fn restore(snapshot: &[u8], spread: Spread) -> Result<Fold, Error> {
         steers,
         intents,
         retain,
-    ] = <[&[u8]; 10]>::try_from(bodies).map_err(|_| Error("snapshot sections".to_owned()))?;
+    ] = <[&[u8]; 10]>::try_from(bodies).map_err(|_| <Error as de::Error>::custom("snapshot sections"))?;
     let jobs: Vec<Job<'_, Result<Part, Error>>> = vec![
         Box::new(move || decode(head).map(Part::Head)),
         Box::new(move || decode(tasks).map(Part::Tasks)),
@@ -335,6 +315,16 @@ pub fn restore(snapshot: &[u8], spread: Spread) -> Result<Fold, Error> {
         retention,
         refused: None,
     })
+}
+
+pub fn restore_json(json: &[u8]) -> Result<Fold, Error> {
+    let mut value: serde_json::Value = serde_json::from_slice(json)?;
+    if mutated(Mutation::JsonSnapshotDropsEntries)
+        && let Some(entries) = value.get_mut("entries")
+    {
+        *entries = serde_json::Value::Array(Vec::new());
+    }
+    decode(&encode(&value)?)
 }
 
 pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
@@ -757,7 +747,7 @@ impl<'de> Reader<'de> {
     }
 
     fn len(&mut self) -> Result<usize, Error> {
-        usize::try_from(self.varint()?).map_err(|error| Error(error.to_string()))
+        usize::try_from(self.varint()?).map_err(<Error as de::Error>::custom)
     }
 
     fn take(&mut self, len: usize) -> Result<&'de [u8], Error> {
@@ -774,7 +764,7 @@ impl<'de> Reader<'de> {
     }
 
     fn str(&mut self, len: usize) -> Result<&'de str, Error> {
-        std::str::from_utf8(self.take(len)?).map_err(|error| Error(error.to_string()))
+        std::str::from_utf8(self.take(len)?).map_err(<Error as de::Error>::custom)
     }
 
     fn text(&mut self, tag: u8) -> Result<&'de str, Error> {

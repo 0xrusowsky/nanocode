@@ -105,6 +105,7 @@ pub enum BoardMutation {
     TextLimitOffByOne,
     TextLimitStuck,
     RowBoundIgnored,
+    JsonSnapshotDropsEntries,
     DueIgnored,
     DueFiresTwice,
     RecurrenceSkipsOnRestart,
@@ -137,7 +138,7 @@ pub enum BoardMutation {
 }
 
 impl BoardMutation {
-    const ALL: [Self; 83] = [
+    const ALL: [Self; 84] = [
         Self::None,
         Self::ClaimIgnoresLease,
         Self::ClaimIgnoresNeeds,
@@ -194,6 +195,7 @@ impl BoardMutation {
         Self::TextLimitOffByOne,
         Self::TextLimitStuck,
         Self::RowBoundIgnored,
+        Self::JsonSnapshotDropsEntries,
         Self::DueIgnored,
         Self::DueFiresTwice,
         Self::RecurrenceSkipsOnRestart,
@@ -290,6 +292,7 @@ impl BoardMutation {
             Self::TextLimitOffByOne => "text_limit_off_by_one",
             Self::TextLimitStuck => "text_limit_stuck",
             Self::RowBoundIgnored => "row_bound_ignored",
+            Self::JsonSnapshotDropsEntries => "json_snapshot_drops_entries",
             Self::DueIgnored => "due_ignored",
             Self::DueFiresTwice => "due_fires_twice",
             Self::RecurrenceSkipsOnRestart => "recurrence_skips_on_restart",
@@ -393,6 +396,7 @@ impl BoardMutation {
             Self::TextLimitOffByOne => BoardRule::TextLimitOffByOne,
             Self::TextLimitStuck => BoardRule::TextLimitStuck,
             Self::RowBoundIgnored => BoardRule::RowBoundIgnored,
+            Self::JsonSnapshotDropsEntries => BoardRule::JsonSnapshotDropsEntries,
             Self::DueIgnored => BoardRule::DueIgnored,
             Self::DueFiresTwice => BoardRule::DueFiresTwice,
             Self::RecurrenceSkipsOnRestart => BoardRule::RecurrenceSkipsOnRestart,

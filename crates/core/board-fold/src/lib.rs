@@ -827,7 +827,7 @@ impl Fold {
         let mut fold: Self = if snapshot.starts_with(compact::MAGIC) {
             compact::restore(snapshot, spread).map_err(|error| corrupt(error.to_string()))?
         } else {
-            serde_json::from_slice(snapshot).map_err(|error| corrupt(error.to_string()))?
+            compact::restore_json(snapshot).map_err(|error| corrupt(error.to_string()))?
         };
         fold.posted = fold.restored_posts();
         fold.restore_retention();
