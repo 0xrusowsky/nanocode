@@ -26,10 +26,12 @@ pub enum Mutation {
     DrainRefusesQueued,
     /// A gain waits for recovery capacity past its deadline instead of answering Busy.
     GainWaitsUnbounded,
+    HeadOwnTransaction,
+    LoadFromStart,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Unfenced,
         Self::Partial,
         Self::Overwrite,
@@ -40,6 +42,8 @@ impl Mutation {
         Self::LostAckRejected,
         Self::DrainRefusesQueued,
         Self::GainWaitsUnbounded,
+        Self::HeadOwnTransaction,
+        Self::LoadFromStart,
     ];
 
     #[must_use]
@@ -56,6 +60,8 @@ impl Mutation {
             Self::LostAckRejected => "lost_ack_rejected",
             Self::DrainRefusesQueued => "drain_refuses_queued",
             Self::GainWaitsUnbounded => "gain_waits_unbounded",
+            Self::HeadOwnTransaction => "head_own_transaction",
+            Self::LoadFromStart => "load_from_start",
         }
     }
 

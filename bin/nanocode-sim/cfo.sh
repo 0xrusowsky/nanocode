@@ -698,6 +698,8 @@ default_table='
 1 canary_plog_lost_ack_rejected canary:100 --scenario plog --mutation lost_ack_rejected
 1 canary_plog_drain_refuses_queued canary:50 --scenario plog --mutation drain_refuses_queued
 1 canary_plog_gain_waits_unbounded canary:50 --scenario plog --mutation gain_waits_unbounded
+1 canary_plog_head_own_transaction canary:8 --scenario plog --mutation head_own_transaction
+1 canary_plog_load_from_start canary:8 --scenario plog --mutation load_from_start
 8 wakes pass --scenario wakes
 2 wakes_twice pass --scenario wakes --twice
 1 canary_wakes_fired_apart canary:100 --scenario wakes --mutation fired_apart

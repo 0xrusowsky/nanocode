@@ -465,10 +465,20 @@ impl<H: Sql + Send + Sync + ?Sized> SqlParts<H> {
             Some(epoch) => (self.pick(&HEAD), vec![part.to_owned(), epoch.to_string()]),
             None => (self.pick(&PRESENT), vec![part.to_owned()]),
         };
-        let mut all = vec![SqlStatement {
+        let head = SqlStatement {
             sql: first,
             params: params.iter().map(String::as_str).collect(),
-        }];
+        };
+        if epoch.is_some() && super::sim::mutated(super::sim::Mutation::HeadOwnTransaction) {
+            let headed = self.host.transaction(operation, &[head]).await?;
+            if result(&headed, 0)?.is_empty() {
+                return Err(StoreError::Fenced);
+            }
+            let mut answer = headed;
+            answer.extend(self.host.transaction(operation, &statements).await?);
+            return Ok(answer);
+        }
+        let mut all = vec![head];
         all.extend(statements);
         let answer = self.host.transaction(operation, &all).await?;
         if result(&answer, 0)?.is_empty() {
@@ -593,10 +603,20 @@ impl<H: Sql + Send + Sync + ?Sized> PartStore for SqlParts<H> {
     ) -> StoreFuture<'a, Result<Rows, StoreError>> {
         Box::pin(async move {
             let part = part.0.to_string();
-            let statements = [SqlStatement {
-                sql: self.pick(&LOAD),
-                params: vec![&part, scope],
-            }];
+            let (from, to) = (u64::MIN.to_string(), i64::MAX.to_string());
+            let statements = [
+                if super::sim::mutated(super::sim::Mutation::LoadFromStart) {
+                    SqlStatement {
+                        sql: self.pick(&SCAN),
+                        params: vec![&part, scope, &from, &to],
+                    }
+                } else {
+                    SqlStatement {
+                        sql: self.pick(&LOAD),
+                        params: vec![&part, scope],
+                    }
+                },
+            ];
             let answer = self.host.transaction("plog_load", &statements).await?;
             rows(answer.into_iter().next().unwrap_or_default())
         })

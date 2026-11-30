@@ -29,6 +29,8 @@ use nanocode_turnlog::{
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
+mod bounds;
+
 pub use parted_sim::Mutation as PlogMutation;
 
 const LEASE_TICKS_MIN: u64 = 8;
@@ -579,6 +581,7 @@ fn record(after: &mut u64, index: usize, entries: &[Entry], ledger: &RefCell<Led
 }
 
 fn run(seed: u64, mutation: PlogMutation, stats: &mut PlogStats) -> Result<u64, String> {
+    bounds::check(seed, mutation)?;
     let mut rng = Rng::derive(seed, "plog");
     let shape = Shape::of(&mut rng);
     let count = NonZeroU32::new(shape.parts).ok_or("no partitions")?;
