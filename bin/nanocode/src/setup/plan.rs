@@ -32,11 +32,10 @@ pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<Str
     let origin = format!("http://127.0.0.1:{port}");
     let login = PlanLogin::new(client, format!("{origin}{PLAN_CALLBACK_PATH}"))?;
     let url = login.authorization_url()?;
-    let opened = open_browser && crate::extras::open_url(&url);
-    report.say(crate::login::browser_notice(
+    report.say(crate::login::browse_if(
         "the Google AI plan sign-in",
         &url,
-        opened,
+        open_browser,
     ));
     let received = receive(report, &listener, open_browser).await;
     report.release_codes();
@@ -88,15 +87,14 @@ async fn receive(
                 () = nanocode_platform::sleep(LOGIN_TIMEOUT) => Err(timeout.into()),
             }
         }
-        Report::Terminal if open_browser => nanocode_sync::select! {
+        Report::Terminal => nanocode_sync::select! {
             received = browser => Ok(received?),
+            Some(pasted) = ask("Paste the URL the browser ended on after signing in:".to_owned()),
+                if !open_browser => (!pasted.is_empty())
+                    .then_some(Received::Pasted(pasted))
+                    .ok_or_else(|| "no callback URL provided; run nanocode login google-ai-plan in a terminal or use /login google-ai-plan".into()),
             () = nanocode_platform::sleep(LOGIN_TIMEOUT) => Err(timeout.into()),
         },
-        Report::Terminal => ask("Paste the URL the browser ended on after signing in:".to_owned())
-            .await
-            .filter(|value| !value.is_empty())
-            .map(Received::Pasted)
-            .ok_or_else(|| "no callback URL provided; run nanocode login google-ai-plan in a terminal or use /login google-ai-plan".into()),
     }
 }
 
