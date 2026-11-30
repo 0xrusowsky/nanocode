@@ -1,4 +1,4 @@
-pub const COMMANDS: [(&str, &str, &str); 53] = [
+pub const COMMANDS: [(&str, &str, &str); 55] = [
     (
         "/model",
         "[model]",
@@ -42,8 +42,13 @@ pub const COMMANDS: [(&str, &str, &str); 53] = [
     ),
     (
         "/login",
-        "codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode",
-        "sign in with ChatGPT, Claude, Google (Antigravity subscription), Vertex AI, Tempo ID or OpenCode; explicit Google API key, gateway and Vertex configuration is preserved",
+        "[codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode]",
+        "sign in with ChatGPT, Claude, Google (Antigravity subscription), Vertex AI, Tempo ID or OpenCode; alone opens the provider picker; explicit Google API key, gateway and Vertex configuration is preserved",
+    ),
+    (
+        "/provider",
+        "[codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode]",
+        "choose a provider to sign in to (as /login)",
     ),
     (
         "/fund",
@@ -93,6 +98,11 @@ pub const COMMANDS: [(&str, &str, &str); 53] = [
         "token usage for the last turn and the session",
     ),
     ("/copy", "", "copy the last reply to the clipboard"),
+    (
+        "/mcp",
+        "[list]",
+        "list the MCP servers configured in mcp.json",
+    ),
     ("/theme", "[auto|dark|light]", "choose the theme"),
     ("/skills", "", "insert a skill from this workspace"),
     (

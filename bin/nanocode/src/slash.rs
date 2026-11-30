@@ -27,11 +27,24 @@ fn section(command: &str) -> &'static str {
         "/agents" | "/agent" | "/stop" | "/btw" | "/collapse" | "/split" | "/close" | "/zoom" => {
             SECTIONS[2]
         }
-        "/login" | "/fund" | "/account" | "/pass" => SECTIONS[5],
-        "/image" | "/img" | "/images" | "/paste" | "/detach" | "/copy" | "/skills" => SECTIONS[4],
+        "/login" | "/provider" | "/fund" | "/account" | "/pass" => SECTIONS[5],
+        "/image" | "/img" | "/images" | "/paste" | "/detach" | "/copy" | "/skills" | "/mcp" => {
+            SECTIONS[4]
+        }
         _ => SECTIONS[3],
     }
 }
+
+const PROVIDERS: [(&str, &str); 8] = [
+    ("codex", "ChatGPT sign-in for Codex models"),
+    ("claude", "Claude sign-in for Claude models"),
+    ("google", "Google sign-in for Gemini"),
+    ("antigravity", "Google's Antigravity subscription"),
+    ("google-ai-plan", "your Google AI plan's quota"),
+    ("vertex", "Vertex AI in a Google Cloud project"),
+    ("tempo", "Tempo ID, which pays for tools and tempo/ models"),
+    ("opencode", "OpenCode sign-in"),
+];
 
 #[derive(Clone, Copy)]
 pub enum Field {
@@ -209,6 +222,44 @@ impl App {
             HelpEntry::Command(command, true) => self.command(&command[1..]),
             HelpEntry::Command(command, false) => self.composer.set_text(format!("{command} ")),
         }
+    }
+
+    pub(crate) fn open_login(&mut self) {
+        let items = PROVIDERS
+            .iter()
+            .map(|(name, about)| PickerItem::choice(*name).detail(*about))
+            .collect();
+        let picker = Picker::new("Sign in", items).footer("enter signs in · esc cancel");
+        self.overlay = Some(Overlay::Picker(PickerPurpose::Login, picker));
+    }
+
+    pub(crate) fn login_picked(&mut self, index: usize) {
+        if let Some((name, _)) = PROVIDERS.get(index) {
+            self.login(name);
+        }
+    }
+
+    pub(crate) fn mcp_servers(&mut self) {
+        let path = self.home.join(crate::mcp_config::FILE);
+        let names = self
+            .host
+            .config
+            .clients
+            .mcp_server_names()
+            .collect::<Vec<_>>();
+        let report = match names.is_empty() {
+            true => format!(
+                "no MCP servers; add them under mcpServers in {} and restart",
+                path.display()
+            ),
+            false => format!(
+                "{} MCP server(s) from {}: {}",
+                names.len(),
+                path.display(),
+                names.join(", ")
+            ),
+        };
+        self.notice(NoticeLevel::Info, report);
     }
 
     pub(crate) fn reset_session(&mut self) {

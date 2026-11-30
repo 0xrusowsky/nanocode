@@ -245,6 +245,7 @@ pub enum PickerPurpose {
     Rewind(Vec<crate::rewind::Rewind>),
     Help(Vec<Option<crate::slash::HelpEntry>>),
     StatusLine,
+    Login,
 }
 
 pub enum Overlay {
@@ -2741,7 +2742,9 @@ impl App {
             "split" => self.split_side(),
             "close" => self.close_side(),
             "zoom" => self.zoom_pane(),
-            "login" => self.login(argument),
+            "login" | "provider" if argument.is_empty() => self.open_login(),
+            "login" | "provider" => self.login(argument),
+            "mcp" if matches!(argument, "" | "list") => self.mcp_servers(),
             "fund" => self.fund(argument),
             "default" | "defaults" => self.save_defaults(argument),
             "account" => self.account(),
@@ -3197,6 +3200,7 @@ impl App {
                 }
             }
             PickerPurpose::StatusLine => self.statusline_picked(index),
+            PickerPurpose::Login => self.login_picked(index),
             PickerPurpose::Recent(entries) => {
                 if let Some(entry) = entries.get(index) {
                     self.composer.set_text(entry.clone());
