@@ -11,6 +11,15 @@ pub(super) fn accept_delivery<'a>(
         if !command.wait_for_commit().await {
             return;
         }
+        if this.carried.contains(&command.message.id) {
+            this.admit(
+                command.message.id,
+                command.response,
+                MessageDisposition::Started,
+            )
+            .await;
+            return;
+        }
         let steer = if priority == MessagePriority::Urgent && this.active.is_some() {
             match this.registry.upgrade() {
                 Some(registry) => {
@@ -70,8 +79,14 @@ pub(super) fn accept_delivery<'a>(
         {
             let delegation = this.begin_delegation(command.message.id).await;
             let from_peers = from_peers(std::slice::from_ref(&command.message));
+            let ids = [command.message.id];
             match this
-                .start_turn(command.message.prompt(), capacity, from_peers, false)
+                .start_turn(
+                    command.message.prompt(),
+                    capacity,
+                    from_peers,
+                    Delivery::Messages(&ids),
+                )
                 .await
             {
                 Ok(Started::Prompt) => {
@@ -113,9 +128,10 @@ pub(super) fn start_turn<'a>(
     prompt: String,
     capacity: TurnCapacity,
     from_peers: bool,
-    initial: bool,
+    delivery: Delivery<'a>,
 ) -> RegistryFuture<'a, std::io::Result<Started>> {
     Box::pin(async move {
+        let initial = matches!(delivery, Delivery::Task);
         if this.active.is_some() {
             return Err(std::io::Error::other(format!(
                 "agent {} is not idle",
@@ -132,13 +148,22 @@ pub(super) fn start_turn<'a>(
             .registry
             .upgrade()
             .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+        let session_id = this
+            .agent
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?
+            .session_id()
+            .to_owned();
+        let pending = registry
+            .pending_turn(&this.root_session_id, this.id, &session_id)
+            .await?;
+        if let Some((id, _)) = &pending {
+            this.carry(id, &session_id).await;
+        }
         let agent = this
             .agent
             .as_ref()
             .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", this.id)))?;
-        let pending = registry
-            .pending_turn(&this.root_session_id, this.id, agent.session_id())
-            .await?;
         let pending = match pending {
             Some((id, input)) => Some((
                 id,
@@ -211,7 +236,11 @@ pub(super) fn start_turn<'a>(
                     Some(context) => context.prompt(prompt),
                     None => prompt,
                 };
-                nanocode_agent_core::PromptRequest::new(prompt)
+                let request = nanocode_agent_core::PromptRequest::new(prompt);
+                match crate::sim::mutated(crate::sim::Mutation::DeliveryFresh) {
+                    true => request,
+                    false => request.request_id(delivery.request_id(agent.session_id())),
+                }
             }
         };
         agent.set_parking(registry.hibernates() && !recovering);
@@ -261,12 +290,20 @@ pub(super) fn start_turn<'a>(
                 crate::durable::checkpoint_key(&encoded)
             );
             return match control.steer_with_id(message_id, prompt).await {
-                Ok(()) => Ok(Started::Prompt),
+                Ok(()) => {
+                    if let Delivery::Messages(ids) = delivery {
+                        this.carried.extend(ids.iter().copied());
+                    }
+                    Ok(Started::Prompt)
+                }
                 Err(NanocodeError::TurnNotSteerable | NanocodeError::TurnStopped) => {
                     Ok(Started::RecoveryOnly)
                 }
                 Err(error) => Err(std::io::Error::other(error)),
             };
+        }
+        if let Delivery::Messages(ids) = delivery {
+            this.carried.extend(ids.iter().copied());
         }
         Ok(Started::Prompt)
     })

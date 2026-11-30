@@ -18,7 +18,7 @@ use nanocode_agent_core::{
 use nanocode_sync::{Signal, mpsc, oneshot};
 use nanocode_trace::Instrument;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{
         Arc, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -126,6 +126,42 @@ struct Harness {
     parked: u64,
     submitted: Option<nanocode_platform::Instant>,
     closing: Arc<Signal>,
+    carried: BTreeSet<MessageId>,
+}
+
+#[derive(Clone, Copy)]
+enum Delivery<'a> {
+    Task,
+    Messages(&'a [MessageId]),
+}
+
+impl Delivery<'_> {
+    fn request_id(self, session_id: &str) -> String {
+        match self {
+            Self::Task => format!("subagent-task:{session_id}"),
+            Self::Messages(ids) => {
+                let ids = ids
+                    .iter()
+                    .map(MessageId::to_string)
+                    .collect::<Vec<_>>()
+                    .join("-");
+                format!("subagent-messages:{session_id}:{ids}")
+            }
+        }
+    }
+
+    fn carried(request_id: &str, session_id: &str) -> Vec<MessageId> {
+        let Some(ids) = request_id
+            .strip_prefix("subagent-messages:")
+            .and_then(|rest| rest.strip_prefix(session_id))
+            .and_then(|rest| rest.strip_prefix(':'))
+        else {
+            return Vec::new();
+        };
+        ids.split('-')
+            .map_while(|id| id.parse().ok().map(MessageId::new))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -333,6 +369,7 @@ pub(super) fn spawn(
             deferred: deferred_receiver,
             urgent: urgent_receiver,
             pending_deferred: VecDeque::new(),
+            carried: BTreeSet::new(),
             pending_urgent: VecDeque::new(),
             output_schema,
             contract: Contract::Pending {
@@ -494,10 +531,16 @@ impl Harness {
             .agent
             .as_ref()
             .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", self.id)))?;
+        let session_id = agent.session_id().to_owned();
         let (id, input) = registry
-            .pending_turn(&self.root_session_id, self.id, agent.session_id())
+            .pending_turn(&self.root_session_id, self.id, &session_id)
             .await?
             .ok_or_else(|| std::io::Error::other("the hibernated turn is not pending"))?;
+        self.carry(&id, &session_id).await;
+        let agent = self
+            .agent
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other(format!("agent {} is closed", self.id)))?;
         let recovered = agent
             .decode_durable_prompt(input)
             .map_err(std::io::Error::other)?;
@@ -589,7 +632,9 @@ impl Harness {
                 capacity,
                 response,
             } => {
-                let started = self.start_turn(prompt, capacity, false, true).await;
+                let started = self
+                    .start_turn(prompt, capacity, false, Delivery::Task)
+                    .await;
                 let _ = response.send(started.and_then(|started| match started {
                     Started::Prompt => Ok(()),
                     Started::RecoveryOnly => Err(std::io::Error::other(format!(
@@ -644,6 +689,15 @@ impl Harness {
     }
 
     async fn queue_delivery(&mut self, command: DeliveryCommand, priority: MessagePriority) {
+        if self.carried.contains(&command.message.id) {
+            self.admit(
+                command.message.id,
+                command.response,
+                MessageDisposition::Started,
+            )
+            .await;
+            return;
+        }
         let queue = match priority {
             MessagePriority::Deferred => &mut self.pending_deferred,
             MessagePriority::Urgent => &mut self.pending_urgent,
@@ -674,8 +728,14 @@ impl Harness {
                 .map(AgentMessage::prompt)
                 .collect::<Vec<_>>()
                 .join("\n\n");
+            let ids = batch.iter().map(|message| message.id).collect::<Vec<_>>();
             match self
-                .start_turn(prompt, capacity, from_peers(&batch), false)
+                .start_turn(
+                    prompt,
+                    capacity,
+                    from_peers(&batch),
+                    Delivery::Messages(&ids),
+                )
                 .await
             {
                 Ok(Started::RecoveryOnly) => {
@@ -693,6 +753,10 @@ impl Harness {
                         }
                     }
                     for message in batch.into_iter().rev() {
+                        if self.carried.contains(&message.id) {
+                            self.delivered(message.id).await;
+                            continue;
+                        }
                         match message.priority {
                             MessagePriority::Deferred => self.pending_deferred.push_front(message),
                             MessagePriority::Urgent => self.pending_urgent.push_front(message),
@@ -809,6 +873,32 @@ impl Harness {
         let _ = response.send(Ok(disposition));
     }
 
+    async fn delivered(&self, id: MessageId) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry
+                .message_delivered(&self.root_session_id, id, MessageDisposition::Started)
+                .await;
+        }
+    }
+
+    async fn carry(&mut self, request_id: &str, session_id: &str) {
+        let carried = Delivery::carried(request_id, session_id);
+        self.carried.extend(carried.iter().copied());
+        let mut queued = Vec::new();
+        for queue in [&mut self.pending_urgent, &mut self.pending_deferred] {
+            queue.retain(|message| {
+                let carried = carried.contains(&message.id);
+                if carried {
+                    queued.push(message.id);
+                }
+                !carried
+            });
+        }
+        for id in queued {
+            self.delivered(id).await;
+        }
+    }
+
     async fn begin_delegation(&self, id: MessageId) -> Option<DelegationChange> {
         let registry = self.registry.upgrade()?;
         registry
@@ -830,9 +920,9 @@ impl Harness {
         prompt: String,
         capacity: TurnCapacity,
         from_peers: bool,
-        initial: bool,
+        delivery: Delivery<'_>,
     ) -> std::io::Result<Started> {
-        turns::start_turn(self, prompt, capacity, from_peers, initial).await
+        turns::start_turn(self, prompt, capacity, from_peers, delivery).await
     }
 
     async fn stop_active(&mut self) -> std::io::Result<()> {
