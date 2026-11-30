@@ -423,10 +423,12 @@ impl Plan {
             stage: Stage::Opening(0),
             ready: VecDeque::new(),
             written: 0,
+            pending: None,
+            chunk_bytes: self.chunk_bytes(),
         };
         stream::unfold(Some(opening), |opening| async move {
             let mut opening = opening?;
-            match opening.advance().await {
+            match opening.coalesced().await {
                 Ok(Some(chunk)) => Some((Ok(chunk), Some(opening))),
                 Ok(None) => None,
                 Err(error) => Some((Err(error), None)),
@@ -447,6 +449,13 @@ impl Plan {
             "a collected plan has its planned length"
         );
         String::from_utf8(body).map_err(|error| ClaudeError::Protocol(error.to_string()))
+    }
+
+    fn chunk_bytes(&self) -> usize {
+        self.source
+            .as_ref()
+            .and_then(|source| usize::try_from(source.batch_bytes()).ok())
+            .unwrap_or(0)
     }
 
     async fn batch(&self, at: usize) -> Result<Batch, ClaudeError> {
@@ -539,9 +548,44 @@ struct Opening {
     stage: Stage,
     ready: VecDeque<Bytes>,
     written: usize,
+    pending: Option<Bytes>,
+    chunk_bytes: usize,
 }
 
 impl Opening {
+    async fn coalesced(&mut self) -> Result<Option<Bytes>, ClaudeError> {
+        let first = match self.pending.take() {
+            Some(chunk) => chunk,
+            None => match self.advance().await? {
+                Some(chunk) => chunk,
+                None => return Ok(None),
+            },
+        };
+        if first.len() >= self.chunk_bytes {
+            return Ok(Some(first));
+        }
+        let capacity = self.chunk_bytes.min(self.plan.length);
+        let mut joined = nanocode_bytes::BytesMut::with_capacity(capacity);
+        joined.extend_from_slice(&first);
+        let mut length = first.len();
+        drop(first);
+        while let Some(chunk) = self.advance().await? {
+            if length + chunk.len() > self.chunk_bytes {
+                self.pending = Some(chunk);
+                break;
+            }
+            length += chunk.len();
+            joined.extend_from_slice(&chunk);
+        }
+        let joined = joined.freeze();
+        assert_eq!(joined.len(), length, "a coalesced chunk holds its pieces");
+        assert!(
+            joined.len() <= self.chunk_bytes,
+            "a coalesced chunk stays within its batch bytes"
+        );
+        Ok(Some(joined))
+    }
+
     async fn advance(&mut self) -> Result<Option<Bytes>, ClaudeError> {
         loop {
             if let Some(chunk) = self.ready.pop_front() {
