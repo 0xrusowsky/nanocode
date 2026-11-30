@@ -61,10 +61,11 @@ pub enum FormatsMutation {
     ConversionDropsId,
     ConversionRepeats,
     ConversionOneWrite,
+    NodeListsLeaves,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -82,6 +83,7 @@ impl FormatsMutation {
         Self::ConversionDropsId,
         Self::ConversionRepeats,
         Self::ConversionOneWrite,
+        Self::NodeListsLeaves,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,6 +111,7 @@ impl FormatsMutation {
             Self::ConversionDropsId => "conversion_drops_id",
             Self::ConversionRepeats => "conversion_repeats",
             Self::ConversionOneWrite => "conversion_one_write",
+            Self::NodeListsLeaves => "node_lists_leaves",
         }
     }
 
@@ -132,7 +135,8 @@ impl FormatsMutation {
             | Self::SpineOneByOne
             | Self::ConversionDropsId
             | Self::ConversionRepeats
-            | Self::ConversionOneWrite => Rule::None,
+            | Self::ConversionOneWrite
+            | Self::NodeListsLeaves => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -160,7 +164,8 @@ impl FormatsMutation {
             | Self::SpineOneByOne
             | Self::ConversionDropsId
             | Self::ConversionRepeats
-            | Self::ConversionOneWrite => Gate::Deployed,
+            | Self::ConversionOneWrite
+            | Self::NodeListsLeaves => Gate::Deployed,
         }
     }
 
@@ -185,6 +190,7 @@ impl FormatsMutation {
             Self::ConversionDropsId => durability_sim::Mutation::ConversionDropsId,
             Self::ConversionRepeats => durability_sim::Mutation::ConversionRepeats,
             Self::ConversionOneWrite => durability_sim::Mutation::ConversionOneWrite,
+            Self::NodeListsLeaves => durability_sim::Mutation::NodeListsLeaves,
         }
     }
 

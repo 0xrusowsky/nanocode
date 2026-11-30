@@ -17,14 +17,14 @@ use crate::{
 };
 
 const STATE: &str = "sealed-head";
-const POINTS: [u64; 3] = [40, 220, 1_000];
+const POINTS: [u64; 5] = [40, 220, 1_000, 4_200, 30_000];
 const ADVANCES: u64 = 3;
 const WINDOW: u64 = 16;
 const GROWTH_MAX: u64 = 2;
 const STEER_PPM: u64 = 200_000;
 const FANOUT: u64 = 16;
-const SPINE_BATCHES: u64 = 1;
-const DESCENT_BATCHES: u64 = 2;
+const SPINE_BATCHES: u64 = 2;
+const DESCENT_BATCHES: u64 = 1;
 const CONVERTED: u64 = FANOUT * FANOUT + POINTS[0];
 const CONTINUED: u64 = 2 * FANOUT * FANOUT + FANOUT;
 const PACED: u64 = 30_000;
@@ -367,7 +367,7 @@ async fn excludes_fresh(live: &mut Live, sealed: u64) -> Result<u64, String> {
     let fresh = format!("fresh-{sealed}");
     let (state, pages, reads) = probe(live, &fresh).await?;
     if pages > levels(sealed)
-        || reads != SPINE_BATCHES
+        || reads > SPINE_BATCHES
         || !state.receipts_exclude(&fresh)
         || state.operation(&fresh).is_some()
     {
@@ -386,7 +386,7 @@ async fn reopen(live: &mut Live, sealed: u64) -> Result<(), String> {
         .await
         .map_err(|error| format!("sealed head: the receipt spine is read: {error}"))?;
     let reads = durability_sim::record_reads() - before;
-    if reads != SPINE_BATCHES {
+    if reads > SPINE_BATCHES {
         return Err(format!(
             "sealed head: a cold load after {sealed} sealed operations reads the receipt spine in {reads} round trips"
         ));
@@ -582,17 +582,22 @@ async fn paced(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
                 input: encoded(format!("again {operation_id}"))?,
             },
         );
-        if again.is_ok() || !state.receipts_exclude(&operation_id) {
+        if again.is_ok()
+            || !state.receipts_exclude(&operation_id)
+            || reads > SPINE_BATCHES + DESCENT_BATCHES
+        {
             return Err(format!(
-                "sealed head: sealed operation {operation_id} is not refused from a cold probe after converting {sealed} sealed operations"
+                "sealed head: sealed operation {operation_id} is not refused from a cold probe in at most {} round trips after converting {sealed} sealed operations ({reads})",
+                SPINE_BATCHES + DESCENT_BATCHES
             ));
         }
     }
     let fresh = format!("fresh-{sealed}");
     let (state, _, reads) = probe(&mut live, &fresh).await?;
-    if !state.receipts_exclude(&fresh) || state.operation(&fresh).is_some() {
+    if !state.receipts_exclude(&fresh) || state.operation(&fresh).is_some() || reads > SPINE_BATCHES
+    {
         return Err(format!(
-            "sealed head: new operation {fresh} is not excluded from a cold probe after converting {sealed} sealed operations"
+            "sealed head: new operation {fresh} is not excluded from a cold probe in at most {SPINE_BATCHES} round trips after converting {sealed} sealed operations ({reads})"
         ));
     }
     stats.paced_round_trips = stats.paced_round_trips.max(trips.max(reads));
