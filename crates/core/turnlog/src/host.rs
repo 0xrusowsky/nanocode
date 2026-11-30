@@ -11,7 +11,7 @@ pub type ScopeRows = Vec<(u64, String)>;
 
 /// A reader's saved state for a scope at a seq, kept beside its rows: what it folded from
 /// every row before seq, under a version the reader names. The log treats version and body as
-/// opaque text and keeps one per scope, the last one saved.
+/// opaque text and keeps one per scope, the newest one saved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCheckpoint {
     pub seq: u64,
@@ -221,9 +221,17 @@ const CHECKPOINT_CLEAR: Dialects = [
     "DELETE FROM nanocode_checkpoint WHERE scope = ?1",
     "DELETE FROM nanocode_checkpoint WHERE scope = $1::text",
 ];
-const CHECKPOINT_SAVE: Dialects = [
+const CHECKPOINT_INSERT: Dialects = [
     "INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) VALUES (?1, CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5, ?6)",
     "INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) VALUES ($1::text, CAST($2::text AS INTEGER), CAST($3::text AS INTEGER), CAST($4::text AS BIGINT), $5::text, $6::text)",
+];
+const CHECKPOINT_SAVE: Dialects = [
+    "INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) SELECT ?1, CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5, ?6 WHERE NOT EXISTS (SELECT 1 FROM nanocode_checkpoint WHERE scope = ?1 AND seq > CAST(?4 AS INTEGER)) ON CONFLICT (scope, part) DO UPDATE SET parts = excluded.parts, seq = excluded.seq, version = excluded.version, body = excluded.body WHERE nanocode_checkpoint.seq <= excluded.seq",
+    "INSERT INTO nanocode_checkpoint (scope, part, parts, seq, version, body) SELECT $1::text, CAST($2::text AS INTEGER), CAST($3::text AS INTEGER), CAST($4::text AS BIGINT), $5::text, $6::text WHERE NOT EXISTS (SELECT 1 FROM nanocode_checkpoint WHERE scope = $1::text AND seq > CAST($4::text AS BIGINT)) ON CONFLICT (scope, part) DO UPDATE SET parts = excluded.parts, seq = excluded.seq, version = excluded.version, body = excluded.body WHERE nanocode_checkpoint.seq <= excluded.seq",
+];
+const CHECKPOINT_PRUNE: Dialects = [
+    "DELETE FROM nanocode_checkpoint WHERE scope = ?1 AND (seq < (SELECT max(seq) FROM nanocode_checkpoint WHERE scope = ?1) OR (seq = CAST(?2 AS INTEGER) AND part >= CAST(?3 AS INTEGER)))",
+    "DELETE FROM nanocode_checkpoint WHERE scope = $1::text AND (seq < (SELECT max(seq) FROM nanocode_checkpoint WHERE scope = $1::text) OR (seq = CAST($2::text AS BIGINT) AND part >= CAST($3::text AS INTEGER)))",
 ];
 const DROP: Dialects = [
     "DELETE FROM nanocode_log WHERE scope = ?1 AND seq >= CAST(?2 AS INTEGER) AND seq < CAST(?3 AS INTEGER)",
@@ -767,7 +775,8 @@ pub(crate) async fn load_checkpoint<H: Sql + ?Sized>(
 }
 
 /// Replaces the scope's checkpoint in nanocode_checkpoint, which the caller has created, in one
-/// transaction, so a reader sees the old one or the new one whole.
+/// transaction, unless it holds a newer one, so a reader sees the newest one saved whole. Writers
+/// racing on one scope meet on its part 0 row and never violate its key.
 pub(crate) async fn store_checkpoint<H: Sql + ?Sized>(
     host: &H,
     scope: &str,
@@ -776,14 +785,29 @@ pub(crate) async fn store_checkpoint<H: Sql + ?Sized>(
     let bodies = split(&checkpoint.body, CHECKPOINT_PART_BYTES);
     let numbers: Vec<String> = (0..bodies.len()).map(|part| part.to_string()).collect();
     let (parts, seq) = (bodies.len().to_string(), checkpoint.seq.to_string());
-    let mut statements = vec![SqlStatement {
-        sql: host.dialect().pick(&CHECKPOINT_CLEAR),
-        params: vec![scope],
-    }];
+    let plain = crate::sim::mutated(crate::sim::Mutation::CheckpointPlainInsert);
+    let mut statements = Vec::with_capacity(bodies.len() + 1);
+    if plain {
+        statements.push(SqlStatement {
+            sql: host.dialect().pick(&CHECKPOINT_CLEAR),
+            params: vec![scope],
+        });
+    }
+    let save = if plain {
+        &CHECKPOINT_INSERT
+    } else {
+        &CHECKPOINT_SAVE
+    };
     for (number, body) in numbers.iter().zip(&bodies) {
         statements.push(SqlStatement {
-            sql: host.dialect().pick(&CHECKPOINT_SAVE),
+            sql: host.dialect().pick(save),
             params: vec![scope, number, &parts, &seq, &checkpoint.version, body],
+        });
+    }
+    if !plain {
+        statements.push(SqlStatement {
+            sql: host.dialect().pick(&CHECKPOINT_PRUNE),
+            params: vec![scope, &seq, &parts],
         });
     }
     host.transaction("turn_log_save_checkpoint", &statements)
@@ -1044,6 +1068,13 @@ impl LogHost for MemoryLog {
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
         let saved = Arc::new(checkpoint.clone());
         self.memory.update(|memory| {
+            if memory
+                .checkpoints
+                .get(scope)
+                .is_some_and(|kept| kept.seq > saved.seq)
+            {
+                return;
+            }
             memory
                 .checkpoints
                 .insert(Arc::from(scope), Arc::clone(&saved));

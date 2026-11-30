@@ -20,6 +20,7 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod checkpoints;
 mod queue;
 
 const COMMITS: Range<u64> = 1..8;
@@ -71,10 +72,11 @@ pub enum AppendMutation {
     SettleReloadsLog,
     RangesPerStatement,
     RangesTextOrder,
+    CheckpointPlainInsert,
 }
 
 impl AppendMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::None,
         Self::RetrySkipsReadBack,
         Self::ConflictSkipsReadBack,
@@ -88,6 +90,7 @@ impl AppendMutation {
         Self::SettleReloadsLog,
         Self::RangesPerStatement,
         Self::RangesTextOrder,
+        Self::CheckpointPlainInsert,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -111,6 +114,7 @@ impl AppendMutation {
             Self::SettleReloadsLog => "settle_reloads_log",
             Self::RangesPerStatement => "ranges_per_statement",
             Self::RangesTextOrder => "ranges_text_order",
+            Self::CheckpointPlainInsert => "checkpoint_plain_insert",
         }
     }
 
@@ -137,6 +141,7 @@ impl AppendMutation {
             Self::SettleReloadsLog => Rule::SettleReloadsLog,
             Self::RangesPerStatement => Rule::RangesPerStatement,
             Self::RangesTextOrder => Rule::RangesTextOrder,
+            Self::CheckpointPlainInsert => Rule::CheckpointPlainInsert,
         }
     }
 }
@@ -160,6 +165,8 @@ pub struct AppendStats {
     pub queued_refusals: u64,
     pub settles: u64,
     pub settle_rows_read: u64,
+    pub checkpoint_races: u64,
+    pub checkpoint_waits: u64,
 }
 
 impl AppendStats {
@@ -181,6 +188,8 @@ impl AppendStats {
         self.queued_refusals += other.queued_refusals;
         self.settles += other.settles;
         self.settle_rows_read += other.settle_rows_read;
+        self.checkpoint_races += other.checkpoint_races;
+        self.checkpoint_waits += other.checkpoint_waits;
     }
 }
 
@@ -515,6 +524,7 @@ impl Database {
 
 struct Model {
     database: Atom<Database>,
+    checkpoints: Atom<checkpoints::Table>,
 }
 
 impl Sql for Model {
@@ -523,6 +533,10 @@ impl Sql for Model {
         _operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        if !self.database.read(|database| database.migrating) && checkpoints::handles(statements)
+        {
+            return Box::pin(checkpoints::transaction(&self.checkpoints, statements));
+        }
         let (answer, pause, delay) = self.database.update(|database| {
             let inserts = statements
                 .iter()
@@ -1093,7 +1107,10 @@ async fn world(
         Ok(()) => match world.abandoned_in_flight(rng).await {
             Ok(()) => match world.conflicting(rng).await {
                 Ok(()) => match world.queue(clock, rng).await {
-                    Ok(()) => world.ranged(rng).await.err(),
+                    Ok(()) => match world.ranged(rng).await {
+                        Ok(()) => world.checkpoints(rng).await.err(),
+                        Err(wrong) => Some(wrong),
+                    },
                     Err(wrong) => Some(wrong),
                 },
                 Err(wrong) => Some(wrong),
@@ -1125,6 +1142,7 @@ fn seeded(seed: u64, clock: &Arc<Clock>, mutation: AppendMutation) -> Outcome {
             migrating: true,
             ..Database::default()
         }),
+        checkpoints: Atom::new(checkpoints::Table::new(Rng::derive(seed, "append checkpoints"))),
     });
     log_sim::mutate(mutation.rule());
     log_sim::force(stamped.then_some(Format::Stamped));
