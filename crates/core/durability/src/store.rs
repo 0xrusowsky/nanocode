@@ -569,7 +569,7 @@ pub trait StoreHandles: Send + Sync {
 pub trait MemoryBudgeted: Send + Sync {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget);
 
-    fn loaded(&self) -> StoreFuture<'_, ()> {
+    fn loaded<'a>(&'a self, _state_id: &'a str) -> StoreFuture<'a, ()> {
         Box::pin(std::future::ready(()))
     }
 }

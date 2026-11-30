@@ -63,10 +63,11 @@ pub enum Mutation {
     PagesResident,
     AdoptionLeavesOldWriters,
     DefaultUnbounded,
+    ChildLoadsReleaseParent,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -110,6 +111,7 @@ impl Mutation {
         Self::PagesResident,
         Self::AdoptionLeavesOldWriters,
         Self::DefaultUnbounded,
+        Self::ChildLoadsReleaseParent,
     ];
 
     #[must_use]
@@ -173,6 +175,7 @@ impl Mutation {
             Self::PagesResident => "pages_resident",
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
             Self::DefaultUnbounded => "default_unbounded",
+            Self::ChildLoadsReleaseParent => "child_loads_release_parent",
         }
     }
 
@@ -210,6 +213,30 @@ pub fn serves(log: &crate::one_log::OneLog) -> bool {
 #[must_use]
 pub fn kept_plain_bytes(log: &crate::one_log::OneLog) -> u64 {
     log.kept_plain_bytes()
+}
+
+#[must_use]
+pub fn reads_released(log: &crate::one_log::OneLog) -> u64 {
+    log.reads_released()
+}
+
+#[must_use]
+pub fn child_reads_released(log: &crate::one_log::OneLog, state: &str) -> Option<u64> {
+    log.opened_child(state).map(|child| child.reads_released())
+}
+
+#[must_use]
+pub fn memory_budget(log: &crate::one_log::OneLog) -> Option<nanocode_sync::Budget> {
+    log.memory_budget()
+}
+
+#[must_use]
+pub fn child_memory_budget(
+    log: &crate::one_log::OneLog,
+    state: &str,
+) -> Option<nanocode_sync::Budget> {
+    log.opened_child(state)
+        .and_then(|child| child.memory_budget())
 }
 
 pub(crate) fn claim_landed(sealed: bool) {

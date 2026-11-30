@@ -75,10 +75,11 @@ pub enum SpawnBurstMutation {
     ChildSnapshotsEveryRow,
     FacadeOnlyChildScope,
     NewChildReplaysHistory,
+    ChildLoadsReleaseParent,
 }
 
 impl SpawnBurstMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::None,
         Self::ChildNeverAnswers,
         Self::ReplayRespawns,
@@ -92,6 +93,7 @@ impl SpawnBurstMutation {
         Self::ChildSnapshotsEveryRow,
         Self::FacadeOnlyChildScope,
         Self::NewChildReplaysHistory,
+        Self::ChildLoadsReleaseParent,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -115,6 +117,7 @@ impl SpawnBurstMutation {
             Self::ChildSnapshotsEveryRow => "child_snapshots_every_row",
             Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::NewChildReplaysHistory => "new_child_replays_history",
+            Self::ChildLoadsReleaseParent => "child_loads_release_parent",
         }
     }
 
@@ -802,6 +805,9 @@ fn simulate(seed: u64, mutation: SpawnBurstMutation, only: Option<&str>) -> Run 
         }
         SpawnBurstMutation::FacadeOnlyChildScope => {
             nanocode::turnlog::thread_scope_sim::Mutation::FacadeOnlyChildScope
+        }
+        SpawnBurstMutation::ChildLoadsReleaseParent => {
+            nanocode::turnlog::thread_scope_sim::Mutation::ChildLoadsReleaseParent
         }
         _ => nanocode::turnlog::thread_scope_sim::Mutation::None,
     });

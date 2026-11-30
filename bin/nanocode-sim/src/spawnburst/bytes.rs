@@ -29,6 +29,7 @@ use crate::{
 
 pub(super) const LEGACY_SCOPE_BYTES: u64 = 1_024;
 pub(super) const RESIDENT_SCOPE_BYTES: u64 = 2_560;
+const CHILD_LOAD_BUDGET_BYTES: u64 = 64 << 20;
 const TURNS: Range<u64> = 1..3;
 const FACTS_PER_TURN: Range<u64> = 1..4;
 const FACT_TEXT_BYTES: Range<u64> = 32..2_048;
@@ -498,7 +499,44 @@ async fn legacy_burst(
         spawned == children || layout == ChildScope::Parent,
         "every child in its own scope is recorded on the parent"
     );
+    if layout == ChildScope::Own && children > 0 {
+        child_load_scoped(&parent).await?;
+    }
     Ok(meter.written().since(before))
+}
+
+async fn child_load_scoped(parent: &Legacy) -> Result<(), String> {
+    use nanocode::turnlog::thread_scope_sim::{
+        child_memory_budget, child_reads_released, memory_budget, reads_released,
+    };
+    let id = child_id(0);
+    let budget = nanocode_sync::Budget::bounded(CHILD_LOAD_BUDGET_BYTES);
+    let store = nanocode::session_store(parent.log.store())
+        .map_err(|error| error.to_string())?
+        .with_memory_budget(budget.clone());
+    let released = reads_released(&parent.log);
+    let child_released = child_reads_released(&parent.log, &id).unwrap_or(0);
+    store
+        .load(&id)
+        .await
+        .map_err(|error| format!("child {id} does not load from its parent's store: {error}"))?;
+    if reads_released(&parent.log) != released {
+        return Err(format!("child {id}'s load released its parent's reads"));
+    }
+    if child_reads_released(&parent.log, &id) != Some(child_released + 1) {
+        return Err(format!(
+            "child {id}'s load released none of its own writer's reads"
+        ));
+    }
+    if !memory_budget(&parent.log).is_some_and(|parent| parent.same(&budget)) {
+        return Err("the parent's writer lost its store's memory budget".to_owned());
+    }
+    if !child_memory_budget(&parent.log, &id).is_some_and(|child| child.same(&budget)) {
+        return Err(format!(
+            "child {id}'s writer runs without its store's memory budget"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn legacy(seed: u64, children: u64, layout: ChildScope) -> Result<Written, String> {

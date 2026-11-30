@@ -820,6 +820,14 @@ impl OneLog {
         self.log.kept_plain_bytes()
     }
 
+    pub(crate) fn reads_released(&self) -> u64 {
+        self.log.reads_released()
+    }
+
+    pub(crate) fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
+        self.log.memory_budget()
+    }
+
     pub(crate) fn owner_tokens(&self) -> Vec<(String, OwnerToken)> {
         self.owners.read(|owners| {
             owners
@@ -2539,11 +2547,16 @@ impl ParentStore {
 
 impl crate::durability::MemoryBudgeted for OneLog {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget) {
+        self.budget_children(&budget);
         self.log.set_memory_budget(budget);
     }
 
-    fn loaded(&self) -> crate::durability::StoreFuture<'_, ()> {
-        Box::pin(self.log.release_reads())
+    fn loaded<'a>(&'a self, state_id: &'a str) -> crate::durability::StoreFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(log) = self.loaded_log(state_id) {
+                log.log.release_reads().await;
+            }
+        })
     }
 }
 

@@ -2703,6 +2703,8 @@ impl Follower {
             fenced,
             kept_plain_bytes,
             letters,
+            memory_budget: nanocode_sync::Atom::new(None),
+            reads_released: AtomicU64::new(0),
             queued,
             queue_depth_max,
             finished,
@@ -2980,6 +2982,8 @@ pub struct TurnLog {
     fenced: Arc<AtomicBool>,
     kept_plain_bytes: Arc<AtomicU64>,
     letters: mpsc::UnboundedSender<Job>,
+    memory_budget: nanocode_sync::Atom<Option<Budget>>,
+    reads_released: AtomicU64,
     queued: Arc<AtomicU32>,
     queue_depth_max: Arc<AtomicU32>,
     finished: Arc<AtomicU64>,
@@ -3183,18 +3187,30 @@ impl TurnLog {
     }
 
     pub fn set_memory_budget(&self, budget: Budget) {
+        self.memory_budget.set(Some(budget.clone()));
         self.configure(move |writing| writing.writer.chains.budgeted(budget));
+    }
+
+    #[must_use]
+    pub fn memory_budget(&self) -> Option<Budget> {
+        self.memory_budget.get().as_ref().clone()
     }
 
     pub async fn release_reads(&self) {
         if crate::sim::mutated(crate::sim::Mutation::PlainsKeptAfterLoad) {
             return;
         }
+        self.reads_released.fetch_add(1, Ordering::AcqRel);
         let posted = self.post(Kind::Read, true, |writing| {
             writing.writer.chains.release();
             Box::pin(std::future::ready(()))
         });
         answered(self.served(posted.replied).await);
+    }
+
+    #[must_use]
+    pub fn reads_released(&self) -> u64 {
+        self.reads_released.load(Ordering::Acquire)
     }
 
     #[must_use]

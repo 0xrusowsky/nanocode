@@ -204,6 +204,7 @@ struct Opener {
 }
 
 pub(crate) struct Children {
+    memory_budget: Atom<Option<nanocode_sync::Budget>>,
     opener: Option<Opener>,
     setting: Atom<ChildScope>,
     spawned: AtomMap<String, Cell>,
@@ -217,6 +218,7 @@ impl Children {
         spawned: Vec<String>,
     ) -> Self {
         let children = Self {
+            memory_budget: Atom::new(None),
             opener: host.map(|host| Opener {
                 host,
                 policy: policy.clone(),
@@ -325,11 +327,42 @@ impl OneLog {
             return Ok(None);
         };
         let scope = child_scope(self.scope(), state);
+        let budget = self.children.memory_budget.get().as_ref().clone();
         let child = cell
-            .get_or_try_init(|| legacy::child(Arc::clone(&opener.host), scope, &opener.policy))
+            .get_or_try_init(|| async {
+                let child = legacy::child(Arc::clone(&opener.host), scope, &opener.policy).await?;
+                if let Some(budget) = budget {
+                    child.log.set_memory_budget(budget);
+                }
+                Ok::<_, StoreError>(child)
+            })
             .await?;
         child.children.setting.set(self.child_scope());
         Ok(Some(Arc::clone(child)))
+    }
+
+    pub(crate) fn budget_children(&self, budget: &nanocode_sync::Budget) {
+        if sim::mutated(sim::Mutation::ChildLoadsReleaseParent) {
+            return;
+        }
+        self.children.memory_budget.set(Some(budget.clone()));
+        for child in self.opened_children() {
+            child.log.set_memory_budget(budget.clone());
+        }
+    }
+
+    pub(crate) fn loaded_log(&self, state: &str) -> Option<Arc<OneLog>> {
+        if sim::mutated(sim::Mutation::ChildLoadsReleaseParent) || !self.spawned(state) {
+            return self.this.upgrade();
+        }
+        self.opened_child(state)
+    }
+
+    pub(crate) fn opened_child(&self, state: &str) -> Option<Arc<OneLog>> {
+        self.children
+            .spawned
+            .get(state)
+            .and_then(|cell| cell.get().cloned())
     }
 
     async fn target(self: &Arc<Self>, state: &str) -> Result<Arc<OneLog>, StoreError> {

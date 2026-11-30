@@ -510,6 +510,7 @@ default_table='
 1 canary_spawn_burst_restored_child_takes_turns canary:32 --scenario spawn_burst --mutation restored_child_takes_turns --invariant restored_child_no_turns
 4 spawn_burst_child_bytes pass --scenario spawn_burst --invariant child_bytes
 1 canary_spawn_burst_child_snapshots_every_row canary:16 --scenario spawn_burst --mutation child_snapshots_every_row --invariant child_bytes
+1 canary_spawn_burst_child_loads_release_parent canary:16 --scenario spawn_burst --mutation child_loads_release_parent --invariant child_bytes
 4 spawn_burst_child_placement pass --scenario spawn_burst --invariant child_placement
 1 spawn_burst_plain pass --scenario spawn_burst --wiring plain
 1 canary_spawn_burst_facade_only_child_scope canary:16 --scenario spawn_burst --mutation facade_only_child_scope --invariant child_placement

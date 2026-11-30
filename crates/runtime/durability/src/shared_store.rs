@@ -272,9 +272,9 @@ impl SharedStore {
         })
     }
 
-    pub(crate) async fn loaded(&self) {
+    pub(crate) async fn loaded(&self, state_id: &str) {
         if let Some(budgeted) = &self.budgeted {
-            budgeted.loaded().await;
+            budgeted.loaded(state_id).await;
         }
     }
 
