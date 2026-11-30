@@ -2027,6 +2027,8 @@ fn packed(
     let mut base = 0;
     let mut starts = VecDeque::new();
     let mut tail = Vec::new();
+    let blobs = fold.archived_blobs(keep_fact);
+    let mut archived = Archived::default();
     fold.head_records(keep, keep_fact, index, |record| {
         if packer.plain() > 0 {
             line.push(b'\n');
@@ -2034,9 +2036,11 @@ fn packed(
         let start = base + tail.len() + line.len();
         crate::record::write(&record, &mut line)?;
         packer.write(&line)?;
+        let kept = sealed(&record, &blobs);
+        archived.count(start, base + tail.len() + line.len(), kept);
         tail.extend_from_slice(&line);
         line.clear();
-        starts.push_back((start, sealed(&record)));
+        starts.push_back((start, kept || head_kept()));
         let end = base + tail.len();
         while let (Some(&(_, false)), Some(&(next, _))) = (starts.front(), starts.get(1)) {
             if end - next < WINDOW {
@@ -2053,6 +2057,7 @@ fn packed(
         Ok(())
     })?;
     let start = starts.front().map_or(0, |&(start, _)| start);
+    archived.suffixed(start);
     let packed = packer.finish(SNAPSHOT, spare)?;
     Ok(Snapshot {
         base,
@@ -2325,15 +2330,47 @@ fn segment_rows(stored: Vec<(u64, String)>, recorded: Option<u64>) -> Vec<(u64, 
     unsectioned(stored)
 }
 
-fn sealed(record: &Record) -> bool {
+fn sealed(record: &Record, blobs: &BTreeSet<String>) -> bool {
     match record {
         Record::Event { .. } | Record::Fact { .. } => true,
-        Record::Stored { key, .. } => !key.contains('\n'),
+        Record::Stored { key, .. } => blobs.contains(key),
         _ => false,
     }
 }
 
-fn suffix(plain: &str, events: usize) -> Option<&str> {
+fn head_kept() -> bool {
+    crate::sim::mutated(crate::sim::Mutation::ArchiveKeepsHead)
+}
+
+#[derive(Default)]
+struct Archived {
+    end: usize,
+    first_read: Option<usize>,
+    starts: VecDeque<usize>,
+}
+
+impl Archived {
+    fn count(&mut self, start: usize, end: usize, read: bool) {
+        assert!(start < end, "a head record holds bytes");
+        assert!(start >= self.end, "head records arrive in order");
+        self.end = end;
+        if read && self.first_read.is_none() {
+            self.first_read = Some(start);
+        }
+        self.starts.push_back(start);
+        while self.starts.get(1).is_some_and(|&next| next + WINDOW <= end) {
+            self.starts.pop_front();
+        }
+    }
+
+    fn suffixed(&self, start: usize) {
+        let window = self.starts.front().copied().unwrap_or(self.end);
+        let needed = self.first_read.map_or(window, |read| read.min(window));
+        crate::sim::archived(self.end - start, self.end - needed);
+    }
+}
+
+fn suffix<'a>(plain: &'a str, events: usize, blobs: &BTreeSet<String>) -> Option<&'a str> {
     let floor = plain.len().saturating_sub(WINDOW);
     if floor == 0 {
         return None;
@@ -2342,7 +2379,10 @@ fn suffix(plain: &str, events: usize) -> Option<&str> {
     while start > floor || found < events {
         let boundary = plain[..cut].rfind('\n')? + 1;
         if let Ok(records) = crate::decode(&plain[boundary..start]) {
-            found += records.iter().filter(|record| sealed(record)).count();
+            found += records
+                .iter()
+                .filter(|record| sealed(record, blobs) || head_kept())
+                .count();
             start = boundary;
         }
         cut = boundary - 1;
@@ -2358,8 +2398,10 @@ struct Previous {
 }
 
 impl Previous {
-    fn of(seq: u64, parts: usize, bytes: usize, plain: &str, events: usize) -> Option<Self> {
-        suffix(plain, events).map(|suffix| Self {
+    fn of(seq: u64, parts: usize, bytes: usize, plain: &str, fold: &Fold) -> Option<Self> {
+        let blobs = fold.archived_blobs(fold.resident_fact_floor());
+        let events = fold.events().len() + fold.facts().count() + blobs.len();
+        suffix(plain, events, &blobs).map(|suffix| Self {
             bytes,
             parts,
             seq,
@@ -2592,15 +2634,7 @@ impl Follower {
             if let Some((seq, parts)) = last
                 && row.seq == seq
             {
-                self.previous = Previous::of(
-                    seq,
-                    parts,
-                    row.bytes,
-                    &row.plain,
-                    self.fold.events().len()
-                        + self.fold.facts().count()
-                        + self.fold.unowned_stored(),
-                );
+                self.previous = Previous::of(seq, parts, row.bytes, &row.plain, &self.fold);
             }
             self.fold.release();
             self.history.extend(row.plain.as_bytes());

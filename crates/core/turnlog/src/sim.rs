@@ -58,6 +58,7 @@ pub enum Mutation {
     EstimatedTrialWrites,
     SegmentEndsIgnored,
     ReadsPerJob,
+    ArchiveKeepsHead,
     RangesPerStatement,
     RetiredInline,
     RootUnpaged,
@@ -96,6 +97,8 @@ thread_local! {
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
@@ -240,6 +243,17 @@ pub fn linked_decodes() -> (u64, u64) {
 
 pub(crate) fn decoded_linked(seq: u64) {
     LINKED_DECODES.with_borrow_mut(|decodes| *decodes.entry(seq).or_default() += 1);
+}
+
+pub(crate) fn archived(suffix_bytes: usize, bound_bytes: usize) {
+    ARCHIVES.set(ARCHIVES.get() + 1);
+    let past = suffix_bytes.saturating_sub(bound_bytes) as u64;
+    ARCHIVED_PAST.set(ARCHIVED_PAST.get().max(past));
+}
+
+#[must_use]
+pub fn archived_past() -> (u64, u64) {
+    (ARCHIVES.replace(0), ARCHIVED_PAST.replace(0))
 }
 
 #[must_use]

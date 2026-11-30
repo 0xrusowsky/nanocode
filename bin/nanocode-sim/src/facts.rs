@@ -55,10 +55,11 @@ pub enum FactsMutation {
     SealedRelowered,
     FactsResident,
     BlobsResident,
+    ArchiveKeepsHead,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -67,6 +68,7 @@ impl FactsMutation {
         Self::SealedRelowered,
         Self::FactsResident,
         Self::BlobsResident,
+        Self::ArchiveKeepsHead,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -80,6 +82,7 @@ impl FactsMutation {
             Self::SealedRelowered => "sealed_relowered",
             Self::FactsResident => "facts_resident",
             Self::BlobsResident => "blobs_resident",
+            Self::ArchiveKeepsHead => "archive_keeps_head",
         }
     }
 
@@ -240,6 +243,7 @@ struct FactsStats {
     cached: u64,
     stale: u64,
     imported: u64,
+    archives: u64,
 }
 
 struct World {
@@ -451,6 +455,13 @@ impl World {
             return Ok(());
         }
         self.snapshots = snapshots;
+        let (archives, past) = nanocode_turnlog::sim::archived_past();
+        self.stats.archives += archives;
+        if past > 0 {
+            return Err(format!(
+                "a snapshot keeps {past} bytes for its archive past its own events, facts, blob bodies, one record and the compression window"
+            ));
+        }
         let (resident, next, bodies, markers) = ready(self.log.read(|fold| {
             let markers = fold
                 .facts()
@@ -853,6 +864,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::BlobsResident => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::BlobsResident);
+        }
+        FactsMutation::ArchiveKeepsHead => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::ArchiveKeepsHead);
         }
         _ => {}
     }

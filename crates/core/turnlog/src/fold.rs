@@ -3307,6 +3307,18 @@ impl Fold {
         self.stored.keys().filter(|key| !key.contains('\n')).count()
     }
 
+    pub(crate) fn archived_blobs(&self, keep_fact: u64) -> BTreeSet<String> {
+        let cut = self.fact_cut(keep_fact);
+        self.blob_keys(|seq| seq >= cut)
+            .into_iter()
+            .filter(|key| self.stored.contains_key(key))
+            .collect()
+    }
+
+    pub(crate) const fn resident_fact_floor(&self) -> u64 {
+        self.fact_base + 1
+    }
+
     #[must_use]
     pub fn unsealed(&self) -> Option<Segment> {
         self.kept.map(|(first, last)| Segment {

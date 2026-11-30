@@ -74,10 +74,11 @@ pub enum OneLogFactsMutation {
     OpeningSkipsOwnTail,
     ContentRefUngated,
     ContentRefDropped,
+    ArchiveKeepsHead,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -101,6 +102,7 @@ impl OneLogFactsMutation {
         Self::OpeningSkipsOwnTail,
         Self::ContentRefUngated,
         Self::ContentRefDropped,
+        Self::ArchiveKeepsHead,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -134,6 +136,7 @@ impl OneLogFactsMutation {
             Self::OpeningSkipsOwnTail => "opening_skips_own_tail",
             Self::ContentRefUngated => "content_ref_ungated",
             Self::ContentRefDropped => "content_ref_dropped",
+            Self::ArchiveKeepsHead => "archive_keeps_head",
         }
     }
 
@@ -169,7 +172,8 @@ impl OneLogFactsMutation {
             | Self::ScopedInputLowered
             | Self::CacheInline
             | Self::ContentRefUngated
-            | Self::ContentRefDropped => facts_sim::Mutation::None,
+            | Self::ContentRefDropped
+            | Self::ArchiveKeepsHead => facts_sim::Mutation::None,
         }
     }
 }
@@ -199,6 +203,7 @@ pub struct OneLogFactsStats {
     pub sealed_unheld: u64,
     pub referred: u64,
     pub refs_refused: u64,
+    pub archives: u64,
 }
 
 impl OneLogFactsStats {
@@ -226,6 +231,7 @@ impl OneLogFactsStats {
         self.sealed_unheld += other.sealed_unheld;
         self.referred += other.referred;
         self.refs_refused += other.refs_refused;
+        self.archives += other.archives;
     }
 }
 
@@ -1120,6 +1126,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         OneLogFactsMutation::ContentRefUngated => {
             nanocode_turnlog::sim::Mutation::ContentRefUngated
         }
+        OneLogFactsMutation::ArchiveKeepsHead => nanocode_turnlog::sim::Mutation::ArchiveKeepsHead,
         _ => nanocode_turnlog::sim::Mutation::None,
     });
     nanocode_durability_core::sim::mutate(match mutation {
@@ -1170,6 +1177,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         shape: String::new(),
     };
     let steps = rng.range(STEPS.start, STEPS.end);
+    let _ = nanocode_turnlog::sim::archived_past();
     let mut wrong = world.open().err();
     for step in 0..steps {
         if wrong.is_some() {
@@ -1185,6 +1193,13 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     }
     if wrong.is_none() && !refers {
         wrong = world.refused(&mut rng).err();
+    }
+    let (archives, past) = nanocode_turnlog::sim::archived_past();
+    world.stats.archives += archives;
+    if wrong.is_none() && past > 0 {
+        wrong = Some(format!(
+            "a snapshot keeps {past} bytes for its archive past its own events, facts, blob bodies, one record and the compression window"
+        ));
     }
     nanocode_turnlog::sim::release_model_out_refs(false);
     facts_sim::mutate(facts_sim::Mutation::None);

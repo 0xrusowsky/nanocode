@@ -542,6 +542,7 @@ default_table='
 1 canary_one_log_facts_intent_replayed canary:20 --scenario one_log_facts --mutation intent_replayed
 1 canary_one_log_facts_intent_copied canary:8 --scenario one_log_facts --mutation intent_copied
 1 canary_one_log_facts_content_ref_ungated canary:16 --scenario one_log_facts --mutation content_ref_ungated
+1 canary_one_log_facts_archive_keeps_head canary:8 --scenario one_log_facts --mutation archive_keeps_head
 1 canary_one_log_facts_content_ref_dropped canary:16 --scenario one_log_facts --mutation content_ref_dropped
 1 canary_one_log_facts_scope_leaks canary:8 --scenario one_log_facts --mutation scope_leaks
 1 canary_one_log_facts_admission_copied canary:8 --scenario one_log_facts --mutation admission_copied
@@ -742,6 +743,7 @@ default_table='
 1 canary_facts_sealed_relowered canary:20 --scenario facts --mutation sealed_relowered
 1 canary_facts_facts_resident canary:20 --scenario facts --mutation facts_resident
 1 canary_facts_blobs_resident canary:20 --scenario facts --mutation blobs_resident
+1 canary_facts_archive_keeps_head canary:16 --scenario facts --mutation archive_keeps_head
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent
