@@ -68,10 +68,11 @@ pub enum FactsMutation {
     AheadInline,
     AheadUnskipped,
     AheadLinked,
+    AheadAdmitted,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -84,6 +85,7 @@ impl FactsMutation {
         Self::AheadInline,
         Self::AheadUnskipped,
         Self::AheadLinked,
+        Self::AheadAdmitted,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -101,6 +103,7 @@ impl FactsMutation {
             Self::AheadInline => "ahead_inline",
             Self::AheadUnskipped => "ahead_unskipped",
             Self::AheadLinked => "ahead_linked",
+            Self::AheadAdmitted => "ahead_admitted",
         }
     }
 
@@ -967,6 +970,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::AheadLinked => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadLinked);
+        }
+        FactsMutation::AheadAdmitted => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadAdmitted);
         }
         _ => {}
     }

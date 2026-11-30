@@ -393,7 +393,10 @@ impl Placing {
 fn stamp_bytes() -> usize {
     let probe = RECORDS.to_string();
     let stamped = formats::stamp_row(Stamp::new(u64::MAX, u64::MAX, u64::MAX), &probe);
-    assert!(stamped.len() > probe.len(), "a stamp heads the row it stamps");
+    assert!(
+        stamped.len() > probe.len(),
+        "a stamp heads the row it stamps"
+    );
     stamped.len() - probe.len()
 }
 
@@ -468,7 +471,11 @@ fn frame_plain(plain: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(plain.len() + 1);
     framed.push(b'\n');
     framed.extend_from_slice(plain);
-    assert_eq!(framed.len(), plain.len() + 1, "a framed commit leads with one newline");
+    assert_eq!(
+        framed.len(),
+        plain.len() + 1,
+        "a framed commit leads with one newline"
+    );
     framed
 }
 
@@ -3239,7 +3246,20 @@ impl Follower {
             )
             .await?;
         }
-        self.fold.assemble_blobs()
+        self.fold.assemble_blobs()?;
+        let pointed = self.fold.unresolved_prompts();
+        if pointed.is_empty() {
+            return Ok(());
+        }
+        let mut found = BTreeMap::new();
+        bodies(
+            &*self.host,
+            &self.scope,
+            (pointed, BTreeMap::new()),
+            &mut found,
+        )
+        .await?;
+        self.fold.resolve_prompts(&found)
     }
 
     pub async fn advance(&mut self) -> Result<usize, StoreError> {
@@ -6275,7 +6295,9 @@ impl Writing {
                 self.limit,
             )?;
             assert!(
-                placing.as_ref().is_some_and(|placing| placing.link.is_none()),
+                placing
+                    .as_ref()
+                    .is_some_and(|placing| placing.link.is_none()),
                 "an overflowing placing goes ahead apart from its chain"
             );
             plain = commit_plain(writer, floor.as_ref(), placing.as_ref())?;
@@ -6636,7 +6658,9 @@ impl Writing {
             writer.fold.place(placing.section, &placing.owners, chain);
             if let Some(link) = &placing.link {
                 writer.history.link(link.keyframe, &link.plain);
-                writer.history.resume_chain(link.keyframe, link.state.clone());
+                writer
+                    .history
+                    .resume_chain(link.keyframe, link.state.clone());
                 writer.tail_rows += sectioned_rows as usize;
             }
             writer.stats.sections += sectioned_rows;

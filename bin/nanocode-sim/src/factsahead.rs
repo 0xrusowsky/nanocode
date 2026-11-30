@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use nanocode_durability_core::{
-    Digest, Fact, FactSink, Marker, Snapshot, StoredFact, VALUE_INLINE_BYTES, Values,
+    Digest, Fact, FactSink, Input, InputKind, Marker, OwnedFact, Snapshot, StoredFact,
+    VALUE_INLINE_BYTES, Values,
 };
 use nanocode_sync::FutureExt;
 use nanocode_turnlog::{APPEND_BYTES_MAX, LogHost, Point, Record, TurnLog};
@@ -17,6 +18,7 @@ const SCOPE: &str = "facts-ahead";
 const CACHED_STATE: &str = "ahead";
 const CACHED_FAMILY: &str = "sim-ahead";
 const OWNER_STATE: &str = "sim-ahead-owner";
+const EMPTY_METADATA: &str = "{}";
 const STEPS_MIN: u64 = 6;
 const STEPS_MAX: u64 = 14;
 const SNAPSHOT_ROWS_MIN: u64 = 2;
@@ -35,6 +37,7 @@ pub struct AheadStats {
     pub blobs: u64,
     pub big: u64,
     pub cached: u64,
+    pub prompts: u64,
     pub faults: u64,
     pub reopens: u64,
     pub appended_max: u64,
@@ -44,14 +47,19 @@ pub struct AheadStats {
 pub enum Huge {
     Blob,
     Owner,
+    Prompt,
 }
 
 impl Huge {
-    const ALL: [Self; 2] = [Self::Blob, Self::Owner];
+    const ALL: [Self; 3] = [Self::Blob, Self::Owner, Self::Prompt];
 }
 
 pub fn forced() -> Option<Huge> {
-    crate::facts::mutated(crate::facts::FactsMutation::AheadLinked).then_some(Huge::Owner)
+    use crate::facts::{FactsMutation, mutated};
+    if mutated(FactsMutation::AheadLinked) {
+        return Some(Huge::Owner);
+    }
+    mutated(FactsMutation::AheadAdmitted).then_some(Huge::Prompt)
 }
 
 pub struct Phase<'a> {
@@ -68,6 +76,7 @@ struct World<'a> {
     rows: usize,
     blobs: BTreeMap<Digest, Box<RawValue>>,
     owners: BTreeMap<String, String>,
+    prompts: BTreeMap<String, Box<RawValue>>,
     cached: Option<Box<RawValue>>,
     stats: AheadStats,
 }
@@ -178,6 +187,30 @@ impl World<'_> {
         })
     }
 
+    fn prompt(&mut self, bytes: usize) -> Result<(), String> {
+        let value =
+            to_raw_value(&text(self.phase.rng, bytes)).map_err(|error| error.to_string())?;
+        let turn = format!("ahead-turn-{}", self.prompts.len());
+        self.prompts.insert(turn.clone(), value.clone());
+        self.stats.prompts += 1;
+        let metadata =
+            RawValue::from_string(EMPTY_METADATA.to_owned()).map_err(|error| error.to_string())?;
+        self.commit(move |writing| {
+            let fact: OwnedFact<Box<RawValue>> = Fact::Input(Input {
+                turn,
+                kind: InputKind::Prompt,
+                value,
+                metadata,
+                hand: None,
+                first: None,
+            });
+            writing
+                .append_owned(None, &fact)
+                .map(drop)
+                .map_err(|error| format!("admit a prompt: {error}"))
+        })
+    }
+
     fn cache(&mut self, bytes: usize) -> Result<(), String> {
         let state =
             to_raw_value(&text(self.phase.rng, bytes)).map_err(|error| error.to_string())?;
@@ -220,11 +253,25 @@ impl World<'_> {
             .iter()
             .filter(|(_, fact)| matches!(fact, Fact::Marker(Marker::Blob { .. })))
             .count() as u64;
-        if markers != self.stats.blobs + self.stats.cached {
+        let placed = self.stats.blobs + self.stats.cached + self.stats.prompts;
+        if markers != placed {
             return Err(format!(
-                "the log places {markers} blobs after {} were committed",
-                self.stats.blobs + self.stats.cached
+                "the log places {markers} blobs after {placed} were committed"
             ));
+        }
+        let turns = self.prompts.keys().cloned().collect::<Vec<_>>();
+        let held = ready(self.log.read(move |fold| {
+            turns
+                .iter()
+                .map(|turn| fold.turn(turn).map(|turn| turn.prompt.get().to_owned()))
+                .collect::<Vec<_>>()
+        }));
+        for ((turn, prompt), held) in self.prompts.iter().zip(&held) {
+            if held.as_deref() != Some(prompt.get()) {
+                return Err(format!(
+                    "the prompt of {turn} reads back changed or missing"
+                ));
+            }
         }
         let keys = self.owners.keys().cloned().collect::<Vec<_>>();
         let values = ready(self.log.read_stored(&keys))
@@ -255,11 +302,15 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
         rows,
         blobs: BTreeMap::new(),
         owners: BTreeMap::new(),
+        prompts: BTreeMap::new(),
         cached: None,
         stats: AheadStats::default(),
     };
     let steps = world.phase.rng.range(STEPS_MIN, STEPS_MAX);
-    let big = world.phase.big.then(|| world.phase.rng.below(steps));
+    let big = match world.phase.forced {
+        Some(Huge::Prompt) => Some(0),
+        _ => world.phase.big.then(|| world.phase.rng.below(steps)),
+    };
     let huge = match world.phase.forced {
         Some(huge) => huge,
         None => Huge::ALL[world.phase.rng.below(Huge::ALL.len() as u64) as usize],
@@ -276,6 +327,8 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
         };
         if big == Some(step) && huge == Huge::Owner {
             world.owner(bytes)?;
+        } else if big == Some(step) && huge == Huge::Prompt {
+            world.prompt(bytes)?;
         } else if world.stats.blobs > 0 && world.phase.rng.chance(CACHE_PPM) {
             world.cache(bytes)?;
         } else {

@@ -502,6 +502,7 @@ fn blob_entries(page: u32, value: &str) -> Result<(Vec<Digest>, Vec<u64>), Store
     Ok((digests, seqs))
 }
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
+const UNRESOLVED_PROMPT: &str = "null";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Body {
@@ -523,6 +524,12 @@ impl Body {
             rows: self.rows,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Prompted {
+    blob: Digest,
+    body: Option<Body>,
 }
 
 pub(crate) fn body_value(
@@ -825,6 +832,8 @@ pub struct Fold {
     bodies: BTreeMap<String, Body>,
     ahead: BTreeMap<String, Body>,
     on_hand: BTreeMap<u64, String>,
+    prompted: BTreeMap<String, Prompted>,
+    unresolved: BTreeMap<String, Digest>,
     retired: BTreeMap<u128, Retired>,
     retired_runs: RetiredRuns,
     turns: Vec<Turn>,
@@ -2811,12 +2820,7 @@ impl Fold {
             )
     }
 
-    pub(crate) fn place(
-        &mut self,
-        section: Section,
-        owners: &[(String, u64)],
-        chain: Option<u64>,
-    ) {
+    pub(crate) fn place(&mut self, section: Section, owners: &[(String, u64)], chain: Option<u64>) {
         for (owner, bytes) in owners {
             let Some(Owner::Warm { delta, entry }) = self.owners.get_mut(owner) else {
                 panic!("turn log placed owner {owner} is not warm");
@@ -4020,7 +4024,12 @@ impl Fold {
     }
 
     pub(crate) fn body_ranges(&self) -> Vec<Range<u64>> {
-        self.bodies.values().map(|body| body.range()).collect()
+        self.bodies
+            .values()
+            .copied()
+            .chain(self.prompted.values().filter_map(|prompted| prompted.body))
+            .map(Body::range)
+            .collect()
     }
 
     pub(crate) fn point_ahead(&mut self, pointers: BTreeMap<String, Body>) {
@@ -4041,6 +4050,11 @@ impl Fold {
             let removed = self.stored.remove(key);
             assert!(removed.is_some(), "a blob written ahead was resident");
             self.bodies.insert(key.clone(), *body);
+        }
+        for prompted in self.prompted.values_mut() {
+            if prompted.body.is_none() {
+                prompted.body = landed.get(prompted.blob.key().as_str()).copied();
+            }
         }
         assert!(
             self.ahead.is_empty(),
@@ -4330,9 +4344,13 @@ impl Fold {
         let models = &mut self.models;
         let responses = &mut self.responses;
         let streaming = &mut self.streaming;
+        let prompted = &mut self.prompted;
+        let unresolved = &mut self.unresolved;
         self.turns.retain(|turn| {
             let gone = drop(turn);
             if gone {
+                prompted.remove(&turn.id);
+                unresolved.remove(&turn.id);
                 models.remove(&turn.id);
                 responses.remove(&turn.id);
                 streaming.retain(|_, open| open.turn != turn.id);
@@ -4912,6 +4930,78 @@ impl Fold {
         }
     }
 
+    fn admit(&mut self, admitted: Turn) -> Result<(), StoreError> {
+        let turn = admitted.id.clone();
+        if let Some(existing) = self.turn(&turn) {
+            if !matches!(existing.phase, Phase::Finished { .. }) {
+                return Err(invalid(format!("turn {turn} was admitted twice")));
+            }
+            self.drop_turns(|old| old.id == turn);
+        }
+        assert!(
+            !self.prompted.contains_key(&turn),
+            "a turn admitted afresh points at no prompt body yet"
+        );
+        self.retired.remove(&tag(&turn));
+        self.index.insert(turn, self.turns.len());
+        self.turns.push(admitted);
+        Ok(())
+    }
+
+    fn held_prompt(&self, blob: Digest, body: Body) -> Result<Option<Box<RawValue>>, StoreError> {
+        let held = self
+            .on_hand
+            .range(body.range())
+            .map(|(seq, row)| (*seq, row.clone()))
+            .collect::<Vec<_>>();
+        if held.len() as u64 != body.rows {
+            return Ok(None);
+        }
+        body_value(&blob, body, held).map(Some)
+    }
+
+    pub(crate) fn unresolved_prompts(&self) -> BTreeMap<Digest, Body> {
+        self.unresolved
+            .iter()
+            .filter_map(|(turn, blob)| {
+                let body = self.prompted.get(turn).and_then(|prompted| prompted.body)?;
+                Some((*blob, body))
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolve_prompts(
+        &mut self,
+        found: &BTreeMap<Digest, Box<RawValue>>,
+    ) -> Result<(), StoreError> {
+        for (turn, blob) in std::mem::take(&mut self.unresolved) {
+            let prompt = found
+                .get(&blob)
+                .ok_or(FoldError::MissingBlob { digest: blob })?;
+            let Some(held) = self.turn_mut(&turn) else {
+                continue;
+            };
+            if input_digest(prompt, held.hand.as_deref()) != held.digest {
+                return Err(FoldError::CorruptBlob { digest: blob }.into());
+            }
+            held.prompt.clone_from(prompt);
+        }
+        assert!(self.unresolved.is_empty(), "every prompt body resolves");
+        Ok(())
+    }
+
+    fn prompt_body(&self, turn: &str) -> Option<(Digest, Body)> {
+        if crate::sim::mutated(crate::sim::Mutation::AheadAdmitted) {
+            return None;
+        }
+        let prompted = self.prompted.get(turn)?;
+        let key = prompted.blob.key();
+        let body = prompted
+            .body
+            .or_else(|| self.ahead.get(key.as_str()).copied())?;
+        Some((prompted.blob, body))
+    }
+
     fn lower_input(&mut self, seq: u64, input: &Input<Value>) -> Result<(), StoreError> {
         let prompt = self.value(&input.value)?.into_owned();
         let metadata = self.value(&input.metadata)?.into_owned();
@@ -4938,7 +5028,15 @@ impl Fold {
             }
             InputKind::Steer { .. } => return Ok(()),
         };
-        self.fold_in(&record, None)
+        self.fold_in(&record, None)?;
+        if let (InputKind::Prompt, Value::Blob(blob)) = (&input.kind, &input.value)
+            && let Some(blob) = self.values.digest(*blob).copied()
+        {
+            let body = self.blob_body(&blob);
+            self.prompted
+                .insert(input.turn.clone(), Prompted { blob, body });
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -5054,16 +5152,49 @@ impl Fold {
                 metadata,
                 prompt,
                 turn,
+            } => self.admit(Turn {
+                digest: digest.clone(),
+                edits: BTreeMap::new(),
+                first: *first,
+                hand: hand.clone(),
+                id: turn.clone(),
+                metadata: metadata.clone(),
+                phase: Phase::Queued { retry: None },
+                prompt: prompt.clone(),
+                recovered: None,
+            })?,
+            Record::AdmittedBody {
+                blob,
+                bytes,
+                digest,
+                first,
+                hand,
+                metadata,
+                row,
+                rows,
+                turn,
             } => {
-                if let Some(existing) = self.turn(turn) {
-                    if !matches!(existing.phase, Phase::Finished { .. }) {
-                        return Err(invalid(format!("turn {turn} was admitted twice")));
-                    }
-                    self.drop_turns(|old| old.id == *turn);
+                if *rows == 0 {
+                    return Err(invalid(format!(
+                        "the prompt of turn {turn} points at no rows"
+                    )));
                 }
-                self.retired.remove(&tag(turn));
-                self.index.insert(turn.clone(), self.turns.len());
-                self.turns.push(Turn {
+                let body = Body {
+                    bytes: *bytes,
+                    row: *row,
+                    rows: *rows,
+                };
+                let held = self.held_prompt(*blob, body)?;
+                let unresolved = held.is_none();
+                let prompt = match held {
+                    Some(prompt) => prompt,
+                    None => {
+                        RawValue::from_string(UNRESOLVED_PROMPT.to_owned()).map_err(|error| {
+                            invalid(format!("an unresolved prompt does not encode: {error}"))
+                        })?
+                    }
+                };
+                self.admit(Turn {
                     digest: digest.clone(),
                     edits: BTreeMap::new(),
                     first: *first,
@@ -5071,9 +5202,19 @@ impl Fold {
                     id: turn.clone(),
                     metadata: metadata.clone(),
                     phase: Phase::Queued { retry: None },
-                    prompt: prompt.clone(),
+                    prompt,
                     recovered: None,
-                });
+                })?;
+                if unresolved {
+                    self.unresolved.insert(turn.clone(), *blob);
+                }
+                self.prompted.insert(
+                    turn.clone(),
+                    Prompted {
+                        blob: *blob,
+                        body: Some(body),
+                    },
+                );
             }
             Record::Fact { fact, seq, state } => {
                 let next = self.next_fact();
@@ -5823,13 +5964,26 @@ impl Fold {
             })?;
         }
         for turn in &self.turns {
-            take(Record::Admitted {
-                digest: turn.digest.clone(),
-                first: turn.first,
-                hand: turn.hand.clone(),
-                metadata: turn.metadata.clone(),
-                prompt: turn.prompt.clone(),
-                turn: turn.id.clone(),
+            take(match self.prompt_body(&turn.id) {
+                Some((blob, body)) => Record::AdmittedBody {
+                    blob,
+                    bytes: body.bytes,
+                    digest: turn.digest.clone(),
+                    first: turn.first,
+                    hand: turn.hand.clone(),
+                    metadata: turn.metadata.clone(),
+                    row: body.row,
+                    rows: body.rows,
+                    turn: turn.id.clone(),
+                },
+                None => Record::Admitted {
+                    digest: turn.digest.clone(),
+                    first: turn.first,
+                    hand: turn.hand.clone(),
+                    metadata: turn.metadata.clone(),
+                    prompt: turn.prompt.clone(),
+                    turn: turn.id.clone(),
+                },
             })?;
             let status = |status| Record::Status {
                 status,
