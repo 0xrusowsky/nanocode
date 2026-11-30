@@ -2431,8 +2431,25 @@ impl Follower {
             tail_plain: 0,
             within,
         };
-        follower.take(stored)?;
+        follower.take(stored).await?;
         Ok(follower)
+    }
+
+    async fn warm_blobs(&mut self) -> Result<(), StoreError> {
+        let cold = self.fold.blob_pages_cold();
+        if !cold.is_empty() {
+            let mut chains = Chains::default();
+            warm(
+                &*self.host,
+                &self.scope,
+                &mut self.fold,
+                &mut self.stats,
+                &mut chains,
+                &cold,
+            )
+            .await?;
+        }
+        self.fold.assemble_blobs()
     }
 
     pub async fn advance(&mut self) -> Result<usize, StoreError> {
@@ -2441,7 +2458,7 @@ impl Follower {
             .host
             .scan(&self.scope, from, i64::MAX.unsigned_abs())
             .await?;
-        let taken = self.take(stored)?;
+        let taken = self.take(stored).await?;
         let mut chains = Chains::default();
         let forgets = self.fold.take_forgets().into_iter().collect::<Vec<_>>();
         warm(
@@ -2468,7 +2485,7 @@ impl Follower {
         self.next
     }
 
-    fn take(&mut self, stored: Vec<(u64, String)>) -> Result<usize, StoreError> {
+    async fn take(&mut self, stored: Vec<(u64, String)>) -> Result<usize, StoreError> {
         let (Some(&(first, _)), Some(&(last, _))) = (stored.first(), stored.last()) else {
             return Ok(0);
         };
@@ -2490,7 +2507,20 @@ impl Follower {
             })?;
         self.held = stored.split_off(start);
         let taken = stored.len();
+        let headed = stored
+            .iter()
+            .rposition(|(_, body)| stamps::tag(body) == Some(SNAPSHOT))
+            .map_or(0, |at| {
+                at + 1
+                    + stored[at + 1..]
+                        .iter()
+                        .take_while(|(_, body)| body.starts_with(PART))
+                        .count()
+            });
+        let tail = stored.split_off(headed);
         self.fold_rows(stored, None)?;
+        self.warm_blobs().await?;
+        self.fold_rows(tail, None)?;
         Ok(taken)
     }
 
@@ -2584,6 +2614,7 @@ impl Follower {
                     seq: *seq,
                 });
         let tail_row = self.fold_rows(held, extensible)?;
+        self.warm_blobs().await?;
         let next = self.next;
         let tail_rows = usize::try_from(match (self.snapshot_row, self.first) {
             (Some(row), _) => next - 1 - row,
@@ -4861,6 +4892,12 @@ impl Writing {
                     writer.fold.apply(&page, None)?;
                     writer.buffer.push(page);
                 }
+            }
+        }
+        if Formats::writes(Layout::PagedBlobs) {
+            while let Some(page) = writer.fold.blob_page() {
+                writer.fold.apply(&page, None)?;
+                writer.buffer.push(page);
             }
         }
         if Formats::writes(Layout::PagedRoot) {

@@ -10,11 +10,13 @@ const COMPACTED_HISTORY_RELEASE: Release = Release::First("build-eebf5b4");
 const SEGMENT_ENDS_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_ROOT_RELEASE: Release = Release::First("build-eebf5b4");
 const FINISHED_INDEX_RELEASE: Release = Release::First("build-eebf5b4");
+const PAGED_BLOBS_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
 const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
 const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
 const PAGED_ROOT_DEFAULT: Written = Written::Unwritten;
 const FINISHED_INDEX_DEFAULT: Written = Written::Unwritten;
+const PAGED_BLOBS_DEFAULT: Written = Written::Unwritten;
 const NONE_OPTED: u8 = 0;
 static OPTED: AtomicU8 = AtomicU8::new(NONE_OPTED);
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
@@ -37,15 +39,17 @@ pub enum Layout {
     SegmentEnds,
     PagedRoot,
     FinishedIndex,
+    PagedBlobs,
 }
 
 impl Layout {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ChildScopes,
         Self::Compacted,
         Self::SegmentEnds,
         Self::PagedRoot,
         Self::FinishedIndex,
+        Self::PagedBlobs,
     ];
 
     #[must_use]
@@ -56,6 +60,7 @@ impl Layout {
             Self::SegmentEnds => "segment_ends",
             Self::PagedRoot => "paged_root",
             Self::FinishedIndex => "finished_index",
+            Self::PagedBlobs => "paged_blobs",
         }
     }
 
@@ -66,6 +71,7 @@ impl Layout {
             Self::SegmentEnds => SEGMENT_ENDS_RELEASE,
             Self::PagedRoot => PAGED_ROOT_RELEASE,
             Self::FinishedIndex => FINISHED_INDEX_RELEASE,
+            Self::PagedBlobs => PAGED_BLOBS_RELEASE,
         }
     }
 
@@ -77,6 +83,7 @@ impl Layout {
             Self::SegmentEnds => SEGMENT_ENDS_DEFAULT,
             Self::PagedRoot => PAGED_ROOT_DEFAULT,
             Self::FinishedIndex => FINISHED_INDEX_DEFAULT,
+            Self::PagedBlobs => PAGED_BLOBS_DEFAULT,
         }
     }
 

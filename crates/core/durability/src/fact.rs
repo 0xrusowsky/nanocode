@@ -402,6 +402,16 @@ pub struct Values {
 
 impl Values {
     #[must_use]
+    pub fn of(digests: Vec<Digest>) -> Self {
+        let mut values = Self {
+            digests,
+            known: BTreeMap::new(),
+        };
+        values.reindex();
+        values
+    }
+
+    #[must_use]
     pub fn digest(&self, blob: BlobRef) -> Option<&Digest> {
         self.digests.get(blob.0 as usize)
     }

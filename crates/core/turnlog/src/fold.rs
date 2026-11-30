@@ -6,8 +6,8 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    BlobRef, Decision, Digest, EncodedPayload, Fact, FoldError, Input, InputKind, Marker,
-    Outcome as FactOutcome, Snapshot, StoreError, StoredFact, TurnStatus, Value, Values,
+    BlobRef, DIGEST_BYTES, Decision, Digest, EncodedPayload, Fact, FoldError, Input, InputKind,
+    Marker, Outcome as FactOutcome, Snapshot, StoreError, StoredFact, TurnStatus, Value, Values,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -380,6 +380,69 @@ pub const RETIRED_PAGE_PREFIX: &str = "$turnlog_retired_page\n";
 pub const RETIRED_RUN_KEY: &str = "$turnlog_retired_run";
 pub const SEGMENT_PAGES_KEY: &str = "$turnlog_segment_pages";
 pub const SEGMENT_PAGE_PREFIX: &str = "$turnlog_segment_page\n";
+pub const BLOB_PAGE_PREFIX: &str = "$turnlog_blob_page\n";
+const BLOB_ROW: usize = 2 * (DIGEST_BYTES + size_of::<u64>());
+pub const BLOB_PAGE_ROWS: usize = crate::codec::WINDOW / BLOB_ROW;
+
+#[derive(Clone, Debug, Default)]
+struct ColdBlobs {
+    tail: Vec<Digest>,
+    seqs: Vec<u64>,
+    pending: Vec<(u64, StoredFact)>,
+}
+
+fn blob_page_key(page: u32) -> String {
+    format!("{BLOB_PAGE_PREFIX}{page:08x}")
+}
+
+fn blob_page_of(key: &str) -> Result<Option<u32>, StoreError> {
+    let Some(page) = key.strip_prefix(BLOB_PAGE_PREFIX) else {
+        return Ok(None);
+    };
+    u32::from_str_radix(page, 16)
+        .map(Some)
+        .map_err(|error| invalid(format!("blob page key {key:?} does not decode: {error}")))
+}
+
+fn blob_rows(digests: &[Digest], seqs: &[u64]) -> String {
+    use std::fmt::Write as _;
+    let mut rows = String::with_capacity(digests.len() * BLOB_ROW);
+    for (digest, seq) in digests.iter().zip(seqs) {
+        for byte in digest.as_bytes() {
+            write!(rows, "{byte:02x}").expect("a string takes every write");
+        }
+        write!(rows, "{seq:016x}").expect("a string takes every write");
+    }
+    assert_eq!(
+        rows.len(),
+        digests.len() * BLOB_ROW,
+        "blob rows are fixed-width"
+    );
+    rows
+}
+
+fn blob_entries(page: u32, value: &str) -> Result<(Vec<Digest>, Vec<u64>), StoreError> {
+    let rows = value.as_bytes();
+    if !value.is_ascii() || rows.len() != BLOB_PAGE_ROWS * BLOB_ROW {
+        return Err(invalid(format!(
+            "blob page {page} holds {} bytes, not {BLOB_PAGE_ROWS} rows of {BLOB_ROW}",
+            rows.len()
+        )));
+    }
+    let mut digests = Vec::with_capacity(BLOB_PAGE_ROWS);
+    let mut seqs = Vec::with_capacity(BLOB_PAGE_ROWS);
+    for row in rows.chunks_exact(BLOB_ROW) {
+        let mut bytes = [0_u8; DIGEST_BYTES];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(text(row, 2 * at, 2 * at + 2)?, 16).map_err(invalid)?;
+        }
+        digests.push(Digest::from_bytes(bytes));
+        seqs.push(
+            u64::from_str_radix(text(row, 2 * DIGEST_BYTES, BLOB_ROW)?, 16).map_err(invalid)?,
+        );
+    }
+    Ok((digests, seqs))
+}
 pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -564,6 +627,8 @@ pub struct Fold {
     uncached: BTreeMap<String, u64>,
     warmed: Vec<String>,
     blob_seqs: Vec<u64>,
+    blob_pages: u32,
+    blob_cold: Option<ColdBlobs>,
     unsequenced_blobs: u32,
     state_names: Vec<String>,
     state_index: BTreeMap<String, u32>,
@@ -724,6 +789,7 @@ impl Fold {
         match record {
             Record::Stored { key, value } => {
                 self.page_segments(&key, &value)?;
+                self.page_blobs(&key, &value)?;
                 self.dead.remove(&key);
                 self.stored.insert(key, value);
                 Ok(())
@@ -2474,6 +2540,99 @@ impl Fold {
         Ok(records)
     }
 
+    fn page_blobs(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        let Some(page) = blob_page_of(key)? else {
+            return Ok(());
+        };
+        if self.blob_cold.is_some() || page < self.blob_pages {
+            return Ok(());
+        }
+        if page != self.blob_pages || self.unsequenced_blobs > 0 {
+            return Err(invalid(format!(
+                "blob page {page} does not follow the {} sealed pages",
+                self.blob_pages
+            )));
+        }
+        let (digests, seqs) = blob_entries(page, value)?;
+        let first = page as usize * BLOB_PAGE_ROWS;
+        let held = self.values.digests().get(first..first + BLOB_PAGE_ROWS);
+        let placed = self.blob_seqs.get(first..first + BLOB_PAGE_ROWS);
+        if held != Some(digests.as_slice()) || placed != Some(seqs.as_slice()) {
+            return Err(invalid(format!(
+                "blob page {page} differs from the blobs the log interned"
+            )));
+        }
+        self.blob_pages += 1;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn blob_pages_cold(&self) -> Vec<String> {
+        if self.blob_cold.is_none() {
+            return Vec::new();
+        }
+        (0..self.blob_pages)
+            .map(blob_page_key)
+            .filter(|key| self.stored(key).is_none())
+            .collect()
+    }
+
+    #[must_use]
+    pub const fn blob_pages(&self) -> u32 {
+        self.blob_pages
+    }
+
+    pub fn assemble_blobs(&mut self) -> Result<(), StoreError> {
+        let Some(cold) = self.blob_cold.take() else {
+            return Ok(());
+        };
+        let mut digests =
+            Vec::with_capacity(self.blob_pages as usize * BLOB_PAGE_ROWS + cold.tail.len());
+        let mut seqs = Vec::with_capacity(digests.capacity());
+        for page in 0..self.blob_pages {
+            let key = blob_page_key(page);
+            let value = self
+                .stored(&key)
+                .ok_or_else(|| invalid(format!("blob page {page} is cold")))?;
+            let (paged, placed) = blob_entries(page, value)?;
+            digests.extend(paged);
+            seqs.extend(placed);
+        }
+        digests.extend(cold.tail);
+        seqs.extend(cold.seqs);
+        self.values = Values::of(digests);
+        self.blob_seqs = seqs;
+        self.unsequenced_blobs = 0;
+        for (seq, fact) in &cold.pending {
+            self.values
+                .observe(*seq, fact)
+                .map_err(|error| invalid(error.to_string()))?;
+            self.blob_seqs.push(*seq);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn blob_page(&self) -> Option<Record> {
+        if self.blob_cold.is_some()
+            || self.unsequenced_blobs > 0
+            || crate::sim::mutated(crate::sim::Mutation::BlobsUnpaged)
+        {
+            return None;
+        }
+        let first = self.blob_pages as usize * BLOB_PAGE_ROWS;
+        let end = first + BLOB_PAGE_ROWS;
+        if self.values.len() < end {
+            return None;
+        }
+        Some(Record::Stored {
+            key: blob_page_key(self.blob_pages),
+            value: blob_rows(
+                &self.values.digests()[first..end],
+                &self.blob_seqs[first..end],
+            ),
+        })
+    }
+
     pub(crate) fn retired_page(&self) -> Result<Option<Vec<Record>>, StoreError> {
         if self.retired.is_empty() {
             return Ok(None);
@@ -2519,9 +2678,8 @@ impl Fold {
     }
 
     fn change_runs(&mut self, value: &RawValue) -> Result<(), StoreError> {
-        let change: RetiredChange = serde_json::from_str(value.get()).map_err(|error| {
-            invalid(format!("turn log retired run does not decode: {error}"))
-        })?;
+        let change: RetiredChange = serde_json::from_str(value.get())
+            .map_err(|error| invalid(format!("turn log retired run does not decode: {error}")))?;
         if change.change < self.retired_runs.next {
             return Ok(());
         }
@@ -2569,7 +2727,10 @@ impl Fold {
         let paged = self.retired_runs.runs.iter().flat_map(|run| {
             self.run_entries(*run)
                 .unwrap_or_else(|error| {
-                    panic!("retired run {} is cold: warm Fold::retired_pages_cold first ({error})", run.0)
+                    panic!(
+                        "retired run {} is cold: warm Fold::retired_pages_cold first ({error})",
+                        run.0
+                    )
                 })
                 .into_iter()
                 .map(|(id, _)| id)
@@ -2815,7 +2976,11 @@ impl Fold {
             } else {
                 let entries: Vec<Paged> =
                     serde_json::from_str(value).expect("a stored segment page decodes");
-                found.extend(entries.into_iter().filter(|entry| Span(entry.0, entry.1).meets(from, to)));
+                found.extend(
+                    entries
+                        .into_iter()
+                        .filter(|entry| Span(entry.0, entry.1).meets(from, to)),
+                );
             }
         }
         if !cold.is_empty() {
@@ -3904,6 +4069,7 @@ impl Fold {
     pub fn apply(&mut self, record: &Record, row: Option<u64>) -> Result<(), StoreError> {
         if let Record::Stored { key, value } = record {
             self.page_segments(key, value)?;
+            self.page_blobs(key, value)?;
         }
         if let Some(pending) = self.defer(record) {
             return wait(pending, record.clone());
@@ -3960,11 +4126,17 @@ impl Fold {
                 if *seq > self.folded_through
                     || crate::sim::mutated(crate::sim::Mutation::SealedRelowered)
                 {
-                    self.values
-                        .observe(*seq, fact)
-                        .map_err(|error| invalid(error.to_string()))?;
-                    if matches!(fact, Fact::Marker(Marker::Blob { .. })) {
-                        self.blob_seqs.push(*seq);
+                    if let Some(cold) = &mut self.blob_cold {
+                        if matches!(fact, Fact::Marker(Marker::Blob { .. })) {
+                            cold.pending.push((*seq, fact.clone()));
+                        }
+                    } else {
+                        self.values
+                            .observe(*seq, fact)
+                            .map_err(|error| invalid(error.to_string()))?;
+                        if matches!(fact, Fact::Marker(Marker::Blob { .. })) {
+                            self.blob_seqs.push(*seq);
+                        }
                     }
                     self.lower(*seq, state, fact)?;
                 }
@@ -3990,7 +4162,21 @@ impl Fold {
                 values,
                 states,
                 blob_seqs,
+                pages,
             } => {
+                if *pages > 0 && values.len() != blob_seqs.len() {
+                    return Err(invalid(format!(
+                        "a fold over {pages} blob pages places {} blob facts but holds {} blobs",
+                        blob_seqs.len(),
+                        values.len()
+                    )));
+                }
+                self.blob_pages = *pages;
+                self.blob_cold = (*pages > 0).then(|| ColdBlobs {
+                    tail: values.digests().to_vec(),
+                    seqs: blob_seqs.clone(),
+                    pending: Vec::new(),
+                });
                 let unsequenced = values.len().checked_sub(blob_seqs.len()).ok_or_else(|| {
                     invalid(format!(
                         "a fold places {} blob facts but holds {} blobs",
@@ -4017,6 +4203,10 @@ impl Fold {
                 self.folded_through = *through;
                 self.values = values.clone();
                 self.values.reindex();
+                if self.blob_cold.is_some() {
+                    self.values = Values::default();
+                    self.blob_seqs.clear();
+                }
             }
             Record::Intended {
                 call_id,
@@ -4559,11 +4749,28 @@ impl Fold {
                 })?,
             })?;
         }
+        assert!(
+            self.blob_cold.is_none(),
+            "a head is written from a fold whose blob pages are loaded"
+        );
+        let paged = crate::Formats::writes(crate::Layout::PagedBlobs)
+            && self.blob_pages > 0
+            && self.unsequenced_blobs == 0;
+        let first = if paged {
+            self.blob_pages as usize * BLOB_PAGE_ROWS
+        } else {
+            0
+        };
         take(Record::Folded {
             through: self.next_fact() - 1,
-            values: self.values.clone(),
+            values: if paged {
+                Values::of(self.values.digests()[first..].to_vec())
+            } else {
+                self.values.clone()
+            },
             states: self.state_names.clone(),
-            blob_seqs: self.blob_seqs.clone(),
+            blob_seqs: self.blob_seqs[first..].to_vec(),
+            pages: if paged { self.blob_pages } else { 0 },
         })?;
         for (state, checkpoint) in self.checkpoints.iter().filter(|_| owned) {
             take(Record::Checkpoint {

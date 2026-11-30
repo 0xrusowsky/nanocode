@@ -6,8 +6,9 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::FutureExt;
 use nanocode_turnlog::{
-    Event, Floor, LogHost, MemoryLog, Phase, Point, RETIRED_KEY, RETIRED_PAGE_PREFIX,
-    RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Record, SCAN_END, TurnLog, Writing, cache_key,
+    BLOB_PAGE_ROWS, Event, Floor, LogHost, MemoryLog, Phase, Point, RETIRED_KEY,
+    RETIRED_PAGE_PREFIX, RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Record, SCAN_END, TurnLog, Writing,
+    cache_key,
     sim::{self as log_sim, Mutation as Rule},
 };
 use serde_json::{json, value::RawValue};
@@ -24,7 +25,7 @@ const RETAIN: Range<u64> = 1..5;
 const SNAPSHOT_ROWS: Range<u64> = 32..65;
 const STATES: [&str; 2] = ["s0", "s1"];
 const SHARED_EVERY: u64 = 32;
-const BIG_EVERY: u64 = 16;
+const BIG_EVERY: u64 = 4;
 const REOPEN_PPM: u64 = 2_000;
 const FAMILY: &str = "sim-retention";
 
@@ -37,10 +38,11 @@ pub enum RetentionMutation {
     RetiredInline,
     RunsUnmerged,
     MergeDrops,
+    BlobsUnpaged,
 }
 
 impl RetentionMutation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::None,
         Self::SkipsDrop,
         Self::DropsRetired,
@@ -48,6 +50,7 @@ impl RetentionMutation {
         Self::RetiredInline,
         Self::RunsUnmerged,
         Self::MergeDrops,
+        Self::BlobsUnpaged,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -65,6 +68,7 @@ impl RetentionMutation {
             Self::RetiredInline => "paged_root_retired_inline",
             Self::RunsUnmerged => "paged_root_runs_unmerged",
             Self::MergeDrops => "paged_root_merge_drops",
+            Self::BlobsUnpaged => "paged_blobs_unpaged",
         }
     }
 
@@ -85,6 +89,7 @@ impl RetentionMutation {
             Self::RetiredInline => Rule::RetiredInline,
             Self::RunsUnmerged => Rule::RetiredRunsUnmerged,
             Self::MergeDrops => Rule::RetiredMergeDrops,
+            Self::BlobsUnpaged => Rule::BlobsUnpaged,
         }
     }
 }
@@ -301,6 +306,7 @@ struct Stored {
     head: u64,
     filter: u64,
     resident: u64,
+    blobs: u64,
 }
 
 fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
@@ -313,6 +319,7 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
     let mut paged = 0;
     let mut filter = 0;
     let mut resident = 0;
+    let mut blobs = 0;
     for row in &decoded {
         plain += row.plain.len() as u64;
         let records = row.records().map_err(|error| format!("decode: {error}"))?;
@@ -334,6 +341,13 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
                 })
                 .sum();
             head = row.plain.len() as u64 - filter - resident;
+            blobs = records
+                .iter()
+                .map(|record| match record {
+                    Record::Folded { values, .. } => values.len() as u64,
+                    _ => 0,
+                })
+                .sum();
         }
         if !records.is_empty()
             && records.iter().all(|record| {
@@ -367,6 +381,7 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
         head,
         filter,
         resident,
+        blobs,
     })
 }
 
@@ -540,6 +555,11 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
                 "after {step} turns the newest head carries {} bytes of retired turns, more than {ROWS_SLACK} x the {} bytes of everything else in it besides its {} byte retired page filters, with retention {retain}",
                 now.resident, now.head, now.filter
             ));
+        } else if now.blobs > BLOB_PAGE_ROWS as u64 {
+            return Err(format!(
+                "after {step} turns the newest head carries {} blobs of the log's index, more than the {BLOB_PAGE_ROWS} a blob page seals, with retention {retain}",
+                now.blobs
+            ));
         } else if runs > 1 + retired.max(1).ilog2() as usize {
             return Err(format!(
                 "after {step} turns the head lists {runs} retired runs ({} bytes) for {retired} retired turns, more than 1 + log2 of them, with retention {retain}",
@@ -552,8 +572,17 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
         }
     }
     let live = check(&log, &finished, retain, stats)?;
+    let interned = ready(log.read(|fold| fold.values().digests().to_vec()));
     drop(log);
     let reopened = open(&memory, retain, rows)?;
+    let read = ready(reopened.read(|fold| fold.values().digests().to_vec()));
+    if read != interned {
+        return Err(format!(
+            "a reopen reads {} blobs, but the writer interned {}",
+            read.len(),
+            interned.len()
+        ));
+    }
     let floor = check(&reopened, &finished, retain, stats)?;
     if floor != live {
         return Err(format!(
@@ -576,6 +605,7 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
 fn simulate(seed: u64, mutation: RetentionMutation) -> Outcome {
     log_sim::release_compaction(true);
     log_sim::release_paged_root(true);
+    log_sim::release_paged_blobs(true);
     log_sim::mutate(mutation.rule());
     let mut stats = RetentionStats {
         seeds: 1,
@@ -584,6 +614,7 @@ fn simulate(seed: u64, mutation: RetentionMutation) -> Outcome {
     let mut digest = FNV_OFFSET;
     let wrong = run(seed, &mut stats, &mut digest).err();
     log_sim::mutate(Rule::None);
+    log_sim::release_paged_blobs(false);
     log_sim::release_paged_root(false);
     log_sim::release_compaction(false);
     Outcome {

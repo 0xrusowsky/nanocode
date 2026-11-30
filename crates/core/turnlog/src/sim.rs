@@ -75,6 +75,7 @@ pub enum Mutation {
     CheckpointPlainInsert,
     HostUntyped,
     UnwrittenLayoutAccepted,
+    BlobsUnpaged,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -85,6 +86,7 @@ thread_local! {
     static ENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BLOBBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static KEPT_PLAIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -261,6 +263,15 @@ pub fn release_finished_index(released: bool) {
     );
 }
 
+pub fn release_paged_blobs(released: bool) {
+    BLOBBING.set(released);
+    assert_eq!(
+        BLOBBING.get(),
+        released,
+        "a seed's thread holds the paged blob index it released"
+    );
+}
+
 pub(crate) fn released(layout: crate::Layout) -> bool {
     assert!(
         crate::Layout::ALL.contains(&layout),
@@ -272,6 +283,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::SegmentEnds => ENDING.get(),
         crate::Layout::PagedRoot => PAGING.get(),
         crate::Layout::FinishedIndex => INDEXING.get(),
+        crate::Layout::PagedBlobs => BLOBBING.get(),
     }
 }
 

@@ -89,6 +89,8 @@ pub enum Record {
         states: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         blob_seqs: Vec<u64>,
+        #[serde(default, skip_serializing_if = "is_unpaged")]
+        pages: u32,
     },
     Fact {
         fact: StoredFact,
@@ -218,6 +220,10 @@ pub enum Record {
     Woken {
         generation: u64,
     },
+}
+
+const fn is_unpaged(pages: &u32) -> bool {
+    *pages == 0
 }
 
 const fn is_zero(value: &u64) -> bool {
