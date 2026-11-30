@@ -1910,6 +1910,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
         let mut folding: Vec<(u64, Vec<(&str, &str)>)> = Vec::new();
         let mut column = Vec::new();
         let mut tail_bytes = 0;
+        let mut counted = 0_usize;
         for (page, body) in &bodies {
             let records = decode_records(body)?;
             let size: usize = records
@@ -1921,6 +1922,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     tail_bytes += size;
                     folding.push((*page, records.clone()));
                 }
+                Some(page) if *page < TAIL_PAGES => counted += 1,
                 Some(_) => {}
                 None => {
                     tail_bytes += size;
@@ -1944,18 +1946,25 @@ impl<H: Sql + ?Sized> RowStore<H> {
         let rewrite = unpacked || (dead_bytes > 0 && dead_bytes >= live_bytes);
         let plan = if rewrite {
             Plan::Rewrite
-        } else if tail_bytes > SEAL_BYTES {
+        } else if tail_bytes > SEAL_BYTES && folding.len() > counted {
             let rows: Vec<u64> = folding.iter().map(|(page, _)| *page).collect();
             if crate::sim::mutated(crate::sim::Mutation::RowsFoldDropsTail) {
                 folding.pop();
             }
             let mut folded = Packer::default();
+            let mut placed = HashSet::new();
+            let mut dropped = 0;
             for (key, value) in folding.into_iter().flat_map(|(_, records)| records).chain(column) {
-                folded.push(self, key, value)?;
+                if dead.contains(key) {
+                    dropped += 1;
+                } else if placed.insert(key) {
+                    folded.push(self, key, value)?;
+                }
             }
             Plan::Fold {
                 pages: folded.finish(self)?,
                 rows,
+                released: dropped,
             }
         } else {
             Plan::Keep
@@ -2009,11 +2018,15 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     .flatten()
                     .map(|_| Collected::default()));
             }
-            Plan::Fold { pages, rows } => (
+            Plan::Fold {
+                pages,
+                rows,
+                released,
+            } => (
                 pages,
                 Some(keys_json(rows.iter().map(u64::to_string))?),
                 Collected {
-                    released: 0,
+                    released: *released,
                     deleted: rows.len() as u64,
                 },
             ),
@@ -2116,6 +2129,7 @@ enum Plan {
     Fold {
         pages: Vec<(String, String)>,
         rows: Vec<u64>,
+        released: u64,
     },
     Rewrite,
 }
