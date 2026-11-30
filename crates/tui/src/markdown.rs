@@ -4,7 +4,11 @@ use crate::ui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use crate::{format::sanitize_terminal_text, theme::Theme, unicode};
+use crate::{
+    format::{escape_terminal_controls, sanitize_terminal_text},
+    theme::Theme,
+    unicode,
+};
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
 pub struct Layout {
@@ -475,7 +479,7 @@ pub(crate) fn wrap_plain_rows<T>(
 }
 
 pub fn sanitize(text: &str) -> String {
-    sanitize_terminal_text(text).into_owned()
+    escape_terminal_controls(text).into_owned()
 }
 
 struct Renderer<'a> {

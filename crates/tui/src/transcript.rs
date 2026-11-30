@@ -19,8 +19,8 @@ use crate::{
     beautify::beautify,
     diff,
     format::{
-        format_duration, sanitize_terminal_text, sanitize_terminal_text_inline,
-        strip_terminal_controls,
+        escape_terminal_controls, escape_terminal_controls_inline, format_duration,
+        sanitize_terminal_text, strip_terminal_controls,
     },
     highlight, markdown,
     spinner::{SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
@@ -1402,7 +1402,7 @@ impl RenderContext<'_> {
                     Some(end) => {
                         let lines = memchr::memchr_iter(b'\n', &tail.as_bytes()[..end]).count() + 1;
                         let mut rows = plain_from(
-                            &tail[..end],
+                            &escape_terminal_controls(&tail[..end]),
                             width,
                             style,
                             false,
@@ -1417,7 +1417,7 @@ impl RenderContext<'_> {
                             group: None,
                         };
                         rows.extend(plain_from(
-                            &tail[end + 1..],
+                            &escape_terminal_controls(&tail[end + 1..]),
                             width,
                             style,
                             false,
@@ -1427,7 +1427,14 @@ impl RenderContext<'_> {
                         (rows, Some(boundary))
                     }
                     None => (
-                        plain_from(tail, width, style, false, &Part::Text, stable.blocks),
+                        plain_from(
+                            &escape_terminal_controls(tail),
+                            width,
+                            style,
+                            false,
+                            &Part::Text,
+                            stable.blocks,
+                        ),
                         None,
                     ),
                 }
@@ -1548,7 +1555,7 @@ impl RenderContext<'_> {
             header.push(Span::styled(SPINNER_SLOT, bar.add_modifier(Modifier::BOLD)));
         }
         header.push(Span::styled(
-            format!("  {}", sanitize_terminal_text_inline(question)),
+            format!("  {}", escape_terminal_controls_inline(question)),
             Style::default().fg(self.theme.muted()),
         ));
         Line::from(header)
@@ -1559,7 +1566,7 @@ impl RenderContext<'_> {
         match kind {
             CellKind::User(text) => {
                 let body = plain(
-                    text,
+                    &escape_terminal_controls(text),
                     self.width.saturating_sub(2),
                     Style::default()
                         .fg(theme.text())
@@ -1585,7 +1592,7 @@ impl RenderContext<'_> {
                     .fg(theme.muted())
                     .add_modifier(Modifier::ITALIC);
                 let summary =
-                    sanitize_terminal_text_inline(text.trim().lines().next().unwrap_or_default())
+                    escape_terminal_controls_inline(text.trim().lines().next().unwrap_or_default())
                         .into_owned();
                 let (label, separator, hint) = ("∴ thinking", " · ", "  (ctrl+o)");
                 let room = usize::from(self.width).saturating_sub(
@@ -1613,7 +1620,7 @@ impl RenderContext<'_> {
                     NoticeLevel::Error => ("✗ ", theme.thinking_max()),
                 };
                 let body = plain(
-                    text,
+                    &escape_terminal_controls(text),
                     self.width.saturating_sub(2),
                     Style::default().fg(color),
                     false,
@@ -1626,7 +1633,7 @@ impl RenderContext<'_> {
                 );
             }
             CellKind::Summary(text) => {
-                let label = format!(" {} ", sanitize_terminal_text_inline(text));
+                let label = format!(" {} ", escape_terminal_controls_inline(text));
                 let fill = usize::from(self.width).saturating_sub(label.chars().count() + 2);
                 out.push(
                     Line::from(vec![
@@ -1714,7 +1721,7 @@ impl RenderContext<'_> {
             Span::styled(icon, Style::default().fg(color)),
             Span::raw(" "),
             Span::styled(
-                sanitize_terminal_text_inline(&tool.name).into_owned(),
+                escape_terminal_controls_inline(&tool.name).into_owned(),
                 Style::default()
                     .fg(theme.text())
                     .add_modifier(Modifier::BOLD),
@@ -1722,7 +1729,7 @@ impl RenderContext<'_> {
         ];
         if !tool.title.is_empty() {
             header.push(Span::styled(
-                format!(" {}", sanitize_terminal_text_inline(&tool.title)),
+                format!(" {}", escape_terminal_controls_inline(&tool.title)),
                 muted,
             ));
         }
@@ -1747,7 +1754,7 @@ impl RenderContext<'_> {
         }
         for detail in &tool.details {
             header.push(Span::styled(
-                format!(" · {}", sanitize_terminal_text_inline(detail)),
+                format!(" · {}", escape_terminal_controls_inline(detail)),
                 muted,
             ));
         }
@@ -1795,6 +1802,11 @@ impl RenderContext<'_> {
             DisplayMode::Raw if !tool.raw_output.is_empty() => tool.raw_output.as_str(),
             _ => tool.output.as_str(),
         };
+        let output = match tool.status {
+            ToolStatus::Failed => escape_terminal_controls(output),
+            _ => Cow::Borrowed(output),
+        };
+        let output = output.as_ref();
         let show_output = (!nested && !self.quiet) || !collapsed || tool.unsuccessful();
         if show_output && !output.trim().is_empty() {
             let (body, language) = if self.mode == DisplayMode::Raw {
