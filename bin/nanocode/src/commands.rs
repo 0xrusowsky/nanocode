@@ -507,7 +507,8 @@ impl App {
                     (tier.as_str().to_owned(), current.to_owned())
                 })
                 .collect(),
-            "/harness" | "/theme" | "/login" | "/agents" | "/runner" | "/default" => listed(extra)
+            "/harness" | "/theme" | "/login" | "/provider" | "/agents" | "/runner" | "/default"
+            | "/ultrafast" | "/images" | "/sound" | "/statusline" | "/mcp" => listed(extra)
                 .find(|(listed, _, _)| *listed == command)
                 .map(|(_, usage, _)| literal_words(usage))
                 .unwrap_or_default()
