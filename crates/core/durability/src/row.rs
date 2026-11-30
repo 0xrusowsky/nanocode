@@ -8,11 +8,12 @@ use std::{
 };
 
 use nanocode_platform::{MaybeSend, MaybeSync};
+use serde::{Deserialize, Serialize};
 use nanocode_sync::{AtomMap, Mailbox, SingleFlight};
 use nanocode_sys::base64::STANDARD;
 
 use crate::{
-    Collected, Committed, Lease, Migration, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle,
+    Collected, Committed, EncodedPayload, Lease, Migration, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle,
     Sql, SqlRow, SqlStatement, SqlStore, StateCommit, StateStore, StoreError, StoreFuture,
     StoreRecord, StoredState, Unreachable,
     sql::{
@@ -32,8 +33,13 @@ const PAGES: &str = "state_pages";
 
 const TAIL_PAGES: u64 = (i64::MAX as u64 >> 1) + 1;
 
-const TAIL_RELEASES: [(Tail, Option<&str>); 2] =
-    [(Tail::Column, Some("build-b9cf33f")), (Tail::Rows, None)];
+const SHARED_PAGE: u64 = i64::MAX as u64;
+
+const TAIL_RELEASES: [(Tail, Option<&str>); 3] = [
+    (Tail::Column, Some("build-b9cf33f")),
+    (Tail::Rows, None),
+    (Tail::Shared, None),
+];
 
 const DEFAULT_TAIL: Tail = Tail::Column;
 
@@ -177,8 +183,8 @@ const TAILS: Dialects = [
     "SELECT id, tail, CAST(pages AS TEXT), CAST(revision AS TEXT) FROM state_rows",
 ];
 const PAGE_KEYS: Dialects = [
-    "SELECT id, CAST(page AS TEXT), keys FROM state_pages",
-    "SELECT id, CAST(page AS TEXT), keys FROM state_pages",
+    "SELECT id, CAST(page AS TEXT), keys FROM state_pages WHERE page < 9223372036854775807",
+    "SELECT id, CAST(page AS TEXT), keys FROM state_pages WHERE page < 9223372036854775807",
 ];
 const STATE: Dialects = [
     "SELECT tail, CAST(pages AS TEXT), CAST(revision AS TEXT) FROM state_rows WHERE id = ?1",
@@ -193,16 +199,28 @@ const PAGE: Dialects = [
     "SELECT CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text AND page = CAST($2::text AS BIGINT)",
 ];
 const BODIES: Dialects = [
-    "SELECT CAST(page AS TEXT), body FROM state_pages WHERE id = ?1 ORDER BY page",
-    "SELECT CAST(page AS TEXT), CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text ORDER BY page",
+    "SELECT CAST(page AS TEXT), keys, body FROM state_pages WHERE id = ?1 ORDER BY page",
+    "SELECT CAST(page AS TEXT), keys, CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text ORDER BY page",
 ];
 const TAIL_BODIES: Dialects = [
-    "SELECT CAST(page AS TEXT), body FROM state_pages WHERE id = ?1 AND page >= CAST(?2 AS INTEGER) ORDER BY page",
-    "SELECT CAST(page AS TEXT), CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text AND page >= CAST($2::text AS BIGINT) ORDER BY page",
+    "SELECT CAST(page AS TEXT), keys, body FROM state_pages WHERE id = ?1 AND page >= CAST(?2 AS INTEGER) ORDER BY page",
+    "SELECT CAST(page AS TEXT), keys, CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text AND page >= CAST($2::text AS BIGINT) ORDER BY page",
 ];
 const TAIL_ROW: Dialects = [
     "INSERT INTO state_pages (id, page, keys, body) SELECT id, CAST(?5 AS INTEGER), ?6, ?7 FROM state_rows WHERE id = ?1 AND owner = ?2 AND fence = CAST(?3 AS INTEGER) AND revision = CAST(?4 AS INTEGER)",
     "INSERT INTO state_pages (id, page, keys, body) SELECT id, CAST($5::text AS BIGINT), $6::text, CASE WHEN left($7::text, 1) = chr(10) THEN decode('0a', 'hex') || decode(substr($7::text, 2), 'base64') ELSE convert_to($7::text, 'UTF8') END FROM state_rows WHERE id = $1::text AND owner = $2::text AND fence = CAST($3::text AS BIGINT) AND revision = CAST($4::text AS BIGINT)",
+];
+const SHARE: Dialects = [
+    "INSERT INTO state_pages (id, page, keys, body) SELECT json_extract(shared.value, '$.key'), CAST(?5 AS INTEGER), '1', json_extract(shared.value, '$.body') FROM json_each(?6) AS shared WHERE EXISTS (SELECT 1 FROM state_rows WHERE id = ?1 AND owner = ?2 AND fence = CAST(?3 AS INTEGER) AND revision = CAST(?4 AS INTEGER)) ON CONFLICT (id, page) DO UPDATE SET keys = CAST(CAST(state_pages.keys AS INTEGER) + 1 AS TEXT)",
+    "INSERT INTO state_pages (id, page, keys, body) SELECT shared.key, CAST($5::text AS BIGINT), '1', CASE WHEN left(shared.body, 1) = chr(10) THEN decode('0a', 'hex') || decode(substr(shared.body, 2), 'base64') ELSE convert_to(shared.body, 'UTF8') END FROM json_to_recordset($6::text::json) AS shared (key text, body text) WHERE EXISTS (SELECT 1 FROM state_rows WHERE id = $1::text AND owner = $2::text AND fence = CAST($3::text AS BIGINT) AND revision = CAST($4::text AS BIGINT)) ORDER BY shared.key ON CONFLICT (id, page) DO UPDATE SET keys = CAST(CAST(state_pages.keys AS BIGINT) + 1 AS TEXT)",
+];
+const UNSHARE: Dialects = [
+    "UPDATE state_pages SET keys = CAST(CAST(keys AS INTEGER) - 1 AS TEXT) WHERE page = CAST(?6 AS INTEGER) AND id IN (SELECT value FROM json_each(?7)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = ?1 AND revision = CAST(?2 AS INTEGER) AND pages = CAST(?3 AS INTEGER) AND owner = ?4 AND fence = CAST(?5 AS INTEGER))",
+    "UPDATE state_pages SET keys = CAST(CAST(keys AS BIGINT) - 1 AS TEXT) WHERE page = CAST($6::text AS BIGINT) AND id IN (SELECT dropped.key FROM json_array_elements_text($7::text::json) AS dropped (key)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = $1::text AND revision = CAST($2::text AS BIGINT) AND pages = CAST($3::text AS BIGINT) AND owner = $4::text AND fence = CAST($5::text AS BIGINT))",
+];
+const UNSHARED: Dialects = [
+    "DELETE FROM state_pages WHERE page = CAST(?6 AS INTEGER) AND keys = '0' AND id IN (SELECT value FROM json_each(?7)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = ?1 AND revision = CAST(?2 AS INTEGER) AND pages = CAST(?3 AS INTEGER) AND owner = ?4 AND fence = CAST(?5 AS INTEGER))",
+    "DELETE FROM state_pages WHERE page = CAST($6::text AS BIGINT) AND keys = '0' AND id IN (SELECT dropped.key FROM json_array_elements_text($7::text::json) AS dropped (key)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = $1::text AND revision = CAST($2::text AS BIGINT) AND pages = CAST($3::text AS BIGINT) AND owner = $4::text AND fence = CAST($5::text AS BIGINT))",
 ];
 const DROP_ROWS: Dialects = [
     "DELETE FROM state_pages WHERE id = ?1 AND page IN (SELECT CAST(value AS INTEGER) FROM json_each(?6)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = ?1 AND revision = CAST(?2 AS INTEGER) AND pages = CAST(?3 AS INTEGER) AND owner = ?4 AND fence = CAST(?5 AS INTEGER))",
@@ -334,6 +352,7 @@ fn format_in(schema: &str) -> &'static Format {
 pub enum Tail {
     Column,
     Rows,
+    Shared,
 }
 
 impl Tail {
@@ -342,6 +361,7 @@ impl Tail {
         match self {
             Self::Column => 1,
             Self::Rows => 2,
+            Self::Shared => 3,
         }
     }
 
@@ -376,7 +396,7 @@ impl Tail {
 fn tail_page(revision: u64) -> Result<u64, StoreError> {
     TAIL_PAGES
         .checked_add(revision)
-        .filter(|page| i64::try_from(*page).is_ok())
+        .filter(|page| *page < SHARED_PAGE)
         .ok_or_else(|| StoreError::NotCommitted("row store revision overflow".to_owned()))
 }
 
@@ -388,6 +408,7 @@ struct Held {
     pages: u64,
     revision: u64,
     sealed: HashMap<Arc<str>, u64>,
+    shared: HashMap<Arc<str>, u64>,
     listed: HashSet<u64>,
     recent: VecDeque<(Arc<str>, usize)>,
     recent_bytes: usize,
@@ -396,11 +417,13 @@ struct Held {
 
 impl Held {
     fn keys(&self) -> usize {
-        self.values.len() + self.sealed.len()
+        self.values.len() + self.sealed.len() + self.shared.len()
     }
 
     fn holds(&self, key: &str) -> bool {
-        self.values.contains_key(key) || self.sealed.contains_key(key)
+        self.values.contains_key(key)
+            || self.sealed.contains_key(key)
+            || self.shared.contains_key(key)
     }
 }
 
@@ -415,6 +438,20 @@ struct Index {
 enum Found {
     Value(Arc<str>),
     Page(u64),
+    Shared,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Held(String),
+    Shared([String; 1]),
+}
+
+#[derive(Serialize)]
+struct SharedRecord<'a> {
+    key: &'a str,
+    body: String,
 }
 
 enum Applied {
@@ -443,7 +480,7 @@ enum Applied {
         state: Arc<str>,
         revision: u64,
         page: u64,
-        records: Vec<(Arc<str>, Arc<str>)>,
+        records: Vec<(Arc<str>, Arc<str>, bool)>,
     },
 }
 
@@ -467,7 +504,7 @@ struct Loaded {
     listed: Listed,
 }
 
-type Listed = Vec<(u64, Option<Vec<String>>)>;
+type Listed = Vec<(u64, Option<Vec<Entry>>)>;
 
 type Fresh = (Vec<usize>, Option<Sealing>, u64);
 
@@ -512,7 +549,12 @@ impl Index {
         let held = self.touch(state)?;
         match held.values.get(key) {
             Some(value) => Some(Found::Value(Arc::clone(value))),
-            None => held.sealed.get(key).copied().map(Found::Page),
+            None => held
+                .sealed
+                .get(key)
+                .copied()
+                .map(Found::Page)
+                .or_else(|| held.shared.contains_key(key).then_some(Found::Shared)),
         }
     }
 
@@ -600,9 +642,13 @@ impl Index {
             } => {
                 held.revision = revision;
                 held.listed.insert(page);
-                for (key, value) in records {
+                for (key, value, shared) in records {
                     let bytes = record_bytes(&key, value.len());
-                    held.sealed.insert(Arc::clone(&key), page);
+                    if shared {
+                        held.shared.insert(Arc::clone(&key), page);
+                    } else {
+                        held.sealed.insert(Arc::clone(&key), page);
+                    }
                     held.values.insert(Arc::clone(&key), value);
                     held.recent.push_back((key, bytes));
                     held.recent_bytes += bytes;
@@ -660,10 +706,18 @@ impl Index {
         let present: HashSet<u64> = listed.iter().map(|(page, _)| *page).collect();
         if held.listed.iter().any(|page| !present.contains(page)) {
             held.sealed.retain(|_, page| present.contains(page));
+            held.shared.retain(|_, page| present.contains(page));
         }
         for (page, keys) in listed {
-            for key in keys.into_iter().flatten() {
-                held.sealed.insert(key.into(), page);
+            for entry in keys.into_iter().flatten() {
+                match entry {
+                    Entry::Held(key) => {
+                        held.sealed.insert(key.into(), page);
+                    }
+                    Entry::Shared([key]) => {
+                        held.shared.insert(key.into(), page);
+                    }
+                }
             }
         }
         held.listed = present;
@@ -707,8 +761,25 @@ fn record_bytes(key: &str, value: usize) -> usize {
         + value
 }
 
-fn page_keys(text: &str) -> Result<Vec<String>, StoreError> {
+fn page_keys(text: &str) -> Result<Vec<Entry>, StoreError> {
     serde_json::from_str(text).map_err(|error| invalid(format!("row store page keys: {error}")))
+}
+
+fn entries_json<'a>(entries: impl Iterator<Item = (&'a str, bool)>) -> Result<String, StoreError> {
+    let listed: Vec<serde_json::Value> = entries
+        .map(|(key, shared)| {
+            if shared {
+                serde_json::Value::from(vec![key])
+            } else {
+                serde_json::Value::from(key)
+            }
+        })
+        .collect();
+    serde_json::to_string(&listed).map_err(|error| invalid(format!("row store page keys: {error}")))
+}
+
+fn entry_bytes(key: &str, value: Option<&str>) -> usize {
+    value.map_or(key.len() + 1, |value| record_bytes(key, value.len()))
 }
 
 pub struct RowStore<H: ?Sized> {
@@ -1210,21 +1281,29 @@ impl<H: Sql + ?Sized> RowStore<H> {
         keys: &[String],
         found: &[Option<Found>],
     ) -> Result<Option<Vec<Option<String>>>, StoreError> {
-        let mut wanted: Vec<u64> = Vec::new();
-        for located in found {
-            if let Some(Found::Page(page)) = located
-                && !wanted.contains(page)
+        let place = |key: &'_ str, located: &Option<Found>| -> Option<(String, u64)> {
+            match located {
+                Some(Found::Page(page)) => Some((state_id.to_owned(), *page)),
+                Some(Found::Shared) => Some((key.to_owned(), SHARED_PAGE)),
+                Some(Found::Value(_)) | None => None,
+            }
+        };
+        let mut wanted: Vec<(String, u64)> = Vec::new();
+        for (key, located) in keys.iter().zip(found) {
+            if let Some(at) = place(key, located)
+                && !wanted.contains(&at)
             {
-                wanted.push(*page);
+                wanted.push(at);
             }
         }
-        let numbers: Vec<String> = wanted.iter().map(u64::to_string).collect();
+        let numbers: Vec<String> = wanted.iter().map(|(_, page)| page.to_string()).collect();
         let results = if wanted.is_empty() {
             Vec::new()
         } else {
-            let statements = numbers
+            let statements = wanted
                 .iter()
-                .map(|number| self.statement(&PAGE, vec![state_id, number]))
+                .zip(&numbers)
+                .map(|((id, _), number)| self.statement(&PAGE, vec![id.as_str(), number.as_str()]))
                 .collect();
             self.run(SqlAccess::Read, "row_pages", statements).await?
         };
@@ -1242,26 +1321,22 @@ impl<H: Sql + ?Sized> RowStore<H> {
         keys.iter()
             .zip(found)
             .map(|(key, located)| {
-                Ok(match located {
-                    None => None,
-                    Some(Found::Value(value)) => Some(value.to_string()),
-                    Some(Found::Page(page)) => {
-                        let at = wanted
-                            .iter()
-                            .position(|number| number == page)
-                            .ok_or_else(|| invalid("a row store page was not read"))?;
-                        Some(
-                            decoded[at]
-                                .get(key.as_str())
-                                .ok_or_else(|| {
-                                    invalid(format!(
-                                        "row store page {page} of {state_id} lacks {key}"
-                                    ))
-                                })?
-                                .to_string(),
-                        )
-                    }
-                })
+                if let Some(Found::Value(value)) = located {
+                    return Ok(Some(value.to_string()));
+                }
+                let Some((id, page)) = place(key, located) else {
+                    return Ok(None);
+                };
+                let at = wanted
+                    .iter()
+                    .position(|wanted| *wanted == (id.clone(), page))
+                    .ok_or_else(|| invalid("a row store page was not read"))?;
+                Ok(Some(
+                    decoded[at]
+                        .get(key.as_str())
+                        .ok_or_else(|| invalid(format!("row store page {page} of {id} lacks {key}")))?
+                        .to_string(),
+                ))
             })
             .collect::<Result<Vec<_>, StoreError>>()
             .map(Some)
@@ -1316,8 +1391,12 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     .states
                     .get(state.as_str())
                     .map_or_else(Vec::new, |held| {
-                        let keys: BTreeSet<&Arc<str>> =
-                            held.values.keys().chain(held.sealed.keys()).collect();
+                        let keys: BTreeSet<&Arc<str>> = held
+                            .values
+                            .keys()
+                            .chain(held.sealed.keys())
+                            .chain(held.shared.keys())
+                            .collect();
                         keys.into_iter().map(|key| key.to_string()).collect()
                     })
             })
@@ -1337,6 +1416,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
             return Err(StoreError::NotCommitted(
                 "a row store owner needs a non-empty id".to_owned(),
             ));
+        }
+        if EncodedPayload::is_layout_key(state_id) {
+            return Err(StoreError::NotCommitted(format!(
+                "{state_id} names shared content in a row store, not a state"
+            )));
         }
         let (ttl, grace) = self.lease_params();
         let statement = self.statement(&ACQUIRE, vec![state_id, owner_id.as_str(), &ttl, &grace]);
@@ -1501,7 +1585,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 self.ensure(write.state_id).await?;
             }
         }
-        if self.tail == Tail::Rows
+        if self.tail != Tail::Column
             && !self.lent
             && !crate::sim::mutated(crate::sim::Mutation::RowsFoldSkipsBound)
         {
@@ -1536,7 +1620,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                         (record.key.as_str(), &*record.value)
                     })
                 };
-                let rows = self.tail == Tail::Rows
+                let rows = self.tail != Tail::Column
                     && !self.lent
                     && !crate::sim::mutated(crate::sim::Mutation::RowsTailRewritten);
                 let shape = match sealing {
@@ -1572,18 +1656,53 @@ impl<H: Sql + ?Sized> RowStore<H> {
             .collect())
     }
 
+    fn shares(&self, key: &str) -> bool {
+        self.tail == Tail::Shared && EncodedPayload::is_layout_key(key)
+    }
+
     fn tail_row<'a>(
         &self,
         revision: u64,
         records: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Result<TailRow, StoreError> {
         let page = tail_page(revision)?;
-        let records: Vec<(&str, &str)> = records.collect();
+        let duplicated = crate::sim::mutated(crate::sim::Mutation::RowsShareDuplicates);
+        let records: Vec<(&str, &str, bool)> = records
+            .map(|(key, value)| (key, value, self.shares(key)))
+            .collect();
+        let mut shared = Vec::new();
+        for (key, value, _) in records.iter().filter(|(_, _, shared)| *shared) {
+            shared.push(SharedRecord {
+                key,
+                body: self.pack(std::iter::once((*key, *value)))?,
+            });
+        }
+        let listed: Vec<bool> = records
+            .iter()
+            .map(|(_, _, shared)| *shared && !duplicated)
+            .collect();
+        let shared = if shared.is_empty() {
+            None
+        } else {
+            Some((
+                SHARED_PAGE.to_string(),
+                serde_json::to_string(&shared)
+                    .map_err(|error| invalid(format!("row store shared records: {error}")))?,
+            ))
+        };
         Ok(TailRow {
             page,
             number: page.to_string(),
-            keys: keys_json(records.iter().map(|(key, _)| *key))?,
-            body: self.pack(records.into_iter())?,
+            keys: entries_json(records.iter().zip(&listed).map(|((key, _, _), shared)| (*key, *shared)))?,
+            body: self.pack(
+                records
+                    .iter()
+                    .zip(&listed)
+                    .filter(|(_, shared)| !**shared)
+                    .map(|((key, value, _), _)| (*key, *value)),
+            )?,
+            listed,
+            shared,
         })
     }
 
@@ -1632,6 +1751,19 @@ impl<H: Sql + ?Sized> RowStore<H> {
                         row.body.as_str(),
                     ],
                 ));
+                if let Some((page, shared)) = &row.shared {
+                    out.push(self.statement(
+                        &SHARE,
+                        vec![
+                            write.state_id,
+                            owner,
+                            fence.as_str(),
+                            revision.as_str(),
+                            page.as_str(),
+                            shared.as_str(),
+                        ],
+                    ));
+                }
                 return Ok(landed);
             }
         }
@@ -1661,12 +1793,20 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 bytes: encoded.len(),
                 records: records(),
             },
-            Shape::Tailed(row) => Applied::Tailed {
-                state,
-                revision,
-                page: row.as_ref().ok()?.page,
-                records: records(),
-            },
+            Shape::Tailed(row) => {
+                let row = row.as_ref().ok()?;
+                Applied::Tailed {
+                    state,
+                    revision,
+                    page: row.page,
+                    records: fresh
+                        .zip(&row.listed)
+                        .map(|(record, shared)| {
+                            (record.key.as_str().into(), Arc::clone(&record.value), *shared)
+                        })
+                        .collect(),
+                }
+            }
         })
     }
 
@@ -1844,6 +1984,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
         if self.lent {
             return Ok(false);
         }
+        if EncodedPayload::is_layout_key(state_id) {
+            return Err(StoreError::NotCommitted(format!(
+                "{state_id} names shared content in a row store, not a state"
+            )));
+        }
         let asked: Vec<(String, usize)> = records
             .iter()
             .map(|record| (record.key.clone(), record.value.len()))
@@ -1952,18 +2097,27 @@ impl<H: Sql + ?Sized> RowStore<H> {
         let mut unpacked = false;
         let mut bodies = Vec::with_capacity(results[1].len() + 1);
         for row in &results[1] {
-            let body = self.unpack(text(row, 1)?)?;
+            let body = self.unpack(text(row, 2)?)?;
             unpacked |= self.codec.is_some() && matches!(body, Cow::Borrowed(_));
-            bodies.push((Some(counter(row, 0)?), body));
+            bodies.push((Some(counter(row, 0)?), page_keys(text(row, 1)?)?, body));
         }
-        bodies.push((None, Cow::Borrowed(tail)));
+        bodies.push((None, Vec::new(), Cow::Borrowed(tail)));
         let mut seen = HashSet::new();
         let (mut released, mut dead_bytes, mut live_bytes) = (0, 0, 0);
         let mut kept = Packer::default();
-        let mut folding: Vec<(u64, Vec<(&str, &str)>)> = Vec::new();
+        let mut listed_shared = BTreeSet::new();
+        let mut kept_shared = HashSet::new();
+        let mut folding: Vec<(u64, Vec<(&str, Option<&str>)>)> = Vec::new();
         let mut column = Vec::new();
-        for (page, body) in &bodies {
-            let records = decode_records(body)?;
+        for (page, entries, body) in &bodies {
+            let mut records: Vec<(&str, Option<&str>)> = decode_records(body)?
+                .into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect();
+            records.extend(entries.iter().filter_map(|entry| match entry {
+                Entry::Shared([key]) => Some((key.as_str(), None)),
+                Entry::Held(_) => None,
+            }));
             match page {
                 Some(page) if *page >= TAIL_PAGES => folding.push((*page, records.clone())),
                 Some(_) => {}
@@ -1973,16 +2127,22 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 continue;
             }
             for (key, value) in records {
+                if value.is_none() {
+                    listed_shared.insert(key);
+                }
                 if !seen.insert(key) {
                     continue;
                 }
-                let size = record_bytes(key, value.len());
+                let size = entry_bytes(key, value);
                 if dead.contains(key) {
                     released += 1;
                     dead_bytes += size;
                     continue;
                 }
                 live_bytes += size;
+                if value.is_none() {
+                    kept_shared.insert(key);
+                }
                 kept.push(self, key, value)?;
             }
         }
@@ -2000,11 +2160,19 @@ impl<H: Sql + ?Sized> RowStore<H> {
             }
             let mut folded = Packer::default();
             let mut placed = HashSet::new();
+            let mut before = BTreeSet::new();
+            let mut after = HashSet::new();
             let mut dropped = 0;
             for (key, value) in folding.into_iter().flat_map(|(_, records)| records).chain(column) {
+                if value.is_none() {
+                    before.insert(key);
+                }
                 if dead.contains(key) {
                     dropped += 1;
                 } else if placed.insert(key) {
+                    if value.is_none() {
+                        after.insert(key);
+                    }
                     folded.push(self, key, value)?;
                 }
             }
@@ -2012,6 +2180,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 pages: folded.finish(self)?,
                 rows,
                 released: dropped,
+                unshare: before
+                    .into_iter()
+                    .filter(|key| !after.contains(key))
+                    .map(str::to_owned)
+                    .collect(),
             }
         } else {
             Plan::Keep
@@ -2021,6 +2194,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
             revision,
             pages,
             kept: kept.finish(self)?,
+            unshare: listed_shared
+                .into_iter()
+                .filter(|key| !kept_shared.contains(key))
+                .map(str::to_owned)
+                .collect(),
             plan,
             released,
             deleted: results[1].len() as u64,
@@ -2055,7 +2233,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
             &KEPT,
             [fenced.clone(), owned.clone(), vec![ttl.as_str()]].concat(),
         );
-        let (written, dropped, collected) = match &examined.plan {
+        let (written, dropped, collected, unshare) = match &examined.plan {
             Plan::Keep => {
                 let results = self.transaction("keep", vec![head]).await?;
                 return Ok(results
@@ -2069,6 +2247,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 pages,
                 rows,
                 released,
+                unshare,
             } => (
                 pages,
                 Some(keys_json(rows.iter().map(u64::to_string))?),
@@ -2076,6 +2255,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     released: *released,
                     deleted: rows.len() as u64,
                 },
+                unshare,
             ),
             Plan::Rewrite => (
                 &examined.kept,
@@ -2084,8 +2264,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     released: examined.released,
                     deleted: examined.deleted,
                 },
+                &examined.unshare,
             ),
         };
+        let shared_page = SHARED_PAGE.to_string();
+        let unshared = keys_json(unshare.iter())?;
         let numbers: Vec<String> = (0..written.len() as u64)
             .map(|at| (examined.pages + at).to_string())
             .collect();
@@ -2116,6 +2299,19 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     .concat(),
                 ),
             );
+        }
+        if !unshare.is_empty() {
+            let params = [
+                fenced.clone(),
+                owned.clone(),
+                vec![shared_page.as_str(), unshared.as_str()],
+            ]
+            .concat();
+            statements.push(self.statement(&UNSHARE, params.clone()));
+            if crate::sim::mutated(crate::sim::Mutation::RowsSweepDropsShared) {
+                statements.push(self.statement(&UNSHARE, params.clone()));
+            }
+            statements.push(self.statement(&UNSHARED, params));
         }
         statements.push(self.statement(&COLLECTED, [fenced, vec![after.as_str()], owned].concat()));
         let results = self.transaction("compact", statements).await?;
@@ -2166,6 +2362,7 @@ pub struct Examined {
     revision: u64,
     pages: u64,
     kept: Vec<(String, String)>,
+    unshare: Vec<String>,
     plan: Plan,
     released: u64,
     deleted: u64,
@@ -2177,13 +2374,14 @@ enum Plan {
         pages: Vec<(String, String)>,
         rows: Vec<u64>,
         released: u64,
+        unshare: Vec<String>,
     },
     Rewrite,
 }
 
 #[derive(Default)]
 struct Packer<'a> {
-    page: Vec<(&'a str, &'a str)>,
+    page: Vec<(&'a str, Option<&'a str>)>,
     bytes: usize,
     pages: Vec<(String, String)>,
 }
@@ -2193,9 +2391,9 @@ impl<'a> Packer<'a> {
         &mut self,
         store: &RowStore<H>,
         key: &'a str,
-        value: &'a str,
+        value: Option<&'a str>,
     ) -> Result<(), StoreError> {
-        self.bytes += record_bytes(key, value.len());
+        self.bytes += entry_bytes(key, value);
         self.page.push((key, value));
         if self.bytes > SEAL_BYTES {
             self.seal(store)?;
@@ -2205,8 +2403,12 @@ impl<'a> Packer<'a> {
 
     fn seal<H: Sql + ?Sized>(&mut self, store: &RowStore<H>) -> Result<(), StoreError> {
         self.pages.push((
-            keys_json(self.page.iter().map(|(key, _)| *key))?,
-            store.pack(self.page.drain(..))?,
+            entries_json(self.page.iter().map(|(key, value)| (*key, value.is_none())))?,
+            store.pack(
+                self.page
+                    .drain(..)
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )?,
         ));
         self.bytes = 0;
         Ok(())
@@ -2260,6 +2462,8 @@ enum Shape {
 struct TailRow {
     page: u64,
     number: String,
+    listed: Vec<bool>,
+    shared: Option<(String, String)>,
     keys: String,
     body: String,
 }

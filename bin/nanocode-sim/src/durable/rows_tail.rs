@@ -33,6 +33,7 @@ const RETRIES_MAX: u64 = 64;
 const COLD_CALLS_MAX: u64 = 2;
 const PAGE_SELECT: &str = "INSERT INTO state_pages (id, page, keys, body) SELECT id, ";
 const TAIL_PAGES: u64 = (i64::MAX as u64 >> 1) + 1;
+pub(super) const SHARED_PAGE: u64 = i64::MAX as u64;
 const LONG_PPM: u64 = 750_000;
 const LONG_EXTRA_MAX: u64 = 96;
 const LONG_COMPACT_PPM: u64 = 20_000;
@@ -49,9 +50,9 @@ struct Head {
 }
 
 #[derive(Clone, Default)]
-struct Tables {
+pub(super) struct Tables {
     heads: BTreeMap<String, Head>,
-    pages: BTreeMap<(String, u64), (String, String)>,
+    pub(super) pages: BTreeMap<(String, u64), (String, String)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -70,8 +71,8 @@ struct Ledger {
     fold_rows: u64,
 }
 
-struct TailHost {
-    tables: Atom<Tables>,
+pub(super) struct TailHost {
+    pub(super) tables: Atom<Tables>,
     rng: Atom<Rng>,
     calls: AtomicU64,
     effect: Atom<Effect>,
@@ -96,7 +97,25 @@ fn owned(head: &Head, statement: &SqlStatement<'_>, owner: usize, fence: usize) 
     head.owner == param(statement, owner) && head.fence == number(statement, fence)
 }
 
+fn compacting(head: Option<&Head>, statement: &SqlStatement<'_>) -> bool {
+    head.is_some_and(|head| {
+        owned(head, statement, 3, 4)
+            && head.revision == number(statement, 1)
+            && head.pages == number(statement, 2)
+    })
+}
+
 impl TailHost {
+    pub(super) fn new(seed: u64, name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            tables: Atom::new(Tables::default()),
+            rng: Atom::new(Rng::derive(seed, name)),
+            calls: AtomicU64::new(0),
+            effect: Atom::new(Effect::default()),
+            ledger: Atom::new(Ledger::default()),
+        })
+    }
+
     fn execute(&self, statements: &[SqlStatement<'_>]) -> Result<Vec<Vec<SqlRow>>, StoreError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let writes = statements
@@ -178,6 +197,56 @@ impl TailHost {
                 Some(head.revision.to_string()),
                 Some(head.pages.to_string()),
             ])]);
+        }
+        if sql.starts_with("INSERT INTO state_pages (id, page, keys, body) SELECT shared.key") {
+            let Some(head) = tables.heads.get(&id) else {
+                return Ok(Vec::new());
+            };
+            if !owned(head, statement, 1, 2) || head.revision != number(statement, 3) {
+                return Ok(Vec::new());
+            }
+            let page = number(statement, 4);
+            let shared: Vec<serde_json::Value> =
+                serde_json::from_str(param(statement, 5)).expect("shared records are JSON");
+            for record in shared {
+                let key = record["key"].as_str().expect("a shared record has a key").to_owned();
+                let body = record["body"].as_str().expect("a shared record has a body");
+                match tables.pages.get_mut(&(key.clone(), page)) {
+                    Some((refs, _)) => {
+                        let counted: u64 = refs.parse().expect("a shared record counts its states");
+                        *refs = (counted + 1).to_string();
+                    }
+                    None => {
+                        tables
+                            .pages
+                            .insert((key, page), ("1".to_owned(), body.to_owned()));
+                        effect.inserted += 1;
+                    }
+                }
+            }
+            return Ok(Vec::new());
+        }
+        if sql.starts_with("UPDATE state_pages SET keys")
+            || sql.starts_with("DELETE FROM state_pages WHERE page =")
+        {
+            if !compacting(tables.heads.get(&id), statement) {
+                return Ok(Vec::new());
+            }
+            let page = number(statement, 5);
+            let dropped: Vec<String> =
+                serde_json::from_str(param(statement, 6)).expect("unshared keys are JSON");
+            for key in dropped {
+                let at = (key, page);
+                if sql.starts_with("UPDATE") {
+                    if let Some((refs, _)) = tables.pages.get_mut(&at) {
+                        let counted: i64 = refs.parse().expect("a shared record counts its states");
+                        *refs = (counted - 1).to_string();
+                    }
+                } else if tables.pages.get(&at).is_some_and(|(refs, _)| refs == "0") {
+                    tables.pages.remove(&at);
+                }
+            }
+            return Ok(Vec::new());
         }
         if let Some(rest) = sql.strip_prefix(PAGE_SELECT) {
             let Some(head) = tables.heads.get(&id).cloned() else {
@@ -328,6 +397,7 @@ impl TailHost {
             return Ok(tables
                 .pages
                 .iter()
+                .filter(|((_, page), _)| *page < SHARED_PAGE)
                 .map(|((id, page), (keys, _))| {
                     row(vec![Some(id.clone()), Some(page.to_string()), Some(keys.clone())])
                 })
@@ -347,7 +417,7 @@ impl TailHost {
                 })
                 .collect());
         }
-        if sql.starts_with("SELECT CAST(page AS TEXT), CASE WHEN substr(body") {
+        if sql.starts_with("SELECT CAST(page AS TEXT), keys, CASE WHEN substr(body") {
             let first = if sql.contains("AND page >= CAST($2") {
                 number(statement, 1)
             } else {
@@ -355,7 +425,9 @@ impl TailHost {
             };
             return Ok(pages
                 .filter(|((_, page), _)| *page >= first)
-                .map(|((_, page), (_, body))| row(vec![Some(page.to_string()), Some(body.clone())]))
+                .map(|((_, page), (keys, body))| {
+                    row(vec![Some(page.to_string()), Some(keys.clone()), Some(body.clone())])
+                })
                 .collect());
         }
         if sql.contains("AND page = CAST($2") {
@@ -572,13 +644,7 @@ fn compacted(writer: &mut Writer, host: &TailHost) -> Result<(), String> {
 
 pub(super) fn run(seed: u64, mutation: DurableMutation) -> Result<(), String> {
     let mut rng = Rng::derive(seed, "durable-rows-tail");
-    let host = Arc::new(TailHost {
-        tables: Atom::new(Tables::default()),
-        rng: Atom::new(Rng::derive(seed, "durable-rows-tail-host")),
-        calls: AtomicU64::new(0),
-        effect: Atom::new(Effect::default()),
-        ledger: Atom::new(Ledger::default()),
-    });
+    let host = TailHost::new(seed, "durable-rows-tail-host");
     durability_sim::release_tail_rows(true);
     durability_sim::mutate(rule(mutation));
     let checked = steps(&mut rng, &host);

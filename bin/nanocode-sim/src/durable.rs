@@ -11,6 +11,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 mod chains;
 mod purge;
 mod rows_copy;
+mod rows_share;
 mod rows_tail;
 
 const STATES: usize = 3;
@@ -61,10 +62,12 @@ pub enum DurableMutation {
     FoldDropsTail,
     FoldSkipsBound,
     FoldEverySweep,
+    ShareDuplicates,
+    SweepDropsShared,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -85,6 +88,8 @@ impl DurableMutation {
         Self::FoldDropsTail,
         Self::FoldSkipsBound,
         Self::FoldEverySweep,
+        Self::ShareDuplicates,
+        Self::SweepDropsShared,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -115,6 +120,8 @@ impl DurableMutation {
             Self::FoldDropsTail => "fold_drops_tail",
             Self::FoldSkipsBound => "fold_skips_bound",
             Self::FoldEverySweep => "fold_every_sweep",
+            Self::ShareDuplicates => "share_duplicates",
+            Self::SweepDropsShared => "sweep_drops_shared",
         }
     }
 
@@ -1151,6 +1158,11 @@ fn run_seed(seed: u64, mutation: DurableMutation) -> Outcome {
     }
     if world.wrong.is_none()
         && let Err(wrong) = rows_tail::run(seed, mutation)
+    {
+        world.wrong = Some(wrong);
+    }
+    if world.wrong.is_none()
+        && let Err(wrong) = rows_share::run(seed, mutation)
     {
         world.wrong = Some(wrong);
     }
