@@ -44,6 +44,10 @@ pub const SECTIONS: [Section; 7] = [
             ),
             key("ctrl+s · /thinking", "thinking dial"),
             key("ctrl+l", "redraw the screen"),
+            key(
+                "cmd+r",
+                "saved sessions (/resume); send or clear the draft first",
+            ),
             key("F1 · /keys", "this help; /help browses every command"),
         ],
     },

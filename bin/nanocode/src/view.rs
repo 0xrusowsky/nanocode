@@ -705,7 +705,11 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
             )],
         ),
         TurnState::Idle => Line::styled(
-            " F1 for keys · / for commands",
+            if app.agent_rows().is_empty() {
+                " F1 for keys · / for commands"
+            } else {
+                " F1 for keys · / for commands · ↓ or ctrl+x for agents"
+            },
             Style::default().fg(theme.muted()),
         ),
     }

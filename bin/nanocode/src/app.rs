@@ -2254,6 +2254,13 @@ impl App {
             {
                 self.open_agent_list();
             }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if self.composer.is_empty() {
+                    self.command("resume");
+                } else {
+                    self.flash("send or clear your draft first");
+                }
+            }
             KeyCode::Char('r') if control => self.open_recent_prompts(),
             KeyCode::Char('g') if control => self.edit_externally(terminal),
             KeyCode::Char('l') if control => drop(terminal.clear()),
