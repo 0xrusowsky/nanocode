@@ -1162,6 +1162,7 @@ async fn storm_fact(
     let fact = Fact::ModelOut(ModelOut {
         turn: id.to_owned(),
         response: raw(&json!(format!("storm {id}"))),
+        content: None,
     });
     commit_fact(scoped, fold, fact)
         .await

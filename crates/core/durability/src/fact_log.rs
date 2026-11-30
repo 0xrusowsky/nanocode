@@ -73,6 +73,10 @@ pub trait FactLog: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    fn content_refs(&self) -> bool {
+        false
+    }
+
     fn remember(&self, _snapshot: Snapshot) {}
 }
 

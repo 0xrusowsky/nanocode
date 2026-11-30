@@ -133,6 +133,7 @@ impl Inner {
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
             response: raw(&json!({"call": call, "parts": parts, "ids": ids}))?,
+            content: None,
         });
         facts.commit(fact).await.map(drop)
     }

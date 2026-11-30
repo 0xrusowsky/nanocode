@@ -188,6 +188,7 @@ async fn turn(
             Fact::ModelOut(ModelOut {
                 turn: id.to_owned(),
                 response,
+                content: None,
             }),
         )
         .await?;
@@ -485,6 +486,7 @@ pub(crate) async fn agrees(
             Fact::ModelOut(ModelOut {
                 turn: "resident".to_owned(),
                 response: message(rng),
+                content: None,
             })
         };
         expected.fold = match commit_fact(&*scoped, fold, fact).await {

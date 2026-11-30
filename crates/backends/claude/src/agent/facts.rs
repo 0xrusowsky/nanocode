@@ -351,6 +351,7 @@ impl State {
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
             response: raw(response)?,
+            content: None,
         });
         facts.commit(fact).await.map(drop)
     }
@@ -372,6 +373,7 @@ impl State {
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
             response: raw(response)?,
+            content: None,
         });
         facts.commit(fact).await.map(drop)
     }

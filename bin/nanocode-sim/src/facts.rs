@@ -708,6 +708,7 @@ impl World {
         let out = Fact::ModelOut(ModelOut {
             turn: turn.clone(),
             response,
+            content: None,
         });
         let Some(model_out) = self.commit(out, Point::Progress)? else {
             return Ok(());

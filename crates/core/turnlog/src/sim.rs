@@ -79,6 +79,7 @@ pub enum Mutation {
     RespondedUnsnapshotted,
     SealUnverified,
     PartsSnapshotted,
+    ContentRefUngated,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -91,6 +92,7 @@ thread_local! {
     static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOBBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -266,6 +268,15 @@ pub fn release_paged_blobs(released: bool) {
     );
 }
 
+pub fn release_model_out_refs(released: bool) {
+    REFERRING.set(released);
+    assert_eq!(
+        REFERRING.get(),
+        released,
+        "a seed's thread holds the model output references it released"
+    );
+}
+
 pub fn release_response_parts(released: bool) {
     RESPONDING.set(released);
     assert_eq!(
@@ -288,6 +299,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::FinishedIndex => INDEXING.get(),
         crate::Layout::PagedBlobs => BLOBBING.get(),
         crate::Layout::ResponseParts => RESPONDING.get(),
+        crate::Layout::ModelOutRefs => REFERRING.get(),
     }
 }
 

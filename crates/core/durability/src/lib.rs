@@ -13,10 +13,10 @@ mod store;
 
 pub use blob::{BlobKey, BlobStore, BlobUrl, SharedBlobStore, base64_data_url, get_blob};
 pub use fact::{
-    Base, BlobRef, BlockRef, DIGEST_BYTES, Decision, Digest, Divergence, DurableFold, EffectResult,
-    Fact, FactSink, FoldError, Folded, Input, InputKind, Intent, IntentTarget, Marker, ModelOut,
-    Outcome, OwnedFact, Seen, Snapshot, Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value,
-    Values, referenced,
+    Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest, Divergence, DurableFold,
+    EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind, Intent, IntentTarget,
+    Marker, ModelOut, Outcome, OwnedFact, Seen, Snapshot, Start, StoredFact, TurnStatus,
+    VALUE_INLINE_BYTES, Value, Values, referenced,
 };
 pub use fact_log::{Append, FactLog, FactLogs, Opening, Replay, commit_fact, fold_facts};
 pub use kv::{KeyValue, KeyValueStore, Versioned};

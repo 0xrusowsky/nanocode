@@ -4538,6 +4538,16 @@ impl Writing {
             crate::Formats::writing(crate::Layout::ResponseParts)
                 .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
         }
+        if let Record::Fact {
+            fact: Fact::ModelOut(out),
+            ..
+        } = &record
+            && out.content.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::ContentRefUngated)
+        {
+            crate::Formats::writing(crate::Layout::ModelOutRefs)
+                .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+        }
         let writer = &mut self.writer;
         if let Record::Checkpoint { state, .. } = &record
             && !self.whole

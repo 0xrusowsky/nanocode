@@ -6,9 +6,10 @@ use nanocode::{
     turnlog::{EffectCall, LogHost, OneLog, Policy, facts_sim},
 };
 use nanocode_durability_core::{
-    BlockRef, Decision, DurableFold, EffectResult, Fact, FactLog, FactLogs, FoldError, Folded,
-    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome as Finished, OwnedFact, Seen,
-    StateStore, TurnStatus, VALUE_INLINE_BYTES, commit_fact, fold_facts,
+    BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FactLog, FactLogs,
+    FoldError, Folded, Input, InputKind, Intent, IntentTarget, Marker, ModelOut,
+    Outcome as Finished, OwnedFact, Seen, StateStore, TurnStatus, VALUE_INLINE_BYTES, commit_fact,
+    fold_facts,
 };
 use nanocode_sync::block_on;
 use nanocode_tool_runtime::ToolInput;
@@ -44,6 +45,9 @@ const CANCEL_PPM: u64 = 100_000;
 const STRAY_PPM: u64 = 50_000;
 const ABANDON_PPM: u64 = 50_000;
 const HOST_KEYS: u64 = 3;
+const REFS_RELEASED_PPM: u64 = 500_000;
+const REFERRED_PPM: u64 = 500_000;
+const REFUSED_SCOPE: &str = "one_log_facts:refused";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OneLogFactsMutation {
@@ -68,10 +72,12 @@ pub enum OneLogFactsMutation {
     FoldStopsAtOwnFact,
     SiblingBlobsUnseen,
     OpeningSkipsOwnTail,
+    ContentRefUngated,
+    ContentRefDropped,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 23] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -93,6 +99,8 @@ impl OneLogFactsMutation {
         Self::FoldStopsAtOwnFact,
         Self::SiblingBlobsUnseen,
         Self::OpeningSkipsOwnTail,
+        Self::ContentRefUngated,
+        Self::ContentRefDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -124,6 +132,8 @@ impl OneLogFactsMutation {
             Self::FoldStopsAtOwnFact => "fold_stops_at_own_fact",
             Self::SiblingBlobsUnseen => "sibling_blobs_unseen",
             Self::OpeningSkipsOwnTail => "opening_skips_own_tail",
+            Self::ContentRefUngated => "content_ref_ungated",
+            Self::ContentRefDropped => "content_ref_dropped",
         }
     }
 
@@ -157,7 +167,9 @@ impl OneLogFactsMutation {
             | Self::FoldStopsAtOwnFact
             | Self::CacheNeverDue
             | Self::ScopedInputLowered
-            | Self::CacheInline => facts_sim::Mutation::None,
+            | Self::CacheInline
+            | Self::ContentRefUngated
+            | Self::ContentRefDropped => facts_sim::Mutation::None,
         }
     }
 }
@@ -185,6 +197,8 @@ pub struct OneLogFactsStats {
     pub abandoned: u64,
     pub late_children: u64,
     pub sealed_unheld: u64,
+    pub referred: u64,
+    pub refs_refused: u64,
 }
 
 impl OneLogFactsStats {
@@ -210,6 +224,8 @@ impl OneLogFactsStats {
         self.abandoned += other.abandoned;
         self.late_children += other.late_children;
         self.sealed_unheld += other.sealed_unheld;
+        self.referred += other.referred;
+        self.refs_refused += other.refs_refused;
     }
 }
 
@@ -231,6 +247,8 @@ struct Ledger {
     decisions: Vec<u64>,
     unlogged: u64,
     applied: u64,
+    #[serde(default)]
+    refs: u64,
 }
 
 impl Ledger {
@@ -254,6 +272,12 @@ impl DurableFold for Ledger {
                 let blocks = u32::try_from(BLOCKS).expect("the block count fits in u32");
                 self.blocks.insert(seq, blocks);
                 self.mix(out.response.get().as_bytes());
+                if let Some(content) = &out.content {
+                    let named = serde_json::to_vec(content)
+                        .map_err(|error| FoldError::Encode(error.to_string()))?;
+                    self.mix(&named);
+                    self.refs += 1;
+                }
             }
             Fact::Intent(intent) => {
                 let IntentTarget::ToolUse(block) = intent.target else {
@@ -311,6 +335,8 @@ struct World {
     child_live: Option<Folded<Ledger>>,
     expected: u64,
     child_expected: u64,
+    refers: bool,
+    referred: u64,
     submitted: Vec<(String, TurnState)>,
     durable: u64,
     live: Option<Folded<Ledger>>,
@@ -330,6 +356,15 @@ struct Outcome {
     wrong: Option<String>,
     stats: OneLogFactsStats,
     shape: String,
+}
+
+fn content_ref(response: &RawValue) -> ContentRef {
+    let digest = Digest::of(response.get().as_bytes());
+    ContentRef::Record {
+        key: format!("record-{}", digest.key().as_str()),
+        bytes: response.get().len() as u64,
+        digest,
+    }
 }
 
 fn value(rng: &mut Rng) -> Box<RawValue> {
@@ -392,10 +427,19 @@ impl World {
                     first: None,
                 })
             }
-            15..40 => Fact::ModelOut(ModelOut {
-                turn,
-                response: value(rng),
-            }),
+            15..40 => {
+                let response = value(rng);
+                let content = (self.refers && rng.chance(REFERRED_PPM)).then(|| {
+                    self.referred += 1;
+                    self.stats.referred += 1;
+                    content_ref(&response)
+                });
+                Fact::ModelOut(ModelOut {
+                    turn,
+                    response,
+                    content,
+                })
+            }
             40..60 if !self.outputs.is_empty() => {
                 self.calls += 1;
                 let call_id = format!("call-{}", self.calls);
@@ -454,6 +498,7 @@ impl World {
         let fact = Fact::ModelOut(ModelOut {
             turn: "late".to_owned(),
             response: value(rng),
+            content: None,
         });
         let (folded, _) = block_on(commit_fact(&*late, folded, fact))
             .map_err(|error| format!("commit a new scope's first fact: {error}"))?;
@@ -471,6 +516,34 @@ impl World {
             ));
         }
         self.stats.late_children += 1;
+        Ok(())
+    }
+
+    fn refused(&mut self, rng: &mut Rng) -> Result<(), String> {
+        let log = Arc::clone(self.log.as_ref().expect("the facts log is open"));
+        let logs = StateStore::facts(&log.store())
+            .ok_or_else(|| "a OneLog store offers no fact log".to_owned())?;
+        let scoped = logs.scoped(REFUSED_SCOPE, false);
+        if scoped.content_refs() {
+            return Err(
+                "a build that does not write model_out_refs offers content refs".to_owned(),
+            );
+        }
+        let folded = block_on(fold_facts::<Ledger>(&*scoped))
+            .map_err(|error| format!("fold a scope for a refused reference: {error}"))?;
+        let response = value(rng);
+        let fact = Fact::ModelOut(ModelOut {
+            turn: "refused".to_owned(),
+            content: Some(content_ref(&response)),
+            response,
+        });
+        if block_on(commit_fact(&*scoped, folded, fact)).is_ok() {
+            return Err(
+                "a model output by reference was written while model_out_refs is unreleased"
+                    .to_owned(),
+            );
+        }
+        self.stats.refs_refused += 1;
         Ok(())
     }
 
@@ -494,6 +567,7 @@ impl World {
         let fact = Fact::ModelOut(ModelOut {
             turn: "child".to_owned(),
             response: value(rng),
+            content: None,
         });
         let child = Arc::clone(self.child.as_ref().expect("the child's fact log is open"));
         let live = self.child_live.take().expect("the child's fold is live");
@@ -662,6 +736,13 @@ impl World {
                 "the log folds to fact {}, the live fold is at fact {}",
                 folded.seq(),
                 live.seq()
+            ));
+        }
+        if folded.state().refs != self.referred {
+            return Err(format!(
+                "the log folds {} model outputs by reference, but {} were committed",
+                folded.state().refs,
+                self.referred
             ));
         }
         let encode = |state: &Ledger| serde_json::to_string(state).expect("a ledger encodes");
@@ -1036,17 +1117,25 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         OneLogFactsMutation::FactsScanOnWriter => {
             nanocode_turnlog::sim::Mutation::FactsScanOnWriter
         }
+        OneLogFactsMutation::ContentRefUngated => {
+            nanocode_turnlog::sim::Mutation::ContentRefUngated
+        }
         _ => nanocode_turnlog::sim::Mutation::None,
     });
     nanocode_durability_core::sim::mutate(match mutation {
         OneLogFactsMutation::FoldStopsAtOwnFact => {
             nanocode_durability_core::sim::Mutation::FoldStopsAtOwnFact
         }
+        OneLogFactsMutation::ContentRefDropped => {
+            nanocode_durability_core::sim::Mutation::ContentRefDropped
+        }
         _ => nanocode_durability_core::sim::Mutation::None,
     });
     MUTATION.store(mutation as u8, std::sync::atomic::Ordering::SeqCst);
     crate::host::enter(seed, &Clock::new());
     let mut rng = Rng::derive(seed, "one_log_facts");
+    let refers = rng.chance(REFS_RELEASED_PPM);
+    nanocode_turnlog::sim::release_model_out_refs(refers);
     let rows = usize::try_from(rng.range(SNAPSHOT_ROWS_MIN, SNAPSHOT_ROWS_MAX))
         .expect("a snapshot row count fits in usize");
     let mut world = World {
@@ -1058,6 +1147,8 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         child_live: None,
         expected: 0,
         child_expected: 0,
+        refers,
+        referred: 0,
         submitted: Vec::new(),
         durable: 0,
         live: None,
@@ -1092,6 +1183,10 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     if wrong.is_none() {
         wrong = world.late_child(&mut rng).err();
     }
+    if wrong.is_none() && !refers {
+        wrong = world.refused(&mut rng).err();
+    }
+    nanocode_turnlog::sim::release_model_out_refs(false);
     facts_sim::mutate(facts_sim::Mutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::None);

@@ -583,6 +583,10 @@ impl ChildFact {
 }
 
 impl FactLog for ChildFact {
+    fn content_refs(&self) -> bool {
+        nanocode_turnlog::Formats::writes(nanocode_turnlog::Layout::ModelOutRefs)
+    }
+
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move { self.on().await?.replay().await })
     }

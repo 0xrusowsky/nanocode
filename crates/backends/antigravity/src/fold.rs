@@ -173,6 +173,12 @@ impl AntigravityFold {
     }
 
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
+        if out.content.is_some() {
+            return Err(rejected(
+                seq,
+                "an antigravity reply names its content by reference, which it never writes",
+            ));
+        }
         if !self.ready() {
             return Err(rejected(
                 seq,

@@ -142,10 +142,22 @@ pub struct Input<V> {
     pub first: Option<u64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentRef {
+    Record {
+        key: String,
+        bytes: u64,
+        digest: Digest,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelOut<V> {
     pub turn: String,
     pub response: V,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<ContentRef>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -253,6 +265,11 @@ impl<V, D> Fact<V, D> {
             Self::ModelOut(out) => Fact::ModelOut(ModelOut {
                 turn: out.turn.clone(),
                 response: value(&out.response)?,
+                content: if crate::sim::mutated(crate::sim::Mutation::ContentRefDropped) {
+                    None
+                } else {
+                    out.content.clone()
+                },
             }),
             Self::Intent(intent) => Fact::Intent(Intent {
                 turn: intent.turn.clone(),

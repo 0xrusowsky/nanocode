@@ -145,6 +145,7 @@ fn next_turn(rng: &mut Rng, kept: &mut Kept, id: &str) -> Option<(Vec<String>, O
             let fact = Fact::ModelOut(ModelOut {
                 turn: turn.clone(),
                 response: raw(&json!("a child's answer")),
+                content: None,
             });
             Some((Vec::new(), fact))
         }

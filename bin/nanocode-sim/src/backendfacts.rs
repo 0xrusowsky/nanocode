@@ -754,6 +754,7 @@ impl<F: Family> World<F> {
             Fact::ModelOut(ModelOut {
                 turn: turn.clone(),
                 response,
+                content: None,
             }),
             Point::Progress,
         )?

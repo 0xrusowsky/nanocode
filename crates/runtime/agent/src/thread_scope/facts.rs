@@ -235,6 +235,10 @@ impl Scoped {
 }
 
 impl FactLog for Scoped {
+    fn content_refs(&self) -> bool {
+        nanocode_turnlog::Formats::writes(nanocode_turnlog::Layout::ModelOutRefs)
+    }
+
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move { self.replayed(&*self.state()?, None).await })
     }

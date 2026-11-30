@@ -146,6 +146,10 @@ fn once(write: &Arc<Slot<Append>>) -> Append {
 }
 
 impl FactLog for RoutedFact {
+    fn content_refs(&self) -> bool {
+        nanocode_turnlog::Formats::writes(nanocode_turnlog::Layout::ModelOutRefs)
+    }
+
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(self.asked(|log| async move { log.replay().await }))
     }

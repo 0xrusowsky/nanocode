@@ -17,6 +17,7 @@ pub enum Mutation {
     RowsCopyDrops,
     RowsDropUnchecked,
     RowsCopyStateUnnamed,
+    ContentRefDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

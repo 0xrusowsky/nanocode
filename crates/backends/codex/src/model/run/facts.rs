@@ -140,6 +140,7 @@ pub(super) async fn fact_model(
     let fact = Fact::ModelOut(ModelOut {
         turn: turn.to_owned(),
         response: raw(&serde_json::json!({"id": id, "output": output}))?,
+        content: None,
     });
     facts.commit(fact).await.map(drop)
 }
