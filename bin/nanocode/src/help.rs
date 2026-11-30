@@ -4,7 +4,7 @@ const fn key(keys: &'static str, action: &'static str) -> Binding {
     Binding { keys, action }
 }
 
-pub const SECTIONS: [Section; 7] = [
+pub const SECTIONS: [Section; 8] = [
     Section {
         title: "Control",
         bindings: &[
@@ -70,9 +70,14 @@ pub const SECTIONS: [Section; 7] = [
             ),
             key("shift+enter · alt+enter · ctrl+j", "insert a newline"),
             key(
-                "↑ / ↓",
-                "move between lines; at the first or last line, browse earlier prompts",
+                "\\ then enter",
+                "replace the backslash with a newline; works in every terminal",
             ),
+            key(
+                "↑ / ↓",
+                "move between lines; at the first or last line, go to the start or end of the draft, then browse earlier prompts",
+            ),
+            key("ctrl+n", "show the next prompt in the history"),
             key("@path", "fuzzy file finder (tab or enter inserts)"),
             key(
                 "/command",
@@ -98,21 +103,64 @@ pub const SECTIONS: [Section; 7] = [
                 "alt+← / alt+→ · ctrl+← / ctrl+→ · alt+b / alt+f",
                 "one word",
             ),
-            key("home / end · ctrl+a / ctrl+e", "start or end of the line"),
+            key(
+                "home / end · ctrl+a / ctrl+e · cmd+← / cmd+→",
+                "start or end of the line",
+            ),
+            key(
+                "alt+↑ / alt+↓",
+                "previous or next paragraph; a blank line separates paragraphs",
+            ),
+            key(
+                "ctrl+home / ctrl+end · cmd+↑ / cmd+↓",
+                "start or end of the draft",
+            ),
+            key(
+                "pgup / pgdn",
+                "move through a long draft one page at a time",
+            ),
+        ],
+    },
+    Section {
+        title: "Select and undo",
+        bindings: &[
+            key(
+                "shift with a movement key",
+                "select text, such as shift+← or shift+alt+→; typing replaces the selection",
+            ),
+            key("cmd+a", "select the whole draft"),
+            key("cmd+c", "copy the selection"),
+            key("cmd+x", "cut the selection"),
+            key("cmd+z · ctrl+_", "undo"),
+            key("cmd+shift+z", "redo"),
         ],
     },
     Section {
         title: "Delete text",
         bindings: &[
-            key("backspace", "delete the character before the cursor"),
+            key(
+                "backspace · ctrl+h",
+                "delete the character before the cursor",
+            ),
             key("delete · ctrl+d", "delete the character after the cursor"),
             key(
-                "alt+backspace · ctrl+backspace · ctrl+w",
+                "alt+backspace · ctrl+backspace",
                 "delete the word before the cursor",
             ),
-            key("alt+d", "delete the word after the cursor"),
-            key("ctrl+u", "delete to the start of the line"),
-            key("ctrl+k", "delete to the end of the line"),
+            key("ctrl+w", "delete back to the previous space"),
+            key(
+                "alt+d · alt+delete · ctrl+delete",
+                "delete the word after the cursor",
+            ),
+            key(
+                "ctrl+u · cmd+backspace",
+                "delete to the start of the line; at its start, join it to the line above",
+            ),
+            key("ctrl+k · cmd+delete", "delete to the end of the line"),
+            key(
+                "ctrl+y",
+                "paste the text last deleted with ctrl+w, ctrl+u or ctrl+k",
+            ),
         ],
     },
     Section {
@@ -165,8 +213,14 @@ pub const SECTIONS: [Section; 7] = [
     Section {
         title: "Transcript",
         bindings: &[
-            key("pgup / pgdn · wheel", "scroll the transcript"),
-            key("ctrl+home / ctrl+end", "transcript top / follow"),
+            key(
+                "pgup / pgdn · wheel",
+                "scroll the transcript; pgup / pgdn move through a draft taller than its box instead",
+            ),
+            key(
+                "ctrl+home / ctrl+end",
+                "transcript top / follow when the draft is empty",
+            ),
             key(
                 "drag",
                 "select transcript rows (scrolls at the edges); release copies them, as raw markdown where whole blocks are selected",
