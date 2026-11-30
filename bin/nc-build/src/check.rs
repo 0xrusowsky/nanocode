@@ -25,9 +25,9 @@ const USAGE: &str = "usage: nc-build check [--full] [--base REF] [-j N] [--seeds
   with their dependents (cargo check --locked: --lib --bins --examples native, --lib wasm32), the simulator's --tidy and --machines walks, and the pass jobs and canaries of
   bin/nanocode-sim/cfo.sh's table for every scenario that reaches them; --full: the whole workspace, every scenario and canary, and
   cargo test --lib --bins of the crates in FULL_TESTS
-  -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full; a pass:M job runs at least M)
-  a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds;
-  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120) past its last measured time fails; logs: output/check/<check>.log
+  -j N: parallel jobs (default: CARGO_BUILD_JOBS, else the cores this process may run on); --seeds N: seeds per pass job (default 8, 64 with --full; a pass:M job runs at least M, a pass:M:U job in units of U seeds, a pass:M:U:S job's units get at least S seconds)
+  a canary passes once a seed catches it, trying seeds 0, then 1..8, then the rest of its budget in units of 16 seeds (U seeds, 1..8 too, for a canary:N:F:U job, and at least S seconds for canary:N:F:U:S);
+  a unit that gives no result within NANOCODE_CHECK_UNIT_TIMEOUT seconds (default 120, at least S for a pass:M:U:S or canary:N:F:U:S job) past its last measured time fails; logs: output/check/<check>.log
   --plan: print the crates line, the scenarios line and the simulator jobs, and run nothing
   --full and --downstream (that step alone): with NANOCODE_DOWNSTREAM naming a consumer list, one line per
   consumer built against this worktree, each `name source cargo [dir...]`, `name source run command` or
@@ -568,7 +568,10 @@ fn run_units(
                         continue;
                     }
                     let started = Instant::now();
-                    let budget = timeout + measured(jobs, times, unit);
+                    let cap = job
+                        .unit_secs
+                        .map_or(timeout, |secs| timeout.max(Duration::from_secs(secs)));
+                    let budget = cap + measured(jobs, times, unit);
                     let (exit, output) = run_unit(bin, job, unit, budget);
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let outcome = gate::classify(job.kind, exit, &output);

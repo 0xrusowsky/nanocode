@@ -130,12 +130,12 @@ default_table='
 1 canary_sync_ring_off_by_one canary --scenario sync --mutation ring_off_by_one
 1 canary_sync_fill_keeps_abandoned canary --scenario sync --mutation fill_keeps_abandoned
 1 canary_sync_acquire_ignores_deadline canary --scenario sync --mutation acquire_ignores_deadline
-4 turns_turnlog_events pass --scenario turns --policy turnlog --event-bytes 32768
-4 turns_turnlog_snapshots pass --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072
+4 turns_turnlog_events pass:8:4 --scenario turns --policy turnlog --event-bytes 32768
+4 turns_turnlog_snapshots pass:8:2 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072
 2 turns_turnlog_retain pass --scenario turns --policy turnlog --retain 1
-4 turns_turnlog_takeover pass --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --takeover
+4 turns_turnlog_takeover pass:8:1 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --takeover
 4 turns_turnlog_chain_bytes pass --scenario turns --policy turnlog --chain-bytes 32768 --state-bytes 131072
-4 turns_turnlog_chain_bytes_snapshots pass --scenario turns --policy turnlog --chain-bytes 32768 --snapshot-rows 4 --state-bytes 131072
+4 turns_turnlog_chain_bytes_snapshots pass:8:2 --scenario turns --policy turnlog --chain-bytes 32768 --snapshot-rows 4 --state-bytes 131072
 4 runtime_kv_remote pass --scenario runtime --store kv --children remote
 1 runtime_kv_remote_twice pass --scenario runtime --store kv --children remote --twice
 8 hands pass --scenario hands
@@ -366,7 +366,7 @@ default_table='
 1 canary_sections_kept canary:100 --scenario turns --policy turnlog --event-bytes 4096 --mutation sections_kept
 1 canary_part_read_unloaded canary:100 --scenario turns --policy turnlog --snapshot-rows 4 --mutation part_read_unloaded
 1 canary_forgets_other_cell canary:20 --scenario turns --policy turnlog --mutation forgets_other_cell
-1 canary_cell_roots_skipped canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation cell_roots_skipped
+1 canary_cell_roots_skipped canary:20:1:4 --scenario turns --policy turnlog --snapshot-rows 4 --mutation cell_roots_skipped
 1 canary_content_rewritten_stale canary:20 --scenario turns --policy turnlog --mutation content_rewritten_stale
 1 canary_content_collected_live canary:20 --scenario turns --policy turnlog --mutation content_collected_live
 1 canary_placed_inline canary:20 --scenario turns --policy turnlog --mutation placed_inline
@@ -507,11 +507,11 @@ default_table='
 4 spawn_burst_writer_cliff pass --scenario spawn_burst --invariant writer_cliff
 4 spawn_burst_no_held_wait pass --scenario spawn_burst --invariant no_held_wait
 4 spawn_burst_started_or_queued pass --scenario spawn_burst --invariant started_or_queued
-1 canary_spawn_burst_facts_scan_on_writer_started_or_queued canary:64 --scenario spawn_burst --mutation facts_scan_on_writer --invariant started_or_queued
+1 canary_spawn_burst_facts_scan_on_writer_started_or_queued canary:64:1:4 --scenario spawn_burst --mutation facts_scan_on_writer --invariant started_or_queued
 4 spawn_burst_new_scope_no_replay pass --scenario spawn_burst --invariant new_scope_no_replay
 1 canary_spawn_burst_new_child_replays_history canary:16 --scenario spawn_burst --mutation new_child_replays_history --invariant new_scope_no_replay
-1 spawn_burst_pinned_long_own pass --scenario spawn_burst --invariant new_scope_no_replay --seed 33
-1 spawn_burst_pinned_long_parent pass --scenario spawn_burst --invariant new_scope_no_replay --seed 36
+1 spawn_burst_pinned_long_own pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 33
+1 spawn_burst_pinned_long_parent pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 36
 4 spawn_burst_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once
 1 spawn_burst_pinned_fold_exactly_once pass --scenario spawn_burst --invariant fold_exactly_once --seed 4
 1 canary_spawn_burst_child_on_parent_log_fold canary:16 --scenario spawn_burst --mutation child_on_parent_log --invariant fold_exactly_once
@@ -615,78 +615,78 @@ default_table='
 1 canary_admission_legacy_admitted_idle canary:8 --scenario admission --mutation legacy_admitted_idle
 1 canary_admission_backfill_takes_serving_lanes canary:8 --scenario admission --mutation backfill_takes_serving_lanes
 1 canary_admission_backfill_ignores_serving_load canary:8 --scenario admission --mutation backfill_ignores_serving_load
-4 thread_scope pass --scenario thread_scope
-1 thread_scope_twice pass --scenario thread_scope --twice
-1 canary_thread_scope_part_dropped canary:16 --scenario thread_scope --mutation part_dropped
-1 canary_thread_scope_listing_skips_dropped canary:16 --scenario thread_scope --mutation listing_skips_dropped
-1 canary_thread_scope_adoption_keeps_history canary:16 --scenario thread_scope --mutation adoption_keeps_history
-1 canary_thread_scope_adoption_skips_retired canary:16 --scenario thread_scope --mutation adoption_skips_retired
-1 canary_thread_scope_adoption_skips_blobs canary:16 --scenario thread_scope --mutation adoption_skips_blobs
-1 canary_thread_scope_resident_drops_blob canary:16 --scenario thread_scope --mutation resident_drops_blob
-1 canary_thread_scope_cache_due_ignores_blob canary:16 --scenario thread_scope --mutation cache_due_ignores_blob
-1 canary_thread_scope_replaced_fold_kept canary:16 --scenario thread_scope --mutation replaced_fold_kept
-1 canary_thread_scope_adoption_skips_checkpoint canary:16 --scenario thread_scope --mutation adoption_skips_checkpoint
-1 canary_thread_scope_job_forwarded canary:16 --scenario thread_scope --mutation job_forwarded
-1 canary_thread_scope_job_rows_dropped canary:16 --scenario thread_scope --mutation job_rows_dropped
-1 canary_thread_scope_scoped_intent_skipped canary:16 --scenario thread_scope --mutation scoped_intent_skipped
-1 canary_thread_scope_facts_unseen_skipped canary:16 --scenario thread_scope --mutation facts_unseen_skipped
-1 canary_thread_scope_recovery_uncounted canary:16 --scenario thread_scope --mutation recovery_uncounted
-1 canary_thread_scope_snapshot_resets_recovery canary:256 --scenario thread_scope --mutation snapshot_resets_recovery
-1 canary_thread_scope_hold_staged canary:16 --scenario thread_scope --mutation hold_staged
-1 canary_thread_scope_wakes_unbounded canary:16 --scenario thread_scope --mutation wakes_unbounded
-1 canary_thread_scope_wake_index_skipped canary:16 --scenario thread_scope --mutation wake_index_skipped
-1 canary_thread_scope_gate_compares_intent_to_itself canary:16 --scenario thread_scope --mutation gate_compares_intent_to_itself
-1 canary_thread_scope_lost_unretried canary:16 --scenario thread_scope --mutation lost_unretried
-1 canary_thread_scope_store_lost_unretried canary:16 --scenario thread_scope --mutation store_lost_unretried
-1 canary_thread_scope_journal_lost_unretried canary:16 --scenario thread_scope --mutation journal_lost_unretried
-1 canary_thread_scope_keep_all_events canary:16 --scenario thread_scope --mutation keep_all_events
-1 canary_thread_scope_keep_finished_turns canary:16 --scenario thread_scope --mutation keep_finished_turns
-1 canary_thread_scope_admission_skips_history canary:16 --scenario thread_scope --mutation admission_skips_history
-1 canary_thread_scope_scope_writes_untagged canary:16 --scenario thread_scope --mutation scope_writes_untagged
-1 canary_thread_scope_scope_starts_at_row_zero canary:16 --scenario thread_scope --mutation scope_starts_at_row_zero
-1 canary_thread_scope_reservation_skipped canary:16 --scenario thread_scope --mutation reservation_skipped
-1 canary_thread_scope_reimport_advances canary:16 --scenario thread_scope --mutation reimport_advances
-1 canary_thread_scope_store_skips_fence canary:16 --scenario thread_scope --mutation store_skips_fence
-1 canary_thread_scope_journal_loads_finished canary:16 --scenario thread_scope --mutation journal_loads_finished
-1 canary_thread_scope_tail_unbounded canary:16 --scenario thread_scope --mutation tail_unbounded
-1 canary_thread_scope_default_unbounded canary:16 --scenario thread_scope --mutation default_unbounded
-1 canary_thread_scope_index_runs_unmerged canary:16 --scenario thread_scope --mutation index_runs_unmerged
-1 canary_thread_scope_index_runs_whole canary:16 --scenario thread_scope --mutation index_runs_whole
-1 canary_thread_scope_index_runs_oldest_wins canary:16 --scenario thread_scope --mutation index_runs_oldest_wins
-1 canary_thread_scope_warm_loads_history canary:16 --scenario thread_scope --mutation warm_loads_history
-1 canary_thread_scope_read_keeps_warm canary:16 --scenario thread_scope --mutation read_keeps_warm
-1 canary_thread_scope_reads_per_job canary:16 --scenario thread_scope --mutation reads_per_job
-1 canary_thread_scope_stored_key_sections_accumulate canary:16 --scenario thread_scope --mutation stored_key_sections_accumulate
-1 canary_thread_scope_root_unpaged canary:16 --scenario thread_scope --mutation root_unpaged
-1 canary_thread_scope_interior_unshared canary:16 --scenario thread_scope --mutation interior_unshared
-1 canary_thread_scope_groups_unpaged canary:16 --scenario thread_scope --mutation groups_unpaged
-1 canary_thread_scope_section_leaves_unread canary:16 --scenario thread_scope --mutation section_leaves_unread
-1 canary_thread_scope_group_leaves_unread canary:16 --scenario thread_scope --mutation group_leaves_unread
-1 canary_thread_scope_ranges_chunked canary:16 --scenario thread_scope --mutation ranges_chunked
-1 canary_thread_scope_plains_unkept canary:16 --scenario thread_scope --mutation plains_unkept
-1 canary_thread_scope_plains_kept_after_load canary:16 --scenario thread_scope --mutation plains_kept_after_load
-1 canary_thread_scope_decoded_kept_idle canary:16 --scenario thread_scope --mutation decoded_kept_idle
-1 canary_thread_scope_caches_uncounted canary:16 --scenario thread_scope --mutation caches_uncounted
-1 canary_thread_scope_agent_reopen_reads_history canary:16 --scenario thread_scope --mutation agent_reopen_reads_history
-1 canary_thread_scope_cell_reopen_reads_history canary:16 --scenario thread_scope --mutation cell_reopen_reads_history
-1 canary_thread_scope_first_turn_restores_history canary:16 --scenario thread_scope --mutation first_turn_restores_history
-1 canary_thread_scope_resident_write_whole_state canary:16 --scenario thread_scope --mutation resident_write_whole_state
-1 canary_thread_scope_stored_never_pruned canary:16 --scenario thread_scope --mutation stored_never_pruned
-1 canary_thread_scope_pruned_before_cached canary:16 --scenario thread_scope --mutation pruned_before_cached
-1 canary_thread_scope_first_turn_rehydrates_conversation canary:16 --scenario thread_scope --mutation first_turn_rehydrates_conversation
-1 canary_thread_scope_turn_rereads_session canary:16 --scenario thread_scope --mutation turn_rereads_session
-1 canary_thread_scope_stored_key_reads_old_sections canary:16 --scenario thread_scope --mutation stored_key_reads_old_sections
-1 canary_thread_scope_segment_ends_ignored canary:16 --scenario thread_scope --mutation segment_ends_ignored
-1 canary_thread_scope_open_per_request canary:16 --scenario thread_scope --mutation open_per_request
-1 canary_thread_scope_probe_scans_history canary:16 --scenario thread_scope --mutation probe_scans_history
-1 canary_thread_scope_filter_fixed_size canary:16 --scenario thread_scope --mutation filter_fixed_size
-1 canary_thread_scope_pages_resident canary:16 --scenario thread_scope --mutation pages_resident
-1 canary_thread_scope_adopt_in_request canary:16 --scenario thread_scope --mutation adopt_in_request
-1 canary_thread_scope_second_claim_cold canary:16 --scenario thread_scope --mutation second_claim_cold
-1 canary_thread_scope_shares_moved_writer canary:16 --scenario thread_scope --mutation shares_moved_writer
+4 thread_scope pass:8:2 --scenario thread_scope
+1 thread_scope_twice pass:8:4 --scenario thread_scope --twice
+1 canary_thread_scope_part_dropped canary:16:1:2 --scenario thread_scope --mutation part_dropped
+1 canary_thread_scope_listing_skips_dropped canary:16:1:2 --scenario thread_scope --mutation listing_skips_dropped
+1 canary_thread_scope_adoption_keeps_history canary:16:1:2 --scenario thread_scope --mutation adoption_keeps_history
+1 canary_thread_scope_adoption_skips_retired canary:16:1:2 --scenario thread_scope --mutation adoption_skips_retired
+1 canary_thread_scope_adoption_skips_blobs canary:16:1:2 --scenario thread_scope --mutation adoption_skips_blobs
+1 canary_thread_scope_resident_drops_blob canary:16:1:2 --scenario thread_scope --mutation resident_drops_blob
+1 canary_thread_scope_cache_due_ignores_blob canary:16:1:2 --scenario thread_scope --mutation cache_due_ignores_blob
+1 canary_thread_scope_replaced_fold_kept canary:16:1:2 --scenario thread_scope --mutation replaced_fold_kept
+1 canary_thread_scope_adoption_skips_checkpoint canary:16:1:2 --scenario thread_scope --mutation adoption_skips_checkpoint
+1 canary_thread_scope_job_forwarded canary:16:1:2 --scenario thread_scope --mutation job_forwarded
+1 canary_thread_scope_job_rows_dropped canary:16:1:2 --scenario thread_scope --mutation job_rows_dropped
+1 canary_thread_scope_scoped_intent_skipped canary:16:1:2 --scenario thread_scope --mutation scoped_intent_skipped
+1 canary_thread_scope_facts_unseen_skipped canary:16:1:2 --scenario thread_scope --mutation facts_unseen_skipped
+1 canary_thread_scope_recovery_uncounted canary:16:1:2 --scenario thread_scope --mutation recovery_uncounted
+1 canary_thread_scope_snapshot_resets_recovery canary:256:1:2 --scenario thread_scope --mutation snapshot_resets_recovery
+1 canary_thread_scope_hold_staged canary:16:1:2 --scenario thread_scope --mutation hold_staged
+1 canary_thread_scope_wakes_unbounded canary:16:1:2 --scenario thread_scope --mutation wakes_unbounded
+1 canary_thread_scope_wake_index_skipped canary:16:1:2 --scenario thread_scope --mutation wake_index_skipped
+1 canary_thread_scope_gate_compares_intent_to_itself canary:16:1:2 --scenario thread_scope --mutation gate_compares_intent_to_itself
+1 canary_thread_scope_lost_unretried canary:16:1:2 --scenario thread_scope --mutation lost_unretried
+1 canary_thread_scope_store_lost_unretried canary:16:1:2 --scenario thread_scope --mutation store_lost_unretried
+1 canary_thread_scope_journal_lost_unretried canary:16:1:2 --scenario thread_scope --mutation journal_lost_unretried
+1 canary_thread_scope_keep_all_events canary:16:1:2 --scenario thread_scope --mutation keep_all_events
+1 canary_thread_scope_keep_finished_turns canary:16:1:2 --scenario thread_scope --mutation keep_finished_turns
+1 canary_thread_scope_admission_skips_history canary:16:1:2 --scenario thread_scope --mutation admission_skips_history
+1 canary_thread_scope_scope_writes_untagged canary:16:1:2 --scenario thread_scope --mutation scope_writes_untagged
+1 canary_thread_scope_scope_starts_at_row_zero canary:16:1:2 --scenario thread_scope --mutation scope_starts_at_row_zero
+1 canary_thread_scope_reservation_skipped canary:16:1:2 --scenario thread_scope --mutation reservation_skipped
+1 canary_thread_scope_reimport_advances canary:16:1:2 --scenario thread_scope --mutation reimport_advances
+1 canary_thread_scope_store_skips_fence canary:16:1:2 --scenario thread_scope --mutation store_skips_fence
+1 canary_thread_scope_journal_loads_finished canary:16:1:2 --scenario thread_scope --mutation journal_loads_finished
+1 canary_thread_scope_tail_unbounded canary:16:1:2 --scenario thread_scope --mutation tail_unbounded
+1 canary_thread_scope_default_unbounded canary:16:1:2 --scenario thread_scope --mutation default_unbounded
+1 canary_thread_scope_index_runs_unmerged canary:16:1:2 --scenario thread_scope --mutation index_runs_unmerged
+1 canary_thread_scope_index_runs_whole canary:16:1:2 --scenario thread_scope --mutation index_runs_whole
+1 canary_thread_scope_index_runs_oldest_wins canary:16:1:2 --scenario thread_scope --mutation index_runs_oldest_wins
+1 canary_thread_scope_warm_loads_history canary:16:1:2 --scenario thread_scope --mutation warm_loads_history
+1 canary_thread_scope_read_keeps_warm canary:16:1:2 --scenario thread_scope --mutation read_keeps_warm
+1 canary_thread_scope_reads_per_job canary:16:1:2 --scenario thread_scope --mutation reads_per_job
+1 canary_thread_scope_stored_key_sections_accumulate canary:16:1:2 --scenario thread_scope --mutation stored_key_sections_accumulate
+1 canary_thread_scope_root_unpaged canary:16:1:2 --scenario thread_scope --mutation root_unpaged
+1 canary_thread_scope_interior_unshared canary:16:1:2 --scenario thread_scope --mutation interior_unshared
+1 canary_thread_scope_groups_unpaged canary:16:1:2 --scenario thread_scope --mutation groups_unpaged
+1 canary_thread_scope_section_leaves_unread canary:16:1:2 --scenario thread_scope --mutation section_leaves_unread
+1 canary_thread_scope_group_leaves_unread canary:16:1:2 --scenario thread_scope --mutation group_leaves_unread
+1 canary_thread_scope_ranges_chunked canary:16:1:2 --scenario thread_scope --mutation ranges_chunked
+1 canary_thread_scope_plains_unkept canary:16:1:2 --scenario thread_scope --mutation plains_unkept
+1 canary_thread_scope_plains_kept_after_load canary:16:1:2 --scenario thread_scope --mutation plains_kept_after_load
+1 canary_thread_scope_decoded_kept_idle canary:16:1:2 --scenario thread_scope --mutation decoded_kept_idle
+1 canary_thread_scope_caches_uncounted canary:16:1:2 --scenario thread_scope --mutation caches_uncounted
+1 canary_thread_scope_agent_reopen_reads_history canary:16:1:2 --scenario thread_scope --mutation agent_reopen_reads_history
+1 canary_thread_scope_cell_reopen_reads_history canary:16:1:2 --scenario thread_scope --mutation cell_reopen_reads_history
+1 canary_thread_scope_first_turn_restores_history canary:16:1:2 --scenario thread_scope --mutation first_turn_restores_history
+1 canary_thread_scope_resident_write_whole_state canary:16:1:2 --scenario thread_scope --mutation resident_write_whole_state
+1 canary_thread_scope_stored_never_pruned canary:16:1:2 --scenario thread_scope --mutation stored_never_pruned
+1 canary_thread_scope_pruned_before_cached canary:16:1:2 --scenario thread_scope --mutation pruned_before_cached
+1 canary_thread_scope_first_turn_rehydrates_conversation canary:16:1:2 --scenario thread_scope --mutation first_turn_rehydrates_conversation
+1 canary_thread_scope_turn_rereads_session canary:16:1:2 --scenario thread_scope --mutation turn_rereads_session
+1 canary_thread_scope_stored_key_reads_old_sections canary:16:1:2 --scenario thread_scope --mutation stored_key_reads_old_sections
+1 canary_thread_scope_segment_ends_ignored canary:16:1:2 --scenario thread_scope --mutation segment_ends_ignored
+1 canary_thread_scope_open_per_request canary:16:1:2 --scenario thread_scope --mutation open_per_request
+1 canary_thread_scope_probe_scans_history canary:16:1:2 --scenario thread_scope --mutation probe_scans_history
+1 canary_thread_scope_filter_fixed_size canary:16:1:2 --scenario thread_scope --mutation filter_fixed_size
+1 canary_thread_scope_pages_resident canary:16:1:2 --scenario thread_scope --mutation pages_resident
+1 canary_thread_scope_adopt_in_request canary:16:1:2 --scenario thread_scope --mutation adopt_in_request
+1 canary_thread_scope_second_claim_cold canary:16:1:2 --scenario thread_scope --mutation second_claim_cold
+1 canary_thread_scope_shares_moved_writer canary:16:1:2 --scenario thread_scope --mutation shares_moved_writer
 1 thread_scope_pinned_handover pass --scenario thread_scope --seed 0
 1 thread_scope_pinned_handover_queued pass --scenario thread_scope --seed 17
-4 flips pass:1024 --scenario flips
+4 flips pass:1024:8:240 --scenario flips
 1 flips_twice pass --scenario flips --twice
 1 canary_flips_flip_off_unreadable canary:16 --scenario flips --mutation flip_off_unreadable
 1 canary_flips_legacy_open_claims canary:16 --scenario flips --mutation legacy_open_claims
@@ -706,7 +706,7 @@ default_table='
 1 canary_flips_child_key_full_path canary:16 --scenario flips --wiring routed --mutation child_key_full_path
 1 canary_flips_over_reopens_legacy_writer canary:16 --scenario flips --mutation over_reopens_legacy_writer
 1 canary_flips_claim_ignores_seal canary:64 --scenario flips --mutation claim_ignores_seal
-1 canary_flips_backfill_stops_at_budget canary:1024 --scenario flips --mutation backfill_stops_at_budget
+1 canary_flips_backfill_stops_at_budget canary:1024:1:16:240 --scenario flips --mutation backfill_stops_at_budget
 1 canary_flips_adoption_race_fails canary:16 --scenario flips --mutation adoption_race_fails
 1 canary_flips_adoption_rescans canary:16 --scenario flips --mutation adoption_rescans
 1 canary_flips_legacy_open_race_fails canary:16 --scenario flips --mutation legacy_open_race_fails
@@ -1015,7 +1015,7 @@ run_job() {
     canary*)
       caught=$(sed -n 's/^MUTATION .* caught by \([0-9]*\) seeds.*/\1/p' "$out" | tail -1)
       floor=1
-      case $kind in canary:*:*) floor=${kind##*:} ;; esac
+      case $kind in canary:*:*) floor=${kind#canary:*:}; floor=${floor%%:*} ;; esac
       [ "$status" -eq 0 ] && [ "${caught:-0}" -ge "$floor" ] && ok=true
       ;;
   esac

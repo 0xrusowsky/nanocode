@@ -95,7 +95,9 @@ def table(argv):
         if len(f) < 3: continue
         flags = f[3:]
         if scenario_of(flags) not in names: continue
-        if f[2] == "pass": out.append("%s pass %d %s" % (f[1], seeds, " ".join(flags)))
+        if f[2].split(":")[0] == "pass":
+            floor = int(f[2].split(":")[1]) if ":" in f[2] else 0
+            out.append("%s pass %d %s" % (f[1], max(seeds, floor), " ".join(flags)))
         elif f[2].startswith("canary"):
             out.append("%s canary %s %s" % (f[1], f[2].split(":")[1] if ":" in f[2] else "400", " ".join(flags)))
     print("\n".join(out))
