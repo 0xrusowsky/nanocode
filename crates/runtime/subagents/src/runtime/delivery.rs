@@ -355,10 +355,17 @@ pub(super) fn dispatch_parent_batch<'a>(
             else {
                 continue;
             };
-            let started = parent
-                .unfinished_request(&completion_request_id(&session_id, revision, attempt))
-                .await;
-            if !matches!(started, Ok(false)) {
+            let request_id = completion_request_id(&session_id, revision, attempt);
+            let held = match parent.unfinished_request(&request_id).await {
+                Ok(false) => matches!(
+                    parent
+                        .steer_receipt(request_id, completion_continuation_prompt(id, &status))
+                        .await,
+                    Ok(SteerReceiptStatus::Accepted | SteerReceiptStatus::Different)
+                ),
+                _ => true,
+            };
+            if held {
                 groups.push((None, vec![(id, revision, status, session_id, attempt)]));
                 continue;
             }
