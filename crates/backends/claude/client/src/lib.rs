@@ -1162,6 +1162,11 @@ pub struct MessageDigests {
 }
 
 impl MessageDigests {
+    #[must_use]
+    pub const fn sent(&self) -> nanocode_digest::Hash {
+        self.sent
+    }
+
     pub(crate) fn marked(&self) -> bool {
         self.read != self.sent
     }

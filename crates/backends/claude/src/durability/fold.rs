@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{
-    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
-    IntentTarget, Marker, ModelOut, Seen, TurnStatus,
+    Base, BlockRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError, Input, InputKind,
+    Intent, IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
 use nanocode_tool_host::{
     ToolOutput,
@@ -38,12 +38,48 @@ pub enum ClaudeDecision {
         container: Option<String>,
         previous_message_id: Option<String>,
     },
+    Indexed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Kept {
+    Message(Message),
+    Indexed { digest: Option<Digest> },
+}
+
+impl Kept {
+    const fn message(&self) -> Option<&Message> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Indexed { .. } => None,
+        }
+    }
+
+    fn digest(&self) -> Option<Digest> {
+        match self {
+            Self::Message(message) => Some(message_digest(message)),
+            Self::Indexed { digest } => *digest,
+        }
+    }
+}
+
+pub(crate) fn message_digest(message: &Message) -> Digest {
+    let json = serde_json::to_string(message).expect("a Claude message serializes");
+    let digest = Digest::of(json.as_bytes());
+    assert_ne!(json.len(), 0, "a serialized message has bytes");
+    assert!(json.starts_with('{'), "a serialized message is an object");
+    digest
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ClaudeFold {
     template: Option<Template>,
-    messages: Vec<Message>,
+    messages: Vec<Kept>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    indexed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settled: Vec<ContentBlock>,
     previous_message_id: Option<String>,
     container: Option<String>,
     inputs: VecDeque<Queued>,
@@ -127,7 +163,13 @@ struct LegacyConversation {
 
 #[derive(Serialize)]
 struct Undecided<'a> {
-    messages: &'a [Message],
+    messages: &'a [Kept],
+}
+
+#[derive(Serialize)]
+struct IndexedRequest<'a> {
+    request: &'a MessagesRequest,
+    messages: &'a [Kept],
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -195,13 +237,26 @@ impl DurableFold for ClaudeFold {
         let encoded = match &self.template {
             Some(template) => {
                 let mut request = template.request.clone();
-                request.messages.clone_from(&self.messages);
                 request.container.clone_from(&self.container);
                 if request.diagnostics.is_some() {
                     request.diagnostics =
                         Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
                 }
-                serde_json::to_vec(&request)
+                match self.indexed {
+                    true => serde_json::to_vec(&IndexedRequest {
+                        request: &request,
+                        messages: &self.messages,
+                    }),
+                    false => {
+                        request.messages = self
+                            .messages
+                            .iter()
+                            .filter_map(Kept::message)
+                            .cloned()
+                            .collect();
+                        serde_json::to_vec(&request)
+                    }
+                }
             }
             None => serde_json::to_vec(&Undecided {
                 messages: &self.messages,
@@ -212,8 +267,68 @@ impl DurableFold for ClaudeFold {
 }
 
 impl ClaudeFold {
-    pub(crate) fn messages(&self) -> &[Message] {
-        &self.messages
+    pub(crate) fn shared_ends(&self, at: usize, live: &[&Message]) -> (usize, usize, usize) {
+        assert!(!self.indexed, "an indexed Claude fold holds no messages");
+        let folded = self.messages.get(at..).unwrap_or_default();
+        let same = |(kept, live): (&Kept, &&Message)| kept.message() == Some(*live);
+        let prefix = folded
+            .iter()
+            .zip(live)
+            .take_while(|pair| same(*pair))
+            .count();
+        let suffix = folded[prefix..]
+            .iter()
+            .rev()
+            .zip(live[prefix..].iter().rev())
+            .take_while(|pair| same(*pair))
+            .count();
+        assert!(
+            prefix + suffix <= folded.len(),
+            "shared ends lie inside the fold"
+        );
+        (prefix, suffix, folded.len())
+    }
+
+    pub(crate) fn digests_from(&self, at: usize) -> Vec<Option<Digest>> {
+        assert!(self.indexed, "only an indexed Claude fold compares digests");
+        self.messages
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .map(Kept::digest)
+            .collect()
+    }
+
+    pub(crate) const fn indexed(&self) -> bool {
+        self.indexed
+    }
+
+    pub(crate) fn messages_len(&self) -> usize {
+        self.messages.len()
+    }
+
+    fn kept(&self, message: Message) -> Kept {
+        match self.indexed {
+            true => Kept::Indexed {
+                digest: Some(message_digest(&message)),
+            },
+            false => Kept::Message(message),
+        }
+    }
+
+    fn index(&mut self) {
+        self.indexed = true;
+        for kept in &mut self.messages {
+            if let Kept::Message(message) = kept {
+                *kept = Kept::Indexed {
+                    digest: Some(message_digest(message)),
+                };
+            }
+        }
+        assert!(
+            self.messages.iter().all(|kept| kept.message().is_none()),
+            "an indexed Claude fold keeps no message"
+        );
     }
 
     pub(crate) fn template(&self) -> Option<(&MessagesRequest, u64)> {
@@ -238,9 +353,13 @@ impl ClaudeFold {
                 .filter_map(|call| call.result.as_ref())
                 .find(answered);
         }
+        if let Some(result) = self.settled.iter().find(answered) {
+            return Some(result);
+        }
         self.messages
             .iter()
             .rev()
+            .filter_map(Kept::message)
             .filter(|message| message.role == Role::User)
             .find_map(|message| message.content.iter().find(answered))
     }
@@ -301,11 +420,15 @@ impl ClaudeFold {
         } else {
             legacy.pending
         };
-        self.messages = if conversation.summary.is_empty() {
+        let messages = if conversation.summary.is_empty() {
             messages
         } else {
             summarized(&conversation.summary, messages)
         };
+        self.messages = messages
+            .into_iter()
+            .map(|message| self.kept(message))
+            .collect();
         self.previous_message_id = conversation.previous_message_id;
         self.container = conversation.container;
         self.template = legacy.template.map(|mut request| {
@@ -392,11 +515,12 @@ impl ClaudeFold {
             })
             .collect::<Vec<_>>();
         let assistant = self.messages.len();
-        self.messages.push(Message {
+        let message = self.kept(Message {
             role: Role::Assistant,
             content,
             output_config: None,
         });
+        self.messages.push(message);
         if !calls.is_empty() {
             self.phase = Phase::Tools {
                 model_out: seq,
@@ -433,7 +557,28 @@ impl ClaudeFold {
             ));
         }
         let kept = self.messages.split_off(start);
-        self.messages = summarized(&summary, kept);
+        if !self.indexed {
+            self.messages = summarized(
+                &summary,
+                kept.into_iter()
+                    .filter_map(|kept| match kept {
+                        Kept::Message(message) => Some(message),
+                        Kept::Indexed { .. } => None,
+                    })
+                    .collect(),
+            )
+            .into_iter()
+            .map(Kept::Message)
+            .collect();
+            return Ok(());
+        }
+        let opened = summarized(&summary, Vec::new());
+        self.messages = opened
+            .into_iter()
+            .map(|message| self.kept(message))
+            .collect();
+        self.messages
+            .extend(kept.into_iter().map(|_| Kept::Indexed { digest: None }));
         Ok(())
     }
 
@@ -537,8 +682,12 @@ impl ClaudeFold {
                 call.result
                     .expect("every call of a settled round has its result")
             })
-            .collect();
-        self.messages.push(Message::tool_results(results));
+            .collect::<Vec<_>>();
+        if self.indexed {
+            self.settled.clone_from(&results);
+        }
+        let message = self.kept(Message::tool_results(results));
+        self.messages.push(message);
     }
 
     fn decision(&mut self, seq: u64, decision: Decision<&ClaudeDecision>) -> Result<(), FoldError> {
@@ -587,8 +736,13 @@ impl ClaudeFold {
                 self.previous_message_id.clone_from(previous_message_id);
                 Ok(())
             }
+            (ClaudeDecision::Indexed, _) => {
+                self.index();
+                Ok(())
+            }
             (ClaudeDecision::Message(message), Phase::Ready) => {
-                self.messages.push(message.clone());
+                let message = self.kept(message.clone());
+                self.messages.push(message);
                 Ok(())
             }
             (ClaudeDecision::Admitted { input }, Phase::Ready) => {
@@ -597,7 +751,8 @@ impl ClaudeFold {
                     .inputs
                     .remove(input)
                     .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?;
-                self.messages.push(queued.message);
+                let message = self.kept(queued.message);
+                self.messages.push(message);
                 Ok(())
             }
             (ClaudeDecision::Compacting { retained }, Phase::Ready) => {
@@ -651,7 +806,11 @@ impl ClaudeFold {
             );
             self.phase = Phase::Ready;
         }
-        self.messages.splice(from..to, messages.iter().cloned());
+        let kept = messages
+            .iter()
+            .map(|message| self.kept(message.clone()))
+            .collect::<Vec<_>>();
+        self.messages.splice(from..to, kept);
         Ok(())
     }
 

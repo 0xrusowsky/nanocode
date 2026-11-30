@@ -31,26 +31,53 @@ fn folded_template(template: &MessagesRequest) -> MessagesRequest {
     template
 }
 
-fn common_prefix(left: &[Message], right: &[MessageView<'static>]) -> usize {
-    left.iter()
-        .zip(right)
-        .take_while(|(left, right)| *left == &***right)
-        .count()
-}
-
-fn common_suffix(left: &[Message], right: &[MessageView<'static>]) -> usize {
-    left.iter()
-        .rev()
-        .zip(right.iter().rev())
-        .take_while(|(left, right)| *left == &***right)
-        .count()
-}
-
 fn owned(view: MessageView<'static>) -> Message {
     match view {
         MessageView::Borrowed(message) => message.clone(),
         MessageView::Shared(message) => Arc::unwrap_or_clone(message),
     }
+}
+
+struct Run {
+    folded: std::ops::Range<usize>,
+    live: std::ops::Range<usize>,
+}
+
+fn changed_runs(
+    folded: &[Option<nanocode_durability::facts::Digest>],
+    live: &[nanocode_durability::facts::Digest],
+    prefix: usize,
+    suffix: usize,
+) -> Vec<Run> {
+    let folded_end = folded.len() - suffix;
+    let live_end = live.len() - suffix;
+    if folded_end - prefix != live_end - prefix {
+        return vec![Run {
+            folded: prefix..folded_end,
+            live: prefix..live_end,
+        }];
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for at in prefix..folded_end {
+        if folded[at].as_ref() == Some(&live[at]) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.folded.end == at => {
+                run.folded.end = at + 1;
+                run.live.end = at + 1;
+            }
+            _ => runs.push(Run {
+                folded: at..at + 1,
+                live: at..at + 1,
+            }),
+        }
+    }
+    assert!(
+        runs.iter().all(|run| run.folded == run.live),
+        "an aligned run replaces the same positions"
+    );
+    runs
 }
 
 fn result_of(id: &str) -> impl FnOnce(&ClaudeFold) -> Option<ContentBlock> + Send + 'static {
@@ -85,7 +112,7 @@ impl State {
             container.map(str::to_owned),
             previous_message_id.map(str::to_owned),
         );
-        let (stale, uncarried, template) = facts
+        let (stale, uncarried, template, indexed) = facts
             .read(move |fold| {
                 let (container, previous_message_id) = carried;
                 (
@@ -94,9 +121,14 @@ impl State {
                         || (diagnosed
                             && fold.previous_message_id() != previous_message_id.as_deref()),
                     template,
+                    fold.indexed(),
                 )
             })
             .await?;
+        let indexes = self.memory_budget.is_some() && crate::sim::formats_released();
+        if indexes && !indexed {
+            facts.commit(decided(ClaudeDecision::Indexed)).await?;
+        }
         if stale {
             let decision = ClaudeDecision::Template {
                 request: template,
@@ -122,6 +154,11 @@ impl State {
             .zip(&wires)
             .take_while(|(synced, wire)| synced == wire)
             .count();
+        if indexes || indexed {
+            self.splice_indexed(facts, known, &messages[known..])
+                .await?;
+            return facts.put_synced(wires).await;
+        }
         let loaded = match messages[known..].iter().any(HistoryMessage::is_unloaded) {
             true => self.load_stored(&messages[known..]).await?,
             false => Vec::new(),
@@ -137,7 +174,7 @@ impl State {
 
     async fn render_facts(&self, facts: &ClaudeFacts, messages: &[HistoryMessage]) -> Result<()> {
         let (unrendered, at) = facts
-            .read(|fold| (fold.unrendered(), fold.messages().len()))
+            .read(|fold| (fold.unrendered(), fold.messages_len()))
             .await?;
         let Some(message) = messages.get(at) else {
             return Ok(());
@@ -166,11 +203,12 @@ impl State {
     ) -> Result<()> {
         let (prefix, suffix, folded, open, mut live) = facts
             .read(move |fold| {
-                let folded = fold.messages().get(known..).unwrap_or_default();
-                let prefix = common_prefix(folded, &live);
-                let suffix = common_suffix(&folded[prefix..], &live[prefix..]);
+                let (prefix, suffix, folded) = {
+                    let views = live.iter().map(|view| &**view).collect::<Vec<&Message>>();
+                    fold.shared_ends(known, &views)
+                };
                 let open = !fold.unrendered().is_empty();
-                (prefix, suffix, folded.len(), open, live)
+                (prefix, suffix, folded, open, live)
             })
             .await?;
         if prefix == folded && !open {
@@ -202,6 +240,93 @@ impl State {
             },
         };
         facts.commit(decided(decision)).await.map(drop)
+    }
+
+    async fn typed_messages(&self, messages: &[HistoryMessage]) -> Result<Vec<Message>> {
+        let loaded = match messages.iter().any(HistoryMessage::is_unloaded) {
+            true => self.load_stored(messages).await?,
+            false => Vec::new(),
+        };
+        let typed = messages
+            .iter()
+            .map(|message| message.clone().into_message())
+            .collect::<Vec<_>>();
+        Self::unload_stored(loaded);
+        assert_eq!(
+            typed.len(),
+            messages.len(),
+            "every message has its typed form"
+        );
+        Ok(typed)
+    }
+
+    async fn splice_indexed(
+        &self,
+        facts: &ClaudeFacts,
+        known: usize,
+        messages: &[HistoryMessage],
+    ) -> Result<()> {
+        let encode = |message: &Message| serde_json::to_string(message).map_err(ClaudeError::from);
+        let live = messages
+            .iter()
+            .map(|message| {
+                crate::WireMessage::digests(message, &encode).map(|digests| {
+                    nanocode_durability::facts::Digest::from_bytes(*digests.sent().as_bytes())
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(provider_error)?;
+        let (folded, open) = facts
+            .read(move |fold| (fold.digests_from(known), !fold.unrendered().is_empty()))
+            .await?;
+        let same = |folded: &Option<nanocode_durability::facts::Digest>, live| {
+            folded.as_ref() == Some(live)
+        };
+        let prefix = folded
+            .iter()
+            .zip(&live)
+            .take_while(|(folded, live)| same(folded, live))
+            .count();
+        let suffix = folded[prefix..]
+            .iter()
+            .rev()
+            .zip(live[prefix..].iter().rev())
+            .take_while(|(folded, live)| same(folded, live))
+            .count();
+        if prefix == folded.len() && !open {
+            for message in self.typed_messages(&messages[prefix..]).await? {
+                let (queued, message) = facts
+                    .read(move |fold| {
+                        let queued = fold.queued().position(|queued| *queued == message);
+                        (queued, message)
+                    })
+                    .await?;
+                let decision = match queued.map(u32::try_from).transpose() {
+                    Ok(Some(input)) => ClaudeDecision::Admitted { input },
+                    Ok(None) => ClaudeDecision::Message(message),
+                    Err(_) => return Err(provider_error("queued inputs outgrow u32")),
+                };
+                facts.commit(decided(decision)).await?;
+            }
+            return Ok(());
+        }
+        let runs = changed_runs(&folded, &live, prefix, suffix);
+        assert!(
+            !runs.is_empty(),
+            "a changed conversation splices at least once"
+        );
+        let index = |offset: usize| {
+            u32::try_from(known + offset).map_err(|_| provider_error("a conversation outgrows u32"))
+        };
+        for run in runs {
+            let decision = ClaudeDecision::Splice {
+                from: index(run.folded.start)?,
+                to: index(run.folded.end)?,
+                messages: self.typed_messages(&messages[run.live]).await?,
+            };
+            facts.commit(decided(decision)).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn fact_model(
