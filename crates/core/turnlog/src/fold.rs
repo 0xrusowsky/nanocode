@@ -1268,7 +1268,11 @@ impl Fold {
         };
         for slot in slots {
             let run = &self.runs[&slot];
-            if run.chunks.values().any(|chunk| matches!(chunk, Page::Cold(_))) {
+            if run
+                .chunks
+                .values()
+                .any(|chunk| matches!(chunk, Page::Cold(_)))
+            {
                 return Resolution::Cold;
             }
             let Some((_, page)) = run
@@ -1345,7 +1349,11 @@ impl Fold {
             .filter(|(_, state)| matches!(state, Owner::Waiting { .. }))
             .map(|(owner, _)| owner.clone())
             .collect::<BTreeSet<_>>();
-        keys.extend(self.base_held.range::<str, _>(range).map(|(owner, _)| owner.clone()));
+        keys.extend(
+            self.base_held
+                .range::<str, _>(range)
+                .map(|(owner, _)| owner.clone()),
+        );
         for held in self.run_entries.values() {
             keys.extend(held.range::<str, _>(range).map(|(owner, _)| owner.clone()));
         }
@@ -1419,10 +1427,13 @@ impl Fold {
         let pages = slots
             .iter()
             .flat_map(|slot| {
-                self.runs[slot].pages.iter().filter_map(|(first, page)| match page {
-                    Page::Cold(section) => Some((*slot, first.clone(), *section)),
-                    Page::Loaded(_) => None,
-                })
+                self.runs[slot]
+                    .pages
+                    .iter()
+                    .filter_map(|(first, page)| match page {
+                        Page::Cold(section) => Some((*slot, first.clone(), *section)),
+                        Page::Loaded(_) => None,
+                    })
             })
             .collect();
         (chunks, pages)
@@ -1513,9 +1524,11 @@ impl Fold {
         if self.runs.is_empty() {
             return Vec::new();
         }
-        self.cold_run_pages(records.iter().filter_map(owner_of).filter(|owner| {
-            matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
-        }))
+        self.cold_run_pages(
+            records.iter().filter_map(owner_of).filter(|owner| {
+                matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
+            }),
+        )
     }
 
     pub(crate) fn all_cold_run_pages(&self) -> Vec<(u64, String, Section)> {
@@ -1568,7 +1581,16 @@ impl Fold {
         }
         run.chunks.insert(first.to_owned(), Page::Loaded(section));
         drop(end);
-        self.settle_range("", None)
+        let waiting = self
+            .owners
+            .iter()
+            .filter(|(_, state)| matches!(state, Owner::Waiting { .. }))
+            .map(|(owner, _)| owner.clone())
+            .collect::<Vec<_>>();
+        for owner in waiting {
+            self.settle(&owner)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run_paged(
@@ -1668,7 +1690,10 @@ impl Fold {
         let mut slot = None;
         for record in records {
             match record {
-                Record::Run { slot: listed, entries } => {
+                Record::Run {
+                    slot: listed,
+                    entries,
+                } => {
                     if slot.is_some_and(|last| last >= listed) {
                         return Err(invalid(format!(
                             "an index root lists run {listed} after run {}",
@@ -2230,7 +2255,14 @@ impl Fold {
             self.filters.insert(section.row, filter.into_boxed_slice());
             self.base_held.retain(|owner, _| {
                 owner.as_str() < first.as_str()
-                    || self.pages.range::<str, _>((Bound::Excluded(first.as_str()), Bound::Included(owner.as_str()))).next().is_some()
+                    || self
+                        .pages
+                        .range::<str, _>((
+                            Bound::Excluded(first.as_str()),
+                            Bound::Included(owner.as_str()),
+                        ))
+                        .next()
+                        .is_some()
             });
             self.pages.insert(first, Page::Cold(section));
         }

@@ -81,6 +81,7 @@ pub struct Stats {
     pub row_bytes: u64,
     pub run_entries: u64,
     pub run_fresh: u64,
+    pub run_bytes: u64,
     pub section_loads: u64,
     pub sections: u64,
     pub snapshot_bytes: u64,
@@ -565,7 +566,6 @@ fn index_runs(
     fold: &Fold,
     sections: &Sections,
     index: &mut Index,
-    level: i32,
     limit: Option<usize>,
 ) -> Result<(), StoreError> {
     if !fold.runs_writing() {
@@ -616,10 +616,15 @@ fn index_runs(
                 "index run {merging} merges before its pages are loaded"
             )));
         }
-        content.extend(held.iter().map(|(owner, indexed)| (owner.clone(), indexed.clone())));
+        content.extend(
+            held.iter()
+                .map(|(owner, indexed)| (owner.clone(), indexed.clone())),
+        );
         for page in run.pages.values().chain(run.chunks.values()) {
             let section = page.section();
-            index.superseded.push(section.row..section.row + section.rows);
+            index
+                .superseded
+                .push(section.row..section.row + section.rows);
         }
     }
     content.extend(fresh);
@@ -664,6 +669,7 @@ fn index_runs(
         (owner.clone(), record)
     });
     let before = index.bytes;
+    let level = codec::FAST_LEVEL;
     let pages = packed_pages(spare, index, records.collect::<Vec<_>>(), level, limit)?;
     let listing = pages
         .iter()
@@ -721,7 +727,7 @@ fn index(
         superseded: plan.superseded,
     };
     let mut lines = Vec::new();
-    index_runs(spare, fold, sections, &mut index, level, limit)?;
+    index_runs(spare, fold, sections, &mut index, limit)?;
     for (first, records) in plan.pages {
         let mut fence = Some(first);
         let mut open: Option<(String, codec::Packer)> = None;
@@ -847,8 +853,10 @@ fn index(
                         )?;
                     }
                     if packer.plain() > 0 {
-                        packer.write(b"
-")?;
+                        packer.write(
+                            b"
+",
+                        )?;
                     }
                     packer.write(&lines)?;
                 }
@@ -1951,7 +1959,15 @@ async fn load(
         interior_pages(host, scope, fold, stats, chains, interiors).await?;
         let pages = fold.key_pages(owner.trim_end_matches('\n'));
         index_pages(host, scope, fold, stats, chains, pages).await?;
-        state_runs(host, scope, fold, stats, chains, owner.trim_end_matches('\n')).await?;
+        state_runs(
+            host,
+            scope,
+            fold,
+            stats,
+            chains,
+            owner.trim_end_matches('\n'),
+        )
+        .await?;
     }
     let Some(sections) = fold.cold(owner).map(<[Section]>::to_vec) else {
         return Ok(());
@@ -3081,6 +3097,8 @@ impl Follower {
             finished: Arc::clone(&finished),
             running: false,
             max_tail: None,
+            max_rows: None,
+            cost_ratio: None,
             chain_bytes: None,
             ratio: SNAPSHOT_RATIO,
             retain: None,
@@ -3196,8 +3214,16 @@ impl Writer {
         Ok((size, rewrite))
     }
 
-    fn decide(&mut self, ratio: usize, tail: usize, size: usize, rewrite: usize) -> bool {
-        if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite {
+    fn decide(
+        &mut self,
+        (ratio, cost): (usize, Option<usize>),
+        tail: usize,
+        size: usize,
+        rewrite: usize,
+    ) -> bool {
+        let cost = cost.filter(|_| !crate::sim::mutated(crate::sim::Mutation::SnapshotCostIgnored));
+        let paid = cost.map_or(0, |cost| cost * size);
+        if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite && tail >= paid {
             return true;
         }
         let due = (ratio * size).saturating_sub(self.snapshot);
@@ -3217,7 +3243,12 @@ impl Writer {
             _ => due,
         };
         self.tried = Some((tail, size));
-        self.check = self.snapshot.max(due).max(projected).max(ratio * rewrite);
+        self.check = self
+            .snapshot
+            .max(due)
+            .max(projected)
+            .max(ratio * rewrite)
+            .max(paid);
         assert!(
             self.check >= self.snapshot,
             "a declined snapshot keeps its check"
@@ -3244,16 +3275,14 @@ impl Writer {
             part.index.root,
         );
         self.stats.run_fresh += part.index.run_fresh;
+        self.stats.run_bytes += part.index.run_bytes as u64;
         self.stats.run_entries += part
             .index
             .run_written
             .as_ref()
             .map_or(0, |(_, held)| held.len() as u64);
-        self.fold.runs_indexed(
-            part.index.runs,
-            &part.index.merged,
-            part.index.run_written,
-        );
+        self.fold
+            .runs_indexed(part.index.runs, &part.index.merged, part.index.run_written);
         self.stats.sections += sectioned_rows;
         self.stats.snapshot_bytes += rewritten as u64;
         self.fold
@@ -3442,6 +3471,8 @@ pub struct Writing {
     finished: Arc<AtomicU64>,
     running: bool,
     max_tail: Option<usize>,
+    max_rows: Option<usize>,
+    cost_ratio: Option<usize>,
     chain_bytes: Option<usize>,
     ratio: usize,
     retain: Option<usize>,
@@ -3594,6 +3625,26 @@ impl TurnLog {
     #[must_use]
     pub fn max_tail_bytes(self, max: Option<usize>) -> Self {
         self.configure(move |writing| writing.max_tail = max);
+        self
+    }
+
+    #[must_use]
+    pub fn snapshot_cost_ratio(self, ratio: Option<usize>) -> Self {
+        assert!(
+            ratio.is_none_or(|ratio| ratio > 0),
+            "a snapshot cost ratio weighs the tail against a snapshot"
+        );
+        self.configure(move |writing| writing.cost_ratio = ratio);
+        self
+    }
+
+    #[must_use]
+    pub fn max_tail_rows(self, max: Option<usize>) -> Self {
+        assert!(
+            max.is_none_or(|max| max > 1),
+            "a tail bound in rows leaves room for a row past the snapshot"
+        );
+        self.configure(move |writing| writing.max_rows = max);
         self
     }
 
@@ -5567,7 +5618,10 @@ impl Writing {
             .is_some_and(|rows| writer.tail_rows + placed_rows >= rows);
         let bound = self
             .max_tail
-            .is_some_and(|max| writer.tail_plain + plain.len() >= max);
+            .is_some_and(|max| writer.tail_plain + plain.len() >= max)
+            || self
+                .max_rows
+                .is_some_and(|max| writer.tail_rows + placed_rows + 1 >= max);
         let held = self
             .tail_min
             .is_some_and(|min| writer.tail + body.len() < min);
@@ -5585,7 +5639,9 @@ impl Writing {
             _ => None,
         };
         let written = match estimate {
-            Some((size, rewrite)) => writer.decide(self.ratio, tail, size, rewrite),
+            Some((size, rewrite)) => {
+                writer.decide((self.ratio, self.cost_ratio), tail, size, rewrite)
+            }
             None => due || bound,
         };
         let declined = estimate.is_some() && !written;
@@ -5764,7 +5820,7 @@ impl Writing {
             if due
                 || bound
                 || unmeasured
-                || (!declined && writer.decide(self.ratio, tail, size, rewrite))
+                || (!declined && writer.decide((self.ratio, self.cost_ratio), tail, size, rewrite))
             {
                 snapshot = Some(Partitioned {
                     head: packed,
