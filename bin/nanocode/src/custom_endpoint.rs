@@ -56,9 +56,11 @@ pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, Strin
     }
     match endpoint {
         OpenAiEndpoint::Unset => {}
-        OpenAiEndpoint::Default(key) => {
-            let auth = nanocode::codex::OpenAiAuth::api_key(key);
-            clients = clients.openai(move || nanocode::OpenAi::builder(auth.clone()));
+        OpenAiEndpoint::Default(value) => {
+            if !signed_in_to_chatgpt(key.as_ref().map_or("the saved key", |(name, _)| name))? {
+                let auth = nanocode::codex::OpenAiAuth::api_key(value);
+                clients = clients.openai(move || nanocode::OpenAi::builder(auth.clone()));
+            }
         }
         OpenAiEndpoint::Custom(base) => {
             clients = clients.unlisted_models(nanocode::HarnessFamily::Codex);
@@ -128,6 +130,26 @@ fn openai(
         }
         (None, None) => (OpenAiEndpoint::Unset, None),
     })
+}
+
+fn signed_in_to_chatgpt(key: &str) -> Result<bool, String> {
+    let path = nanocode::codex::auth::chatgpt_auth_file().map_err(|error| error.to_string())?;
+    if !path
+        .try_exists()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+    {
+        return Ok(false);
+    }
+    match nanocode::codex::auth::load_chatgpt_auth(&path) {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            eprintln!(
+                "nanocode: the ChatGPT sign-in in {} is unusable ({error}); using {key}",
+                path.display()
+            );
+            Ok(false)
+        }
+    }
 }
 
 fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
