@@ -536,6 +536,10 @@ impl<S: StateStore> StagedStore<S> {
 }
 
 impl<S: StateStore> StateStore for StagedStore<S> {
+    fn memory_budgeted(&self) -> Option<std::sync::Arc<dyn crate::MemoryBudgeted>> {
+        self.base.memory_budgeted()
+    }
+
     fn read_record<'a>(
         &'a mut self,
         state_id: &'a str,

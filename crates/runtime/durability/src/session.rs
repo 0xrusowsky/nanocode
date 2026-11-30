@@ -3497,6 +3497,11 @@ impl DurableSession {
     }
 
     #[must_use]
+    pub fn memory_budget(&self) -> nanocode_sync::Budget {
+        self.store.memory_budget.clone()
+    }
+
+    #[must_use]
     pub fn state_id(&self) -> &str {
         &self.state_id
     }

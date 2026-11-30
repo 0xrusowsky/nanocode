@@ -552,6 +552,10 @@ pub trait StoreHandles: Send + Sync {
     fn handle(&self) -> Box<dyn StateStore>;
 }
 
+pub trait MemoryBudgeted: Send + Sync {
+    fn set_memory_budget(&self, budget: nanocode_sync::Budget);
+}
+
 pub trait StateStore: MaybeSend {
     fn colocation(&self) -> Option<Arc<dyn Colocation>> {
         None
@@ -566,6 +570,10 @@ pub trait StateStore: MaybeSend {
     }
 
     fn facts(&self) -> Option<Arc<dyn crate::FactLogs>> {
+        None
+    }
+
+    fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
         None
     }
 

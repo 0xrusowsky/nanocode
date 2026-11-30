@@ -1,14 +1,18 @@
 use crate::{
-    Notified, Notify,
+    Atom, Notified, Notify,
     semaphore::{Acquire, Semaphore},
 };
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+pub trait Evict: Send + Sync {
+    fn evict(&self);
+}
 
 enum Limit {
     Unbounded,
@@ -21,6 +25,7 @@ struct Inner {
     peak_bytes: AtomicU64,
     waiting_bytes: AtomicU64,
     pressure: Notify,
+    evicts: Atom<Vec<Weak<dyn Evict>>>,
 }
 
 #[derive(Clone)]
@@ -87,6 +92,7 @@ impl Budget {
             peak_bytes: AtomicU64::new(0),
             waiting_bytes: AtomicU64::new(0),
             pressure: Notify::new(),
+            evicts: Atom::new(Vec::new()),
         }))
     }
 
@@ -138,6 +144,21 @@ impl Budget {
         self.0.pressure.notified()
     }
 
+    pub fn evicts(&self, evict: &Arc<dyn Evict>) {
+        let evict = Arc::downgrade(evict);
+        self.0.evicts.update(|evicts| {
+            evicts.retain(|held| held.strong_count() > 0);
+            evicts.push(Weak::clone(&evict));
+        });
+    }
+
+    fn evict(&self) {
+        let evicts = self.0.evicts.get();
+        for evict in evicts.iter().filter_map(Weak::upgrade) {
+            evict.evict();
+        }
+    }
+
     pub fn empty(&self) -> Reservation {
         Reservation {
             budget: self.clone(),
@@ -170,6 +191,10 @@ impl Budget {
         if bytes > bytes_max {
             return Err(TooLarge { bytes, bytes_max });
         }
+        if let Some(reservation) = self.try_reserve(bytes) {
+            return Ok(reservation);
+        }
+        self.evict();
         if let Some(reservation) = self.try_reserve(bytes) {
             return Ok(reservation);
         }

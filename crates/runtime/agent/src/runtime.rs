@@ -103,6 +103,7 @@ struct Assembly {
     thinking: Option<Thinking>,
     settings: Settings,
     workspace: Option<PathBuf>,
+    memory_budget: Option<nanocode_sync::Budget>,
     max_subagents: Option<usize>,
     subagents_disabled: bool,
     subagent_continuation_disabled: bool,
@@ -149,6 +150,12 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn durability(mut self, store: impl crate::durability::IntoSessionStore) -> Self {
         self.data.durability = Some(store.into_session_store().map_err(Arc::new));
+        self
+    }
+
+    #[must_use]
+    pub fn memory_budget(mut self, budget: nanocode_sync::Budget) -> Self {
+        self.data.memory_budget = Some(budget);
         self
     }
 
@@ -412,7 +419,11 @@ fn assemble(
         .map_err(|error| NanocodeError::Backend {
             backend: "durability",
             source: error,
-        })?;
+        })?
+        .map(|store| match &data.memory_budget {
+            Some(budget) => store.with_memory_budget(budget.clone()),
+            None => store,
+        });
     let mut ephemeral = Vec::new();
     if let Some(store) = &durability {
         for backend in &data.backends {

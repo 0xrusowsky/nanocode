@@ -17,7 +17,7 @@ use nanocode_durability_core::{
 #[cfg(not(target_family = "wasm"))]
 use nanocode_sync::future::Shared;
 use nanocode_sync::{
-    FutureExt,
+    Budget, FutureExt, Reservation,
     future::{Either, select},
     mpsc, oneshot,
 };
@@ -850,7 +850,7 @@ impl Chains {
         let per_job = crate::sim::mutated(crate::sim::Mutation::ReadsPerJob);
         if !reading || per_job {
             self.held.clear();
-            self.plains = Plains::default();
+            self.plains.clear();
         }
         if per_job {
             self.reads = Reads::default();
@@ -860,7 +860,15 @@ impl Chains {
     fn release(&mut self) {
         self.held.clear();
         self.reads = Reads::default();
-        self.plains = Plains::default();
+        self.plains.clear();
+    }
+
+    fn budgeted(&mut self, budget: Budget) {
+        self.release();
+        self.plains = Plains {
+            budget,
+            ..Plains::default()
+        };
     }
 }
 
@@ -869,7 +877,9 @@ const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_
 
 #[derive(Default)]
 struct Plains {
+    budget: Budget,
     bytes: usize,
+    held: Option<Reservation>,
     kept: VecDeque<u64>,
     rows: BTreeMap<u64, (u64, String)>,
 }
@@ -892,23 +902,70 @@ impl Plains {
         Ok(Some(records))
     }
 
+    fn clear(&mut self) {
+        self.bytes = 0;
+        self.held = None;
+        self.kept.clear();
+        self.rows.clear();
+    }
+
     fn keep(&mut self, seq: u64, keyframe: u64, plain: &str) {
+        let capped = !self.budget.is_bounded();
         if crate::sim::mutated(crate::sim::Mutation::PlainsUnkept)
-            || plain.len() > PLAIN_BYTES_MAX
+            || (capped && plain.len() > PLAIN_BYTES_MAX)
             || self.rows.contains_key(&seq)
         {
+            return;
+        }
+        if self.budget.is_pressed() {
+            self.clear();
+            return;
+        }
+        while capped && self.bytes + plain.len() > PLAIN_BYTES_MAX && self.drop_oldest() {}
+        if !self.reserve(plain.len()) {
             return;
         }
         self.bytes += plain.len();
         self.kept.push_back(seq);
         self.rows.insert(seq, (keyframe, plain.to_owned()));
-        while self.bytes > PLAIN_BYTES_MAX
-            && let Some(oldest) = self.kept.pop_front()
-        {
-            if let Some((_, dropped)) = self.rows.remove(&oldest) {
-                self.bytes -= dropped.len();
+        assert!(
+            !capped || self.bytes <= PLAIN_BYTES_MAX,
+            "kept plain rows stay under their cap without a budget"
+        );
+        assert!(
+            self.held.as_ref().map_or(0, Reservation::bytes) == self.bytes as u64,
+            "kept plain rows hold a reservation of exactly their bytes"
+        );
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        loop {
+            let wanted = (self.bytes + bytes) as u64;
+            let budget = &self.budget;
+            if self
+                .held
+                .get_or_insert_with(|| budget.empty())
+                .try_grow(wanted)
+            {
+                return true;
+            }
+            if !self.drop_oldest() {
+                return false;
             }
         }
+    }
+
+    fn drop_oldest(&mut self) -> bool {
+        let Some(oldest) = self.kept.pop_front() else {
+            return false;
+        };
+        if let Some((_, dropped)) = self.rows.remove(&oldest) {
+            self.bytes -= dropped.len();
+        }
+        if let Some(held) = &mut self.held {
+            held.shrink(self.bytes as u64);
+        }
+        true
     }
 }
 
@@ -1447,6 +1504,35 @@ async fn warm(
 ) -> Result<(), StoreError> {
     locate(host, scope, fold, stats, chains, owners).await?;
     load_many(host, scope, fold, stats, chains, owners).await
+}
+
+fn batched(fold: &Fold, owners: &[String], batch_bytes: u64) -> (usize, u64) {
+    assert!(!owners.is_empty(), "a batch starts at an owner");
+    let section_bytes = WINDOW as u64;
+    let mut sections = BTreeSet::new();
+    let mut taken = 0;
+    for owner in owners {
+        let rows = fold
+            .newest(owner)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|section| section.row)
+            .filter(|row| !sections.contains(row))
+            .collect::<Vec<_>>();
+        let bytes = (sections.len() + rows.len()) as u64 * section_bytes;
+        if taken > 0 && bytes > batch_bytes {
+            break;
+        }
+        sections.extend(rows);
+        taken += 1;
+    }
+    assert!(taken > 0, "a batch takes at least one owner");
+    assert!(
+        taken <= owners.len(),
+        "a batch takes only the owners it was given"
+    );
+    let bytes = (sections.len() as u64 * section_bytes).min(batch_bytes);
+    (taken, bytes)
 }
 
 async fn locate(
@@ -2827,8 +2913,28 @@ fn refused<T, E: From<StoreError>>(
 }
 
 async fn serve(mut writing: Writing, mut letters: mpsc::UnboundedReceiver<Job>) {
-    while let Some(job) = letters.recv().await {
+    while let Some(job) = next_job(&mut writing, &mut letters).await {
         job(&mut writing).await;
+    }
+}
+
+async fn next_job(
+    writing: &mut Writing,
+    letters: &mut mpsc::UnboundedReceiver<Job>,
+) -> Option<Job> {
+    loop {
+        let budget = writing.writer.chains.plains.budget.clone();
+        if !budget.is_bounded() {
+            return letters.recv().await;
+        }
+        let pressed = std::pin::pin!(budget.pressure());
+        if budget.is_pressed() {
+            writing.writer.chains.release();
+        }
+        match select(std::pin::pin!(letters.recv()), pressed).await {
+            Either::Left((job, _)) => return job,
+            Either::Right(((), _)) => writing.writer.chains.release(),
+        }
     }
 }
 
@@ -3035,6 +3141,10 @@ impl TurnLog {
         self.configure(move |writing| writing.host = host);
         self.within = within;
         self
+    }
+
+    pub fn set_memory_budget(&self, budget: Budget) {
+        self.configure(move |writing| writing.writer.chains.budgeted(budget));
     }
 
     #[must_use]
@@ -3350,6 +3460,14 @@ impl TurnLog {
                 }
                 Ok(value)
             })
+        })
+        .await?
+    }
+
+    pub async fn read_stored(&self, owners: &[String]) -> Result<Vec<Option<String>>, StoreError> {
+        let owners = owners.to_vec();
+        self.bounded(Kind::Plain, true, move |writing| {
+            Box::pin(async move { writing.read_stored(&owners).await })
         })
         .await?
     }
@@ -3683,6 +3801,66 @@ impl Writing {
         }
     }
 
+    async fn read_stored(&mut self, owners: &[String]) -> Result<Vec<Option<String>>, StoreError> {
+        drop(self.writer.fold.take_warmed());
+        let budget = self.writer.chains.plains.budget.clone();
+        let Some(bytes_max) = budget.bytes_max() else {
+            return self.stored_batch(owners).await;
+        };
+        let batch_bytes = self
+            .limit
+            .map_or(bytes_max, |limit| bytes_max.min(limit as u64));
+        let writer = &mut self.writer;
+        writer.live()?;
+        locate(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            owners,
+        )
+        .await?;
+        let mut values = Vec::with_capacity(owners.len());
+        let mut start = 0;
+        while start < owners.len() {
+            let batch = &owners[start..];
+            let (taken, bytes) = batched(&self.writer.fold, batch, batch_bytes);
+            let reserved = match budget.try_reserve(bytes) {
+                Some(reserved) => reserved,
+                None => {
+                    self.writer.chains.release();
+                    budget
+                        .reserve(bytes)
+                        .await
+                        .expect("a batch reserves at most the whole budget")
+                }
+            };
+            values.extend(self.stored_batch(&batch[..taken]).await?);
+            drop(reserved);
+            start += taken;
+        }
+        assert!(
+            values.len() == owners.len(),
+            "a budgeted read returns one value per owner"
+        );
+        Ok(values)
+    }
+
+    async fn stored_batch(&mut self, owners: &[String]) -> Result<Vec<Option<String>>, StoreError> {
+        self.warm_owners(owners).await?;
+        let fold = &self.writer.fold;
+        let values = owners
+            .iter()
+            .map(|owner| fold.stored(owner).map(str::to_owned))
+            .collect::<Vec<_>>();
+        let warmed = self.writer.fold.take_warmed();
+        if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
+            self.writer.fold.cool(&warmed);
+        }
+        Ok(values)
+    }
+
     async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
@@ -3759,7 +3937,13 @@ async fn blobs(
     (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
     digests: &[Digest],
 ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
-    let located = blob_runs(host, scope, (&mut *fold, &mut *stats, &mut *chains), digests).await?;
+    let located = blob_runs(
+        host,
+        scope,
+        (&mut *fold, &mut *stats, &mut *chains),
+        digests,
+    )
+    .await?;
     let fold = &*fold;
     let mut found = BTreeMap::new();
     let mut sealed: BTreeMap<u64, (Paged, Vec<Digest>)> = BTreeMap::new();
@@ -3894,7 +4078,8 @@ async fn facts_from(
     (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
 ) -> Result<(), StoreError> {
-    let sealed = Sealed::warmed(host, scope, (&mut *fold, &mut *stats, &mut *chains), after).await?;
+    let sealed =
+        Sealed::warmed(host, scope, (&mut *fold, &mut *stats, &mut *chains), after).await?;
     let fold = &*fold;
     sealed_facts(host, scope, &sealed, stats, (site, after), &mut take).await?;
     for (seq, state, fact) in fold.resident_facts(after) {

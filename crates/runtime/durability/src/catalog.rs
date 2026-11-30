@@ -765,9 +765,26 @@ mod store {
         }
 
         #[must_use]
+        pub fn with_memory_budget(mut self, budget: nanocode_sync::Budget) -> Self {
+            if let Some(memo) = &self.store.payload_memo {
+                let memo: std::sync::Arc<dyn nanocode_sync::Evict> = memo.clone();
+                budget.evicts(&memo);
+            }
+            self.store.set_memory_budget(budget);
+            self
+        }
+
+        #[must_use]
+        pub fn memory_budget(&self) -> nanocode_sync::Budget {
+            self.store.memory_budget.clone()
+        }
+
+        #[must_use]
         pub fn with_payload_memo(mut self) -> Self {
-            self.store.payload_memo =
-                Some(std::sync::Arc::new(crate::payload_memo::PayloadMemo::new()));
+            let memo = std::sync::Arc::new(crate::payload_memo::PayloadMemo::new());
+            let evict: std::sync::Arc<dyn nanocode_sync::Evict> = memo.clone();
+            self.store.memory_budget.evicts(&evict);
+            self.store.payload_memo = Some(memo);
             self
         }
 

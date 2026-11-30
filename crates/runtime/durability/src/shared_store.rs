@@ -198,6 +198,8 @@ pub struct SharedStore {
     pools: std::sync::Arc<crate::pool::Pools>,
     pub(crate) sessions: std::sync::Arc<crate::session::Sessions>,
     readers: Option<std::sync::Arc<dyn crate::StoreHandles>>,
+    budgeted: Option<std::sync::Arc<dyn crate::MemoryBudgeted>>,
+    pub(crate) memory_budget: nanocode_sync::Budget,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +243,7 @@ impl SharedStore {
         let children = store.child_scopes();
         let facts = store.facts();
         let readers = store.handles();
+        let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
         if store.concurrent_handle().is_some() {
             spawn_driver(drive_concurrently(store, receiver))?;
@@ -264,7 +267,16 @@ impl SharedStore {
             pools: std::sync::Arc::default(),
             sessions: std::sync::Arc::default(),
             readers,
+            budgeted,
+            memory_budget: nanocode_sync::Budget::unbounded(),
         })
+    }
+
+    pub(crate) fn set_memory_budget(&mut self, budget: nanocode_sync::Budget) {
+        if let Some(budgeted) = &self.budgeted {
+            budgeted.set_memory_budget(budget.clone());
+        }
+        self.memory_budget = budget;
     }
 
     pub(crate) async fn spawned(&self, state_id: &str) -> Result<(), StoreError> {

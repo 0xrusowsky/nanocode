@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    BriefFilter, BriefState, Committed, KnownSummary, ListedState, OwnedCommit, OwnedState,
-    OwnerId, OwnerToken, StagedWrites, StateCommit, StateStore, StoreError, StoreFuture,
-    StoreHandles, StoreRecord, StoreUpdate, StoredState, SummaryFilter,
+    BriefFilter, BriefState, Committed, KnownSummary, ListedState, MemoryBudgeted, OwnedCommit,
+    OwnedState, OwnerId, OwnerToken, StagedWrites, StateCommit, StateStore, StoreError,
+    StoreFuture, StoreHandles, StoreRecord, StoreUpdate, StoredState, SummaryFilter,
 };
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Budget, Evict, Reservation};
 
 type Key = (Arc<str>, Arc<str>);
+
+type Cached = (Arc<str>, u64, Option<Arc<Reservation>>);
 
 const STALE_ORDER_PER_VALUE: usize = 1;
 
@@ -15,7 +17,7 @@ const STALE_ORDER_PER_VALUE: usize = 1;
 struct Records {
     used: usize,
     inserted: u64,
-    values: nanocode_sync::Map<Key, (Arc<str>, u64)>,
+    values: nanocode_sync::Map<Key, Cached>,
     order: nanocode_sync::Vector<(Key, u64)>,
 }
 
@@ -24,7 +26,13 @@ fn size_of(key: &Key, value: &str) -> usize {
 }
 
 impl Records {
-    fn insert(&mut self, budget: usize, key: Key, value: Arc<str>) {
+    fn insert(
+        &mut self,
+        budget: usize,
+        key: Key,
+        value: Arc<str>,
+        reserved: Option<Arc<Reservation>>,
+    ) {
         assert!(
             !value.is_empty(),
             "a record cache never holds a blank record"
@@ -40,8 +48,8 @@ impl Records {
             if self
                 .values
                 .get(&oldest)
-                .is_some_and(|(_, inserted)| *inserted == at)
-                && let Some((evicted, _)) = self.values.remove(&oldest)
+                .is_some_and(|(_, inserted, _)| *inserted == at)
+                && let Some((evicted, _, _)) = self.values.remove(&oldest)
             {
                 self.used -= size_of(&oldest, &evicted);
             }
@@ -56,11 +64,14 @@ impl Records {
             .expect("a record cache counts its inserts in u64");
         self.used += size;
         self.order.push_back((key.clone(), self.inserted));
-        self.values.insert(key, (value, self.inserted));
+        self.values.insert(key, (value, self.inserted, reserved));
         if self.order.len() > self.values.len() * (1 + STALE_ORDER_PER_VALUE) {
             let values = &self.values;
-            self.order
-                .retain(|(key, at)| values.get(key).is_some_and(|(_, inserted)| inserted == at));
+            self.order.retain(|(key, at)| {
+                values
+                    .get(key)
+                    .is_some_and(|(_, inserted, _)| inserted == at)
+            });
         }
         assert!(
             self.order.len() >= self.values.len(),
@@ -73,7 +84,7 @@ impl Records {
     }
 
     fn forget(&mut self, key: &Key) {
-        if let Some((removed, _)) = self.values.remove(key) {
+        if let Some((removed, _, _)) = self.values.remove(key) {
             let size = size_of(key, &removed);
             assert!(
                 self.used >= size,
@@ -84,10 +95,20 @@ impl Records {
     }
 }
 
+struct Evicting(Arc<Atom<Records>>);
+
+impl Evict for Evicting {
+    fn evict(&self) {
+        self.0.set(Records::default());
+    }
+}
+
 #[derive(Clone)]
 pub struct RecordCache {
     records: Arc<Atom<Records>>,
     budget: usize,
+    memory: Budget,
+    _evicting: Option<Arc<dyn Evict>>,
 }
 
 impl RecordCache {
@@ -95,7 +116,31 @@ impl RecordCache {
         Ok(Self {
             records: Arc::default(),
             budget: budget_bytes,
+            memory: Budget::unbounded(),
+            _evicting: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_memory_budget(mut self, memory: Budget) -> Self {
+        let evicting: Arc<dyn Evict> = Arc::new(Evicting(Arc::clone(&self.records)));
+        memory.evicts(&evicting);
+        self._evicting = Some(evicting);
+        self.memory = memory;
+        self
+    }
+
+    fn reserved(&self, key: &Key, value: &str) -> Option<Option<Arc<Reservation>>> {
+        if !self.memory.is_bounded() || value.is_empty() {
+            return Some(None);
+        }
+        let bytes = size_of(key, value) as u64;
+        let reserved = self.memory.try_reserve(bytes)?;
+        assert!(
+            reserved.bytes() == bytes,
+            "a cached record reserves exactly its bytes"
+        );
+        Some(Some(Arc::new(reserved)))
     }
 
     fn get(&self, state_id: &str, keys: &[String]) -> Vec<Option<Arc<str>>> {
@@ -106,7 +151,7 @@ impl RecordCache {
                     records
                         .values
                         .get(&(Arc::clone(&state), Arc::from(key.as_str())))
-                        .map(|(value, _)| Arc::clone(value))
+                        .map(|(value, _, _)| Arc::clone(value))
                 })
                 .collect()
         })
@@ -122,12 +167,24 @@ impl RecordCache {
             .map(|(key, value)| ((Arc::clone(&state), Arc::<str>::from(key)), value))
             .collect::<Vec<_>>();
         let budget = self.budget;
+        if self.memory.is_pressed() {
+            self.records.set(Records::default());
+        }
+        let records = records
+            .into_iter()
+            .map(|(key, value)| {
+                let reserved = self.reserved(&key, &value);
+                (key, value, reserved)
+            })
+            .collect::<Vec<_>>();
         self.records.update(|cached| {
-            for (key, value) in &records {
-                if value.is_empty() {
-                    cached.forget(key);
-                } else {
-                    cached.insert(budget, key.clone(), Arc::clone(value));
+            for (key, value, reserved) in &records {
+                match reserved {
+                    _ if value.is_empty() => cached.forget(key),
+                    Some(reserved) => {
+                        cached.insert(budget, key.clone(), Arc::clone(value), reserved.clone());
+                    }
+                    None => cached.forget(key),
                 }
             }
         });
@@ -483,6 +540,10 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
                 base,
             }) as Box<dyn StateStore>
         })
+    }
+
+    fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
+        self.base.memory_budgeted()
     }
 
     fn handles(&self) -> Option<Arc<dyn StoreHandles>> {

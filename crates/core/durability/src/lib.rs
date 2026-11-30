@@ -36,7 +36,7 @@ pub use state::{
 pub use store::{
     BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation, Committed, EventCursor, EventHit, EventHits, EventOrder,
     EventPage, EventQuery, EventRange, IndexedState, KnownSummary, Lease, ListedState,
-    ListedSummary, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StateCursor,
+    ListedSummary, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StateCursor,
     StatePage, StateQuery, StateReader, StateStore, StateSummary, StoreError, StoreEvent,
     StoreFuture, StoreHandles, StoreRecord, StoreReplacement, StoreUpdate, StoredEvent,
     StoredState, SummaryFilter, SummaryUpdate,

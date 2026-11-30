@@ -2514,9 +2514,19 @@ impl ParentStore {
     }
 }
 
+impl crate::durability::MemoryBudgeted for OneLog {
+    fn set_memory_budget(&self, budget: nanocode_sync::Budget) {
+        self.log.set_memory_budget(budget);
+    }
+}
+
 impl StateStore for ParentStore {
     fn facts(&self) -> Option<Arc<dyn crate::durability::FactLogs>> {
         Some(Arc::new(facts::Logs(Arc::clone(&self.0))))
+    }
+
+    fn memory_budgeted(&self) -> Option<Arc<dyn crate::durability::MemoryBudgeted>> {
+        Some(Arc::clone(&self.0) as Arc<dyn crate::durability::MemoryBudgeted>)
     }
 
     fn read_record<'a>(
@@ -2553,19 +2563,7 @@ impl StateStore for ParentStore {
                 .iter()
                 .map(|key| stored_key(state_id, key))
                 .collect::<Vec<_>>();
-            let values = self
-                .0
-                .log
-                .read_owners(&owned, {
-                    let owned = owned.clone();
-                    move |fold| {
-                        owned
-                            .iter()
-                            .map(|key| fold.stored(key).map(str::to_owned))
-                            .collect()
-                    }
-                })
-                .await?;
+            let values = self.0.log.read_stored(&owned).await?;
             self.0.whole(state_id, keys, values).await
         })
     }

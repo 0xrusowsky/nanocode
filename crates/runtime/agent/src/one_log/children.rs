@@ -380,6 +380,10 @@ impl StateStore for OneLogStore {
         Some(Arc::new(Spawns(Arc::clone(&self.0))))
     }
 
+    fn memory_budgeted(&self) -> Option<Arc<dyn crate::durability::MemoryBudgeted>> {
+        Some(Arc::clone(&self.0) as Arc<dyn crate::durability::MemoryBudgeted>)
+    }
+
     fn facts(&self) -> Option<Arc<dyn FactLogs>> {
         Some(Arc::new(ChildLogs(Arc::clone(&self.0))))
     }
