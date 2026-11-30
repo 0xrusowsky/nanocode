@@ -72,8 +72,25 @@ pub(crate) struct ToolRegistry {
     pub(super) hand_authorizer: Option<Arc<dyn HandAuthorizer>>,
     nested_gate: Arc<super::admission::AdmissionGate>,
     excluded_code_tools: HashSet<String>,
-    nested_metadata: Arc<Atom<Option<Arc<NestedMetadata>>>>,
+    held: Arc<HeldMetadata>,
     catalog: OnceLock<Arc<Catalog>>,
+}
+
+#[derive(Default)]
+pub(super) struct HeldMetadata {
+    nested: Atom<Option<Arc<NestedMetadata>>>,
+    catalog: Atom<Option<Arc<[Value]>>>,
+}
+
+impl HeldMetadata {
+    pub(super) fn release(&self) {
+        self.nested.set(None);
+        self.catalog.set(None);
+    }
+
+    pub(super) fn holds(&self) -> bool {
+        self.nested.read(Option::is_some) || self.catalog.read(Option::is_some)
+    }
 }
 
 pub(super) struct Catalog {
@@ -85,7 +102,7 @@ pub(super) struct Catalog {
     pub(super) names: HashSet<String>,
     normalized: HashSet<String>,
     nested: Vec<ToolDefinition>,
-    metadata: OnceLock<Arc<[Value]>>,
+    metadata: Atom<Option<std::sync::Weak<[Value]>>>,
 }
 
 impl Catalog {
@@ -137,7 +154,7 @@ impl Catalog {
             ),
             registered,
             ordered,
-            metadata: OnceLock::new(),
+            metadata: Atom::new(None),
         });
         let weak = Arc::downgrade(&catalog);
         LIVE.update(|live| {
@@ -148,12 +165,27 @@ impl Catalog {
     }
 
     fn metadata(&self) -> Arc<[Value]> {
-        Arc::clone(self.metadata.get_or_init(|| {
-            self.nested
-                .iter()
-                .map(|definition| definition_metadata(definition.name(), definition))
-                .collect()
-        }))
+        if let Some(metadata) = self
+            .metadata
+            .read(|metadata| metadata.as_ref().and_then(std::sync::Weak::upgrade))
+        {
+            return metadata;
+        }
+        let metadata: Arc<[Value]> = self
+            .nested
+            .iter()
+            .map(|definition| definition_metadata(definition.name(), definition))
+            .collect();
+        self.metadata.set(Some(Arc::downgrade(&metadata)));
+        metadata
+    }
+
+    fn holds_metadata(&self) -> bool {
+        self.metadata.read(|metadata| {
+            metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.strong_count() > 0)
+        })
     }
 }
 
@@ -571,12 +603,19 @@ impl ToolRegistry {
     pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
         let provided = self.provided_definitions();
         if provided.is_empty() {
-            return self.catalog().metadata();
+            let metadata = self.catalog().metadata();
+            if !self.held.catalog.read(|held| {
+                held.as_ref()
+                    .is_some_and(|held| Arc::ptr_eq(held, &metadata))
+            }) {
+                self.held.catalog.set(Some(Arc::clone(&metadata)));
+            }
+            return metadata;
         }
         let definitions = self.code_mode_definitions_with(provided);
         static LIVE: std::sync::LazyLock<Atom<Vec<std::sync::Weak<NestedMetadata>>>> =
             std::sync::LazyLock::new(Atom::default);
-        let cached = self.nested_metadata.read(|cached| {
+        let cached = self.held.nested.read(|cached| {
             cached
                 .as_ref()
                 .filter(|cached| cached.offers(&definitions))
@@ -610,8 +649,20 @@ impl ToolRegistry {
             }
         };
         let metadata = Arc::clone(&entry.metadata);
-        self.nested_metadata.set(Some(entry));
+        self.held.nested.set(Some(entry));
         metadata
+    }
+
+    pub(super) fn held_metadata(&self) -> Arc<HeldMetadata> {
+        Arc::clone(&self.held)
+    }
+
+    pub(super) fn holds_nested_metadata(&self) -> bool {
+        self.held.holds()
+            || self
+                .catalog
+                .get()
+                .is_some_and(|catalog| catalog.holds_metadata())
     }
 
     pub(super) fn from_ordered(ordered: Vec<Arc<dyn Tool>>) -> Self {
@@ -635,7 +686,7 @@ impl ToolRegistry {
             hand_authorizer: None,
             nested_gate: Arc::default(),
             excluded_code_tools: HashSet::new(),
-            nested_metadata: Arc::default(),
+            held: Arc::default(),
             catalog: OnceLock::new(),
         }
     }

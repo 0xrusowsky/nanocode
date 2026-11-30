@@ -54,10 +54,11 @@ pub enum CellCallsMutation {
     ImageNotInflated,
     FinishedKeepsCell,
     TurnKeepsCatalog,
+    TurnKeepsMetadata,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -69,6 +70,7 @@ impl CellCallsMutation {
         Self::ImageNotInflated,
         Self::FinishedKeepsCell,
         Self::TurnKeepsCatalog,
+        Self::TurnKeepsMetadata,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -90,6 +92,7 @@ impl CellCallsMutation {
             Self::ImageNotInflated => "image_not_inflated",
             Self::FinishedKeepsCell => "finished_keeps_cell",
             Self::TurnKeepsCatalog => "turn_keeps_catalog",
+            Self::TurnKeepsMetadata => "turn_keeps_metadata",
         }
     }
 
@@ -539,6 +542,66 @@ fn idle_catalog(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result
     Ok(())
 }
 
+struct Uncalled;
+
+impl nanocode_tool_runtime::FunctionHandler for Uncalled {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        _input: Value,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<Value, String>> {
+        panic!("the idle registry check's cell calls no tool, yet it called {name}")
+    }
+}
+
+fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+    nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::TurnKeepsMetadata {
+        nanocode_tool_runtime::sim::Mutation::TurnKeepsMetadata
+    } else {
+        nanocode_tool_runtime::sim::Mutation::None
+    });
+    let mut rng = Rng::derive(seed, "cell_calls_idle_registry");
+    let session = format!("cell-idle-registry-{seed}");
+    let mut builder = Tools::builder().without_defaults();
+    for tool in 0..rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end) {
+        let properties = (0..rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end))
+            .map(|field| (format!("f{field}"), json!({ "type": "string" })))
+            .collect::<serde_json::Map<_, _>>();
+        builder = builder.tool(nanocode_tool_runtime::FunctionTool::new(
+            format!("seed{seed}_registry_t{tool}"),
+            format!("Tool {tool}"),
+            json!({ "type": "object", "properties": properties }),
+            Arc::new(Uncalled),
+        ));
+    }
+    let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
+    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let mut spawned = Vec::new();
+    let exec = runtime.execute_code_owned(
+        "text('idle')",
+        cell_context(&session, &format!("{session}-exec")),
+    );
+    let mut exec = std::pin::pin!(exec);
+    let execution = spin(&mut exec, &mut spawned, clock)
+        .ok_or_else(|| "idle_registry: the exec never finished".to_owned())?
+        .map_err(|error| format!("idle_registry: the exec failed: {error}"))?;
+    if !execution.success {
+        return Err("idle_registry: the exec did not succeed".to_owned());
+    }
+    if !runtime.holds_nested_metadata() {
+        return Err("idle_registry: the turn's registry built no nested tool metadata".to_owned());
+    }
+    runtime.control().begin_turn();
+    if runtime.holds_nested_metadata() {
+        return Err(
+            "registry_metadata: an idle session's registry keeps its nested tool metadata after the next turn began"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn nested_call(start: u64, ticks: u64) -> NestedToolCall {
     NestedToolCall {
         call_id: String::new(),
@@ -686,6 +749,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || idle_catalog(seed, mutation, &clock))
     };
+    let registry = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || idle_registry(seed, mutation, &clock))
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -695,6 +762,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| observed)
         .and_then(|()| overlapped)
         .and_then(|()| idle)
+        .and_then(|()| registry)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| {
             host.start_cell(

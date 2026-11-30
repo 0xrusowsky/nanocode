@@ -110,6 +110,15 @@ impl ToolRuntime {
         }
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds_nested_metadata(&self) -> bool {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime.holds_nested_metadata(),
+            Runtime::Host(_) => false,
+        }
+    }
+
     #[must_use]
     pub fn control(&self) -> ToolRuntimeControl {
         ToolRuntimeControl {
@@ -591,6 +600,7 @@ struct NativeToolRuntimeControl {
     current_turn: Arc<AtomicU64>,
     executors: Option<CodeModeExecutors>,
     sessions: Arc<Atom<HashSet<Arc<str>>>>,
+    metadata: Arc<super::registry::HeldMetadata>,
 }
 
 struct IgnoreUpdates;
@@ -858,7 +868,14 @@ impl NativeToolRuntime {
             current_turn: Arc::clone(&self.current_turn),
             executors: self.executors.clone(),
             sessions: Arc::clone(&self.sessions),
+            metadata: self.registry.held_metadata(),
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds_nested_metadata(&self) -> bool {
+        self.registry.holds_nested_metadata()
     }
 
     #[must_use]
@@ -1286,6 +1303,9 @@ impl NativeToolRuntimeControl {
                 Some(turn.saturating_add(1))
             });
         self.code_mode.begin_turn();
+        if !crate::sim::mutated(crate::sim::Mutation::TurnKeepsMetadata) {
+            self.metadata.release();
+        }
         for (session, host) in self.remote() {
             host.begin_turn(&session);
         }
