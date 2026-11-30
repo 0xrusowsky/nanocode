@@ -51,7 +51,9 @@ pub(super) fn exec(
             _ => None,
         };
         let resume = match (&args.resume, args.continue_last) {
-            (Some(id), _) if !id.is_empty() => Some(id.clone()),
+            (Some(wanted), _) if !wanted.is_empty() => {
+                Some(resumed_session(&host, wanted).boxed().await?)
+            }
             (_, true) => Some(latest_session(&host).boxed().await?),
             _ => None,
         };

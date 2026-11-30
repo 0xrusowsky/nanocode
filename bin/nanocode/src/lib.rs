@@ -532,6 +532,57 @@ async fn latest_session(host: &Host) -> Result<String> {
         .ok_or_else(|| "no saved session for this workspace".into())
 }
 
+async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
+    let store = host
+        .config
+        .store
+        .as_ref()
+        .ok_or("--resume requires durability; remove --ephemeral")?;
+    if store.resumable(wanted).await?.is_some() {
+        return Ok(wanted.to_owned());
+    }
+    let name = wanted.trim().to_lowercase();
+    let named = store
+        .list_page(
+            Some(host.config.workspace.as_path()),
+            usize::MAX,
+            |record| {
+                sessions::user_facing(record.lineage.origin)
+                    && record
+                        .title
+                        .as_deref()
+                        .is_some_and(|title| title.trim().to_lowercase() == name)
+            },
+        )
+        .await?;
+    match named.as_slice() {
+        [session] => Ok(session.record.session_id.clone()),
+        [] => Err(format!(
+            "no session in this workspace has the id or name {wanted:?}; `nc sessions --all` lists every workspace's sessions"
+        )
+        .into()),
+        named => {
+            let candidates: Vec<String> = named
+                .iter()
+                .map(|session| {
+                    format!(
+                        "{}  {:>8}  {}",
+                        session.record.session_id,
+                        sessions::age(session.record.updated_at_ms),
+                        sessions::title(session)
+                    )
+                })
+                .collect();
+            Err(format!(
+                "{} sessions in this workspace are named {wanted:?}; resume one by id:\n{}",
+                named.len(),
+                candidates.join("\n")
+            )
+            .into())
+        }
+    }
+}
+
 async fn exec(args: Box<SessionArgs>, clients: ModelClients) -> Result<()> {
     exec::exec(args, clients).await
 }

@@ -395,10 +395,10 @@ const SESSION: Group = Group::new(&[
         .short('C')
         .long("cd")
         .help("Workspace directory (defaults to the current directory)"),
-    Argument::optional_value("resume", "SESSION_ID", Parser::Text)
+    Argument::optional_value("resume", "SESSION", Parser::Text)
         .short('r')
         .long("resume")
-        .help("Resume a saved session; without an id, pick one interactively"),
+        .help("Resume a saved session by id or name; without one, pick one interactively"),
     Argument::value("reload_state", "RELOAD_STATE", Parser::Path)
         .long("reload-state")
         .hidden(),
@@ -845,10 +845,11 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             .groups(&[SESSION, ATTEMPTS, ESCALATION, EXEC_OUTPUT, GATEWAY, GOOGLE, REMOTE]),
         arguments::Command::new("models").about("List models per harness with thinking levels and speed tiers"),
         arguments::Command::new("resume")
-            .about("Resume a saved session; without an id, pick one interactively")
+            .about("Resume a saved session by id or name; without one, pick one interactively")
             .groups(&[Group::named(
                 "Resume",
-                &[Argument::positional("id", "ID", Parser::Text).help("Session id to resume")],
+                &[Argument::positional("id", "SESSION", Parser::Text)
+                    .help("Session id or name to resume")],
             )]),
         #[cfg(unix)]
         CUA,

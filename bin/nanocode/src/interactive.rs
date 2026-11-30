@@ -53,17 +53,22 @@ pub(super) fn interactive(
                 return Err(error);
             }
         };
-        let (resume, pick_session) = match args.resume.as_deref() {
-            Some("") => (None, true),
-            Some(id) => (Some(id.to_owned()), false),
-            None if args.continue_last => match latest_session(&prepared.host).await {
-                Ok(id) => (Some(id), false),
-                Err(error) => {
-                    drop(terminal);
-                    return Err(error);
-                }
-            },
-            None => (None, false),
+        let resolved = match args.resume.as_deref() {
+            Some("") => Ok((None, true)),
+            Some(wanted) => resumed_session(&prepared.host, wanted)
+                .await
+                .map(|id| (Some(id), false)),
+            None if args.continue_last => latest_session(&prepared.host)
+                .await
+                .map(|id| (Some(id), false)),
+            None => Ok((None, false)),
+        };
+        let (resume, pick_session) = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(terminal);
+                return Err(error);
+            }
         };
         if (resume.is_some() || pick_session) && prepared.host.config.store.is_none() {
             drop(terminal);
