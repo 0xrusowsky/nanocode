@@ -258,21 +258,20 @@ impl ChatGateway {
         }
     }
 
-    fn affinity(&self, request: &str) -> Option<GatewayHeader> {
+    fn affinity(&self, body: &Value) -> Option<GatewayHeader> {
         let name = match self.provider {
             Provider::WorkersAi => SESSION_AFFINITY,
             Provider::OpenCodeGo => OPENCODE_SESSION,
             Provider::OpenRouter => return None,
         };
-        let body: Value = serde_json::from_str(request).ok()?;
         let key = body.get("prompt_cache_key").and_then(Value::as_str)?;
         (!key.is_empty() && nanocode_http::types::HeaderValue::from_str(key).is_ok())
             .then(|| GatewayHeader::plain(name, key))
     }
 
-    fn prepare(&self, request: &str) -> Result<(String, ChatStream, bool), ResponsesError> {
+    fn prepare(&self, request: &str) -> Result<Prepared, ResponsesError> {
         let body: Value = serde_json::from_str(request).map_err(ResponsesError::EncodeRequest)?;
-
+        let affinity = self.affinity(&body);
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -280,6 +279,7 @@ impl ChatGateway {
             .filter(|model| self.serves_model(*model))
             .ok_or_else(|| reject("unsupported_model", self.served_models()))?;
         let translation = translate(&body, model)?;
+        drop(body);
         let mut chat = translation.chat;
         chat.insert(
             "model".to_owned(),
@@ -293,7 +293,12 @@ impl ChatGateway {
         }
         let mut stream = ChatStream::new(model, translation.registry, translation.tool_choice);
         stream.stall_timeout = self.stall_timeout;
-        Ok((Value::Object(chat).to_string(), stream, translation.compact))
+        Ok(Prepared {
+            body: Value::Object(chat).to_string(),
+            stream,
+            compact: translation.compact,
+            affinity,
+        })
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -304,8 +309,12 @@ impl ChatGateway {
         auth: &OpenAiAuthSnapshot,
         request: &str,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-        let affinity = self.affinity(request);
-        let (body, mut stream, compact) = self.prepare(request)?;
+        let Prepared {
+            body,
+            mut stream,
+            compact,
+            affinity,
+        } = self.prepare(request)?;
         let endpoint = format!("{}/chat/completions", api_base_url.trim_end_matches('/'));
         let mut pending = client.post(endpoint);
         if let Some(affinity) = &affinity {
@@ -336,7 +345,11 @@ impl ChatGateway {
                     .and_then(|body| body["error"]["message"].as_str().map(str::to_owned)),
                 false => None,
             };
-            return Err(provider_rejected(status.as_u16(), &headers, said.as_deref()));
+            return Err(provider_rejected(
+                status.as_u16(),
+                &headers,
+                said.as_deref(),
+            ));
         }
         if compact {
             let completion: Value = stall(self.stall_timeout, response.json())
@@ -359,8 +372,12 @@ impl ChatGateway {
         thread_id: &str,
         request: &str,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-        let affinity = self.affinity(request);
-        let (body, mut stream, compact) = self.prepare(request)?;
+        let Prepared {
+            body,
+            mut stream,
+            compact,
+            affinity,
+        } = self.prepare(request)?;
         let endpoint = format!("{}/chat/completions", api_base_url.trim_end_matches('/'));
         let response = stall(
             self.stall_timeout,
@@ -438,6 +455,13 @@ impl ChatGateway {
             }
         }
     }
+}
+
+struct Prepared {
+    body: String,
+    stream: ChatStream,
+    compact: bool,
+    affinity: Option<GatewayHeader>,
 }
 
 fn prepare_compaction(chat: &mut Map<String, Value>) {
