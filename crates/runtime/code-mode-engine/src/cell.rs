@@ -85,7 +85,7 @@ impl RuntimeEvent {
     }
 }
 
-static PER_CELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code-mode.snap"));
+static PER_CELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code-mode.snap.deflate"));
 
 const PRELUDE_SCRIPT: &str = "nanocode:prelude";
 
@@ -147,7 +147,7 @@ fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
         return Ok(snapshot.clone());
     }
     let builder = crate::setup::per_cell().map_err(bootstrap_error)?;
-    let snapshot = match Snapshot::from_static(builder.clone(), PER_CELL_IMAGE) {
+    let snapshot = match embedded(builder.clone()) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             nanocode_trace::warn!(%error, "the build-time Code Mode snapshot did not load; building it");
@@ -155,6 +155,26 @@ fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
         }
     };
     Ok(SHARED.get_or_init(|| snapshot).clone())
+}
+
+fn per_cell_image() -> Result<&'static [u8], String> {
+    static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
+    if crate::sim::mutated(crate::sim::Mutation::ImageNotInflated) {
+        return Ok(PER_CELL_IMAGE);
+    }
+    if let Some(image) = IMAGE.get() {
+        return Ok(image);
+    }
+    let image = crate::image::unpack(PER_CELL_IMAGE)?;
+    Ok(IMAGE.get_or_init(|| image.into_boxed_slice()))
+}
+
+fn embedded(builder: Builder) -> Result<Snapshot, String> {
+    Snapshot::from_static(builder, per_cell_image()?).map_err(|error| error.to_string())
+}
+
+pub fn embedded_snapshot_loads() -> Result<(), String> {
+    embedded(crate::setup::per_cell()?).map(drop)
 }
 
 fn bootstrap_error(message: String) -> Unprepared {

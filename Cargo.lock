@@ -609,6 +609,7 @@ name = "nanocode-code-mode-engine"
 version = "0.7.0"
 dependencies = [
  "djs-embed",
+ "nanocode-compression",
  "nanocode-digest",
  "nanocode-executor",
  "nanocode-platform",

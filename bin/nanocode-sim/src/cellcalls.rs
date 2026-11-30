@@ -15,7 +15,10 @@ use nanocode_code_mode::{
     embedded::{HostFuture, NestedToolCall, OwnedToolContext},
     sim::{Mutation as CodeModeMutation, mutate as mutate_code_mode, nested_overlap},
 };
-use nanocode_code_mode_engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent};
+use nanocode_code_mode_engine::{
+    CellTools, EmbeddedHost, Interrupt, RuntimeEvent, embedded_snapshot_loads,
+    sim::{Mutation as EngineMutation, mutate as mutate_engine},
+};
 use nanocode_sync::watch;
 use nanocode_tool_runtime::{SessionEnvironment, Tools, runtime::ToolRuntime};
 use serde_json::{Value, json};
@@ -45,10 +48,11 @@ pub enum CellCallsMutation {
     ObserverSaveHeld,
     NestedEndsFirst,
     NestedStartsFirst,
+    ImageNotInflated,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -57,6 +61,7 @@ impl CellCallsMutation {
         Self::ObserverSaveHeld,
         Self::NestedEndsFirst,
         Self::NestedStartsFirst,
+        Self::ImageNotInflated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -75,6 +80,7 @@ impl CellCallsMutation {
             Self::ObserverSaveHeld => "observer_save_held",
             Self::NestedEndsFirst => "nested_ends_first",
             Self::NestedStartsFirst => "nested_starts_first",
+            Self::ImageNotInflated => "image_not_inflated",
         }
     }
 
@@ -527,6 +533,13 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     );
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "t", "tool_name": "t" })])
         .expect("the cell tool encodes");
+    mutate_engine(if mutation == CellCallsMutation::ImageNotInflated {
+        EngineMutation::ImageNotInflated
+    } else {
+        EngineMutation::None
+    });
+    let embedded = embedded_snapshot_loads()
+        .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
     let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));
     let observed = {
         let clock = Clock::new();
@@ -537,7 +550,8 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
 
-    let wrong = admitted
+    let wrong = embedded
+        .and_then(|()| admitted)
         .and_then(|()| observed)
         .and_then(|()| overlapped)
         .and_then(|()| root_recovery(seed, mutation))
