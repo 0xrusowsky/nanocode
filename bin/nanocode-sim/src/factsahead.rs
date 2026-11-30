@@ -30,6 +30,8 @@ const REOPEN_PPM: u64 = 250_000;
 const FAULT_PPM: u64 = 250_000;
 const LANDED_PPM: u64 = 500_000;
 const REPEAT_PPM: u64 = 300_000;
+const OWNED_PPM: u64 = 500_000;
+const OWNED_BYTES: usize = 1 << 10;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const CHAR_BITS: u32 = 6;
 
@@ -142,6 +144,12 @@ impl World<'_> {
             }
         })?;
         self.phase.faults.disarm();
+        let unpointed = nanocode_turnlog::sim::segment_rows_unpointed();
+        if unpointed > 0 {
+            return Err(format!(
+                "a fact segment starts {unpointed} rows below its head that hold no body, which every read of its facts scans"
+            ));
+        }
         let rewritten = nanocode_turnlog::sim::bodies_rewritten();
         if rewritten > 0 {
             return Err(format!(
@@ -167,7 +175,18 @@ impl World<'_> {
         let digest = Digest::of(json.get().as_bytes());
         self.blobs.insert(digest, json.clone());
         self.stats.blobs += 1;
+        let owned = (self.phase.always_fault || self.phase.rng.chance(OWNED_PPM)).then(|| {
+            let key = format!("{OWNER_STATE}\n{}", self.owners.len());
+            let value = format!("\"{}\"", text(self.phase.rng, OWNED_BYTES));
+            self.owners.insert(key.clone(), value.clone());
+            Record::Stored { key, value }
+        });
         self.commit(move |writing| {
+            if let Some(owned) = owned {
+                writing
+                    .push(owned)
+                    .map_err(|error| format!("store an owner value: {error}"))?;
+            }
             writing
                 .put_blob(&digest, &json)
                 .map_err(|error| format!("put a blob: {error}"))?;
@@ -261,6 +280,12 @@ impl World<'_> {
     fn reopen(&mut self) -> Result<(), String> {
         self.stats.reopens += 1;
         self.log = open(self.phase.faults, self.rows)?;
+        let unpointed = nanocode_turnlog::sim::segment_rows_unpointed();
+        if unpointed > 0 {
+            return Err(format!(
+                "a reopened fact segment starts {unpointed} rows below its head that hold no body"
+            ));
+        }
         self.check()
     }
 

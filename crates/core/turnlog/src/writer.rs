@@ -6638,12 +6638,14 @@ impl Writing {
             return Err(error);
         }
         let writer = &mut self.writer;
-        let landed = writer.fold.land_ahead();
-        for record in &mut writer.buffer {
-            if let Record::Stored { key, .. } = record
-                && let Some(body) = landed.get(key)
-            {
-                *record = body.record(key);
+        if crate::sim::mutated(crate::sim::Mutation::AheadLandedEarly) {
+            let landed = writer.fold.land_ahead();
+            for record in &mut writer.buffer {
+                if let Record::Stored { key, .. } = record
+                    && let Some(body) = landed.get(key)
+                {
+                    *record = body.record(key);
+                }
             }
         }
         writer.tail_rows += rows.len();
@@ -6674,10 +6676,10 @@ impl Writing {
             ahead_rows,
         } = landing;
         let writer = &mut self.writer;
-        let pending = writer.fold.land_ahead();
+        let landed = writer.fold.land_ahead();
         assert!(
-            pending.is_empty(),
-            "a commit's blobs land ahead of it, before it is sent"
+            landed.is_empty() || !crate::sim::mutated(crate::sim::Mutation::AheadLandedEarly),
+            "blobs landed early leave nothing to land with their commit"
         );
         writer.tail_row = match (extended, &snapshot) {
             (Some(merged), _) => Some(TailRow { bytes: merged, seq }),

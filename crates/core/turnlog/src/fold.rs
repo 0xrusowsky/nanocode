@@ -955,6 +955,9 @@ impl Fold {
             }
             self.take(record, Some(seq))
         })?;
+        if self.fact_row == seq {
+            self.fact_row = self.ahead_floor(seq);
+        }
         self.seq = seq;
         Ok(())
     }
@@ -3813,12 +3816,44 @@ impl Fold {
                 self.bodies.remove(&key);
             }
         }
-        self.fact_row = self
+        self.fact_row = self.ahead_floor(row);
+        self.folded_through = self.next_fact() - 1;
+    }
+
+    fn ahead_floor(&self, head: u64) -> u64 {
+        let floor = if crate::sim::mutated(crate::sim::Mutation::AheadLandedEarly) {
+            self.bodies
+                .values()
+                .map(|body| body.row)
+                .fold(head, u64::min)
+        } else {
+            let starts = self
+                .bodies
+                .values()
+                .map(|body| (body.row + body.rows, body.row))
+                .collect::<BTreeMap<_, _>>();
+            let mut floor = head;
+            for _ in 0..starts.len() {
+                let Some(start) = starts.get(&floor) else {
+                    break;
+                };
+                floor = *start;
+            }
+            floor
+        };
+        assert!(floor <= head, "a fact segment starts at or below its head");
+        let pointed = self
             .bodies
             .values()
-            .map(|body| body.row)
-            .fold(row, u64::min);
-        self.folded_through = self.next_fact() - 1;
+            .filter(|body| body.row >= floor && body.row < head)
+            .map(|body| body.rows.min(head - body.row))
+            .sum::<u64>();
+        assert!(
+            pointed <= head - floor,
+            "bodies below a head do not overlap"
+        );
+        crate::sim::unpointed_rows(head - floor - pointed);
+        floor
     }
 
     fn blob_keys(&self, sealed: impl Fn(u64) -> bool) -> Vec<String> {
@@ -5778,7 +5813,6 @@ impl Fold {
                     return Err(invalid(format!("blob {key} points at no rows")));
                 }
                 self.stored.remove(key);
-                self.fact_row = self.fact_row.min(*row);
                 self.bodies.insert(
                     key.clone(),
                     Body {

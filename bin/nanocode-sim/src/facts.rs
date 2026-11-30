@@ -70,10 +70,11 @@ pub enum FactsMutation {
     AheadLinked,
     AheadAdmitted,
     AheadRewritten,
+    AheadLandedEarly,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -88,6 +89,7 @@ impl FactsMutation {
         Self::AheadLinked,
         Self::AheadAdmitted,
         Self::AheadRewritten,
+        Self::AheadLandedEarly,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -107,6 +109,7 @@ impl FactsMutation {
             Self::AheadLinked => "ahead_linked",
             Self::AheadAdmitted => "ahead_admitted",
             Self::AheadRewritten => "ahead_rewritten",
+            Self::AheadLandedEarly => "ahead_landed_early",
         }
     }
 
@@ -416,6 +419,7 @@ impl World {
         let forced = mutated(FactsMutation::AheadInline)
             || mutated(FactsMutation::AheadUnskipped)
             || mutated(FactsMutation::AheadRewritten)
+            || mutated(FactsMutation::AheadLandedEarly)
             || huge.is_some();
         let released = forced || drawn.chance(AHEAD_PPM);
         let big = released
@@ -931,7 +935,8 @@ fn run(seed: u64, verbose: bool) -> Result<u64, String> {
             faults: &world.ahead.faults,
             big: world.ahead.big,
             forced: crate::factsahead::forced(),
-            always_fault: mutated(FactsMutation::AheadUnskipped),
+            always_fault: mutated(FactsMutation::AheadUnskipped)
+                || mutated(FactsMutation::AheadLandedEarly),
             always_repeat: mutated(FactsMutation::AheadRewritten),
         })?;
         world.stats.big += ahead.big;
@@ -981,6 +986,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::AheadRewritten => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadRewritten);
+        }
+        FactsMutation::AheadLandedEarly => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadLandedEarly);
         }
         _ => {}
     }

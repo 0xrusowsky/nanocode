@@ -787,6 +787,7 @@ default_table='
 1 canary_facts_ahead_linked canary:8 --scenario facts --mutation ahead_linked
 1 canary_facts_ahead_admitted canary:8 --scenario facts --mutation ahead_admitted
 1 canary_facts_ahead_rewritten canary:8 --scenario facts --mutation ahead_rewritten
+1 canary_facts_ahead_landed_early canary:8 --scenario facts --mutation ahead_landed_early
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent

@@ -97,6 +97,7 @@ pub enum Mutation {
     AheadAdmitted,
     ExtendsPastNext,
     AheadRewritten,
+    AheadLandedEarly,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -115,6 +116,7 @@ thread_local! {
     static APPENDED_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static APPENDS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BODIES_REWRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ROWS_UNPOINTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -337,6 +339,17 @@ pub(crate) fn appended_ahead() {
 #[must_use]
 pub fn bodies_rewritten() -> u64 {
     BODIES_REWRITTEN.replace(0)
+}
+
+#[must_use]
+pub fn segment_rows_unpointed() -> u64 {
+    ROWS_UNPOINTED.replace(0)
+}
+
+pub(crate) fn unpointed_rows(rows: u64) {
+    let before = ROWS_UNPOINTED.get();
+    ROWS_UNPOINTED.set(before + rows);
+    assert!(ROWS_UNPOINTED.get() >= before, "unpointed rows add up");
 }
 
 pub(crate) fn body_rewritten() {
