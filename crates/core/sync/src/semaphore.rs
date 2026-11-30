@@ -166,7 +166,7 @@ impl Semaphore {
         self.drain();
     }
 
-    fn try_take(&self, permits: usize) -> Result<(), TryAcquireError> {
+    pub(crate) fn try_take(&self, permits: usize) -> Result<(), TryAcquireError> {
         let mut current = self.word.load(Ordering::Acquire);
         loop {
             if current & CLOSED != 0 {

@@ -2,15 +2,16 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 mod armed;
 #[cfg(not(target_family = "wasm"))]
+mod backoff;
+#[cfg(not(target_family = "wasm"))]
 mod blocking;
 pub mod broadcast;
+mod budget;
 pub mod future;
 mod hasher;
 mod in_order;
 #[cfg(not(target_family = "wasm"))]
 mod lanes;
-#[cfg(not(target_family = "wasm"))]
-mod backoff;
 mod map;
 pub mod mpsc;
 mod notify;
@@ -43,13 +44,14 @@ mod weighed;
 
 pub use armed::Armed;
 #[cfg(not(target_family = "wasm"))]
+pub use backoff::{Backoff, retry};
+#[cfg(not(target_family = "wasm"))]
 pub use blocking::block_on;
+pub use budget::{Budget, Reservation, TooLarge};
 pub use future::FutureExt;
 pub use in_order::{InOrder, join_in_order, try_join_in_order};
 #[cfg(not(target_family = "wasm"))]
 pub use lanes::{Bounds, Lanes, together};
-#[cfg(not(target_family = "wasm"))]
-pub use backoff::{Backoff, retry};
 pub use map::AtomMap;
 #[cfg(not(target_family = "wasm"))]
 pub use map::{Kept, Throttle};
