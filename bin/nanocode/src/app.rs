@@ -2240,6 +2240,7 @@ impl App {
             }
             KeyCode::Char('z') if control => self.suspend(),
             KeyCode::Char('z') if alt => self.restore_draft(),
+            KeyCode::Esc if self.composer.clear_selection() => {}
             KeyCode::Esc if self.panes.side_active() => self.side_escape(),
             KeyCode::Esc if self.active_transcript().expanded() => self.close_full_detail(),
             KeyCode::Esc => self.escape(busy),

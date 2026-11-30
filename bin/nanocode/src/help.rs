@@ -43,11 +43,11 @@ pub const SECTIONS: [Section; 8] = [
                 "cycle the model's reasoning effort through its levels",
             ),
             key("ctrl+s · /thinking", "thinking dial"),
-            key("ctrl+l", "redraw the screen"),
             key(
                 "cmd+r",
                 "saved sessions (/resume); send or clear the draft first",
             ),
+            key("ctrl+l", "redraw the screen"),
             key("F1 · /keys", "this help; /help browses every command"),
         ],
     },
@@ -71,24 +71,28 @@ pub const SECTIONS: [Section; 8] = [
             key("shift+enter · alt+enter · ctrl+j", "insert a newline"),
             key(
                 "\\ then enter",
-                "replace the backslash with a newline; works in every terminal",
+                "replace the backslash with a newline, in every terminal",
             ),
             key(
                 "↑ / ↓",
-                "move between lines; at the first or last line, go to the start or end of the draft, then browse earlier prompts",
+                "move between lines; on the first or last, go to the draft's start or end, then browse earlier prompts",
             ),
             key("ctrl+n", "show the next prompt in the history"),
-            key("@path", "fuzzy file finder (tab or enter inserts)"),
             key(
-                "/command",
-                "commands: ↑ / ↓ selects, tab completes, enter runs",
+                "@",
+                "choose a file or folder; tab opens a folder, enter includes it",
             ),
+            key("/", "browse commands; tab completes, enter runs"),
+            key("$", "choose a skill"),
             key("!command", "run a shell command locally"),
             key("ctrl+v", "attach an image from the clipboard"),
             key("ctrl+r", "recent prompts"),
             key("ctrl+g", "edit the prompt in $EDITOR"),
-            key("esc esc", "clear the draft while idle"),
-            key("alt+z", "restore the cleared draft"),
+            key(
+                "esc esc",
+                "clear the draft while idle (the footer shows esc again to clear)",
+            ),
+            key("alt+z", "restore the draft ctrl+c or esc esc cleared"),
             key(
                 "esc esc on empty prompt",
                 "rewind: fork the session before an earlier prompt and edit it",
@@ -99,38 +103,33 @@ pub const SECTIONS: [Section; 8] = [
         title: "Move the cursor",
         bindings: &[
             key("← / → · ctrl+b / ctrl+f", "one character"),
+            key("alt+← / → · ctrl+← / → · alt+b / f", "one word"),
             key(
-                "alt+← / alt+→ · ctrl+← / ctrl+→ · alt+b / alt+f",
-                "one word",
-            ),
-            key(
-                "home / end · ctrl+a / ctrl+e · cmd+← / cmd+→",
+                "home / end · ctrl+a / ctrl+e · cmd+← / →",
                 "start or end of the line",
             ),
             key(
                 "alt+↑ / alt+↓",
-                "previous or next paragraph; a blank line separates paragraphs",
+                "previous or next paragraph (a blank line separates them)",
             ),
             key(
-                "ctrl+home / ctrl+end · cmd+↑ / cmd+↓",
+                "ctrl+home / ctrl+end · cmd+↑ / ↓",
                 "start or end of the draft",
             ),
-            key(
-                "pgup / pgdn",
-                "move through a long draft one page at a time",
-            ),
+            key("pgup / pgdn", "a page through a draft taller than its box"),
         ],
     },
     Section {
         title: "Select and undo",
         bindings: &[
             key(
-                "shift with a movement key",
-                "select text, such as shift+← or shift+alt+→; typing replaces the selection",
+                "shift+movement",
+                "select, such as shift+← or shift+alt+→; typing replaces the selection",
             ),
             key("cmd+a", "select the whole draft"),
             key("cmd+c", "copy the selection"),
             key("cmd+x", "cut the selection"),
+            key("esc", "drop the selection"),
             key("cmd+z · ctrl+_", "undo"),
             key("cmd+shift+z", "redo"),
         ],
@@ -138,43 +137,50 @@ pub const SECTIONS: [Section; 8] = [
     Section {
         title: "Delete text",
         bindings: &[
-            key(
-                "backspace · ctrl+h",
-                "delete the character before the cursor",
-            ),
-            key("delete · ctrl+d", "delete the character after the cursor"),
+            key("backspace · ctrl+h", "the character before the cursor"),
+            key("delete · ctrl+d", "the character after the cursor"),
             key(
                 "alt+backspace · ctrl+backspace",
-                "delete the word before the cursor",
+                "the word before the cursor",
             ),
-            key("ctrl+w", "delete back to the previous space"),
+            key("ctrl+w", "back to the previous space"),
             key(
                 "alt+d · alt+delete · ctrl+delete",
-                "delete the word after the cursor",
+                "the word after the cursor",
             ),
             key(
                 "ctrl+u · cmd+backspace",
-                "delete to the start of the line; at its start, join it to the line above",
+                "to the start of the line; at its start, join it to the line above",
             ),
-            key("ctrl+k · cmd+delete", "delete to the end of the line"),
-            key(
-                "ctrl+y",
-                "paste the text last deleted with ctrl+w, ctrl+u or ctrl+k",
-            ),
+            key("ctrl+k · cmd+delete", "to the end of the line"),
+            key("ctrl+y", "paste what ctrl+w, ctrl+u or ctrl+k last deleted"),
         ],
     },
     Section {
         title: "Menus",
         bindings: &[
-            key("↑ / ↓", "move"),
+            key("↑ · ctrl+k · ctrl+p", "move up"),
+            key("↓ · ctrl+j · ctrl+n", "move down"),
+            key(
+                "pgup / pgdn · home / end",
+                "move a page, or to the first or last item",
+            ),
             key("enter", "choose the highlighted item"),
-            key("typing", "filter a list that shows type to filter"),
+            key("typing", "filter a list that shows a filter"),
+            key(
+                "tab · shift+tab",
+                "next or previous group, such as the provider in /model",
+            ),
             key("esc · ctrl+c", "close the list"),
         ],
     },
     Section {
         title: "Agents and panes",
         bindings: &[
+            key(
+                "ctrl+x · ↓ on empty prompt",
+                "agent list: switch between the main thread and subagents",
+            ),
             key(
                 "f2",
                 "focus the next subagent; past the last returns to the main thread",
@@ -213,13 +219,10 @@ pub const SECTIONS: [Section; 8] = [
     Section {
         title: "Transcript",
         bindings: &[
+            key("pgup / pgdn · wheel", "scroll the transcript"),
             key(
-                "pgup / pgdn · wheel",
-                "scroll the transcript; pgup / pgdn move through a draft taller than its box instead",
-            ),
-            key(
-                "ctrl+home / ctrl+end",
-                "transcript top / follow when the draft is empty",
+                "ctrl+home / ctrl+end on empty prompt",
+                "transcript top / follow",
             ),
             key(
                 "drag",
