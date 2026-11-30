@@ -251,7 +251,7 @@ pub enum Phase {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Section {
     pub(crate) row: u64,
     pub(crate) rows: u64,
@@ -264,6 +264,27 @@ pub(crate) struct Entry {
     pub(crate) legacy: bool,
     pub(crate) sections: Vec<Section>,
     pub(crate) written: u64,
+    pub(crate) run: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Indexed {
+    Entry(Entry),
+    Gone { base: bool },
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IndexRun {
+    pub(crate) entries: u64,
+    pub(crate) chunks: BTreeMap<String, Page>,
+    pub(crate) pages: BTreeMap<String, Page>,
+}
+
+enum Resolution {
+    Cold,
+    Indexed(Entry),
+    Absent,
+    Base,
 }
 
 impl Owner {
@@ -696,6 +717,9 @@ pub struct Fold {
     uncached: BTreeMap<String, u64>,
     warmed: Vec<String>,
     blob_seqs: Vec<u64>,
+    runs: BTreeMap<u64, IndexRun>,
+    run_entries: BTreeMap<u64, BTreeMap<String, Indexed>>,
+    base_held: BTreeMap<String, Entry>,
     blob_pages: u32,
     blob_cold: Option<ColdBlobs>,
     unsequenced_blobs: u32,
@@ -948,6 +972,9 @@ impl Fold {
     }
 
     pub(crate) fn unlisted_interiors(&self) -> Vec<(String, Section)> {
+        if self.runs_writing() {
+            return Vec::new();
+        }
         self.cold_interiors(
             self.owners
                 .iter()
@@ -1192,18 +1219,28 @@ impl Fold {
         let owner = owner_of(record)?;
         self.unshelve_owner(owner);
         if !self.owners.contains_key(owner) {
-            let state = if matches!(self.root, Some(Page::Cold(_)))
-                || self.cold_interior(owner).is_some()
-                || self.cold_page(owner).is_some()
-            {
-                Owner::Waiting {
+            let waiting = Owner::Waiting {
+                pending: Vec::new(),
+            };
+            let fresh = Owner::Warm {
+                delta: Delta::default(),
+                entry: Entry::default(),
+            };
+            let state = match self.resolve_runs(owner) {
+                Resolution::Cold => waiting,
+                Resolution::Indexed(entry) => Owner::Cold {
+                    entry,
                     pending: Vec::new(),
-                }
-            } else {
-                Owner::Warm {
-                    delta: Delta::default(),
-                    entry: Entry::default(),
-                }
+                },
+                Resolution::Absent => fresh,
+                Resolution::Base if self.base_cold(owner) => waiting,
+                Resolution::Base => match self.base_held.remove(owner) {
+                    Some(entry) => Owner::Cold {
+                        entry,
+                        pending: Vec::new(),
+                    },
+                    None => fresh,
+                },
             };
             self.owners.insert(owner.to_owned(), state);
         }
@@ -1215,6 +1252,383 @@ impl Fold {
             }
             None => None,
         }
+    }
+
+    fn base_cold(&self, owner: &str) -> bool {
+        matches!(self.root, Some(Page::Cold(_)))
+            || self.cold_interior(owner).is_some()
+            || self.cold_page(owner).is_some()
+    }
+
+    fn resolve_runs(&self, owner: &str) -> Resolution {
+        let slots: Vec<u64> = if crate::sim::mutated(crate::sim::Mutation::IndexRunsOldestWins) {
+            self.runs.keys().copied().collect()
+        } else {
+            self.runs.keys().rev().copied().collect()
+        };
+        for slot in slots {
+            let run = &self.runs[&slot];
+            if run.chunks.values().any(|chunk| matches!(chunk, Page::Cold(_))) {
+                return Resolution::Cold;
+            }
+            let Some((_, page)) = run
+                .pages
+                .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
+                .next_back()
+            else {
+                continue;
+            };
+            match page {
+                Page::Cold(section) => {
+                    if self
+                        .filters
+                        .get(&section.row)
+                        .is_none_or(|filter| filter.binary_search(&key_hash(owner)).is_ok())
+                    {
+                        return Resolution::Cold;
+                    }
+                }
+                Page::Loaded(_) => {
+                    match self.run_entries.get(&slot).and_then(|held| held.get(owner)) {
+                        Some(Indexed::Entry(entry)) => return Resolution::Indexed(entry.clone()),
+                        Some(Indexed::Gone { .. }) => return Resolution::Absent,
+                        None => {}
+                    }
+                }
+            }
+        }
+        Resolution::Base
+    }
+
+    fn settle(&mut self, owner: &str) -> Result<(), StoreError> {
+        let resolution = self.resolve_runs(owner);
+        if matches!(resolution, Resolution::Cold)
+            || (matches!(resolution, Resolution::Base) && self.base_cold(owner))
+        {
+            return Ok(());
+        }
+        if let Some(Owner::Waiting { .. }) = self.owners.get(owner)
+            && let Some(Owner::Waiting { pending }) = self.owners.remove(owner)
+        {
+            for record in &pending {
+                self.apply(record, None)?;
+            }
+        }
+        if self.owners.contains_key(owner) {
+            return Ok(());
+        }
+        let entry = match resolution {
+            Resolution::Indexed(entry) => Some(entry),
+            Resolution::Base => self.base_held.remove(owner),
+            Resolution::Absent | Resolution::Cold => None,
+        };
+        if let Some(entry) = entry {
+            self.owners.insert(
+                owner.to_owned(),
+                Owner::Cold {
+                    entry,
+                    pending: Vec::new(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn settle_range(&mut self, first: &str, end: Option<&str>) -> Result<(), StoreError> {
+        let range = (
+            Bound::Included(first),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        let mut keys = self
+            .owners
+            .range::<str, _>(range)
+            .filter(|(_, state)| matches!(state, Owner::Waiting { .. }))
+            .map(|(owner, _)| owner.clone())
+            .collect::<BTreeSet<_>>();
+        keys.extend(self.base_held.range::<str, _>(range).map(|(owner, _)| owner.clone()));
+        for held in self.run_entries.values() {
+            keys.extend(held.range::<str, _>(range).map(|(owner, _)| owner.clone()));
+        }
+        for owner in keys {
+            self.settle(&owner)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn index_runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    #[must_use]
+    pub fn index_run_entries(&self) -> u64 {
+        self.runs.values().map(|run| run.entries).sum()
+    }
+
+    pub(crate) fn runs_writing(&self) -> bool {
+        !self.runs.is_empty()
+            || (crate::Formats::writes(crate::Layout::IndexRuns)
+                && !crate::Formats::writes(crate::Layout::Compacted))
+    }
+
+    pub(crate) const fn index_run_list(&self) -> &BTreeMap<u64, IndexRun> {
+        &self.runs
+    }
+
+    pub(crate) fn base_indexed(&self) -> bool {
+        !self.pages.is_empty() || !self.interiors.is_empty()
+    }
+
+    pub(crate) fn unindexed_entries(&self) -> Vec<(String, Entry)> {
+        self.owners
+            .iter()
+            .filter(|(_, state)| self.placed_owner(state))
+            .filter_map(|(owner, state)| match state {
+                Owner::Cold { entry, .. } | Owner::Warm { entry, .. } => {
+                    Some((owner.clone(), entry.clone()))
+                }
+                Owner::Waiting { .. } => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn run_merge(&self, fresh: u64) -> Vec<u64> {
+        if crate::sim::mutated(crate::sim::Mutation::IndexRunsUnmerged) {
+            return Vec::new();
+        }
+        let whole = crate::sim::mutated(crate::sim::Mutation::IndexRunsWhole);
+        let mut newer = fresh;
+        let mut merged = Vec::new();
+        for (slot, run) in self.runs.iter().rev() {
+            if !whole && run.entries > 2 * newer {
+                break;
+            }
+            newer += run.entries;
+            merged.push(*slot);
+        }
+        merged
+    }
+
+    pub(crate) fn merging_cold(&self, slots: &[u64]) -> (bool, Vec<(u64, String, Section)>) {
+        let chunks = slots.iter().any(|slot| {
+            self.runs[slot]
+                .chunks
+                .values()
+                .any(|chunk| matches!(chunk, Page::Cold(_)))
+        });
+        let pages = slots
+            .iter()
+            .flat_map(|slot| {
+                self.runs[slot].pages.iter().filter_map(|(first, page)| match page {
+                    Page::Cold(section) => Some((*slot, first.clone(), *section)),
+                    Page::Loaded(_) => None,
+                })
+            })
+            .collect();
+        (chunks, pages)
+    }
+
+    pub(crate) fn run_held(&self, slot: u64) -> Option<&BTreeMap<String, Indexed>> {
+        self.run_entries.get(&slot)
+    }
+
+    pub(crate) fn runs_indexed(
+        &mut self,
+        runs: BTreeMap<u64, IndexRun>,
+        merged: &[u64],
+        written: Option<(u64, BTreeMap<String, Indexed>)>,
+    ) {
+        for slot in merged {
+            self.run_entries.remove(slot);
+        }
+        self.runs = runs;
+        if let Some((slot, held)) = written {
+            for (owner, indexed) in &held {
+                if let Indexed::Entry(_) = indexed
+                    && let Some(Owner::Cold { entry, .. } | Owner::Warm { entry, .. }) =
+                        self.owners.get_mut(owner)
+                {
+                    entry.run = slot;
+                }
+            }
+            self.run_entries.insert(slot, held);
+        }
+    }
+
+    pub(crate) fn cold_run_chunks(&self) -> Vec<(u64, String, Section)> {
+        self.runs
+            .iter()
+            .flat_map(|(slot, run)| {
+                run.chunks.iter().filter_map(|(first, page)| match page {
+                    Page::Cold(section) => Some((*slot, first.clone(), *section)),
+                    Page::Loaded(_) => None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn cold_run_pages<'a>(
+        &self,
+        owners: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(u64, String, Section)> {
+        let mut cold = BTreeSet::new();
+        for owner in owners {
+            for (slot, run) in &self.runs {
+                if let Some((first, Page::Cold(section))) = run
+                    .pages
+                    .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
+                    .next_back()
+                    && self
+                        .filters
+                        .get(&section.row)
+                        .is_none_or(|filter| filter.binary_search(&key_hash(owner)).is_ok())
+                {
+                    cold.insert((*slot, first.clone(), *section));
+                }
+            }
+        }
+        cold.into_iter().collect()
+    }
+
+    pub(crate) fn cold_run_range(&self, low: &str, high: &str) -> Vec<(u64, String, Section)> {
+        let mut cold = BTreeSet::new();
+        for (slot, run) in &self.runs {
+            let below = run
+                .pages
+                .range::<str, _>((Bound::Unbounded, Bound::Included(low)))
+                .next_back();
+            let within = run
+                .pages
+                .range::<str, _>((Bound::Excluded(low), Bound::Excluded(high)));
+            for (first, page) in below.into_iter().chain(within) {
+                if let Page::Cold(section) = page {
+                    cold.insert((*slot, first.clone(), *section));
+                }
+            }
+        }
+        cold.into_iter().collect()
+    }
+
+    pub(crate) fn cold_record_run_pages(&self, records: &[Record]) -> Vec<(u64, String, Section)> {
+        if self.runs.is_empty() {
+            return Vec::new();
+        }
+        self.cold_run_pages(records.iter().filter_map(owner_of).filter(|owner| {
+            matches!(self.owners.get(*owner), None | Some(Owner::Waiting { .. }))
+        }))
+    }
+
+    pub(crate) fn all_cold_run_pages(&self) -> Vec<(u64, String, Section)> {
+        self.runs
+            .iter()
+            .flat_map(|(slot, run)| {
+                run.pages.iter().filter_map(|(first, page)| match page {
+                    Page::Cold(section) => Some((*slot, first.clone(), *section)),
+                    Page::Loaded(_) => None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn run_chunked(
+        &mut self,
+        slot: u64,
+        first: &str,
+        records: Vec<Record>,
+    ) -> Result<(), StoreError> {
+        let Some(run) = self.runs.get_mut(&slot) else {
+            return Ok(());
+        };
+        let Some(Page::Cold(section)) = run.chunks.get(first).copied() else {
+            return Ok(());
+        };
+        let end = run
+            .chunks
+            .range::<str, _>((Bound::Excluded(first), Bound::Unbounded))
+            .next()
+            .map(|(next, _)| next.clone());
+        for record in records {
+            let Record::Index {
+                first: page,
+                row,
+                rows,
+                shared: 0,
+            } = record
+            else {
+                return Err(invalid(format!(
+                    "run {slot} chunk {first} holds a record that is not an index page"
+                )));
+            };
+            if page.as_str() < first || end.as_ref().is_some_and(|end| page >= *end) {
+                return Err(invalid(format!(
+                    "run {slot} chunk {first} lists page {page} outside its range"
+                )));
+            }
+            run.pages.insert(page, Page::Cold(Section { row, rows }));
+        }
+        run.chunks.insert(first.to_owned(), Page::Loaded(section));
+        drop(end);
+        self.settle_range("", None)
+    }
+
+    pub(crate) fn run_paged(
+        &mut self,
+        slot: u64,
+        first: &str,
+        records: Vec<Record>,
+    ) -> Result<(), StoreError> {
+        let Some(run) = self.runs.get_mut(&slot) else {
+            return Ok(());
+        };
+        let Some(Page::Cold(section)) = run.pages.get(first).copied() else {
+            return Ok(());
+        };
+        let end = run
+            .pages
+            .range::<str, _>((Bound::Excluded(first), Bound::Unbounded))
+            .next()
+            .map(|(next, _)| next.clone());
+        run.pages.insert(first.to_owned(), Page::Loaded(section));
+        self.filters.remove(&section.row);
+        let held = self.run_entries.entry(slot).or_default();
+        for record in records {
+            let (owner, indexed) = match record {
+                Record::Owner {
+                    checkpoint,
+                    full,
+                    legacy,
+                    owner,
+                    sections,
+                    written,
+                } => (
+                    owner,
+                    Indexed::Entry(Entry {
+                        checkpoint,
+                        full,
+                        legacy,
+                        sections: sections
+                            .into_iter()
+                            .map(|(row, rows)| Section { row, rows })
+                            .collect(),
+                        written,
+                        run: slot,
+                    }),
+                ),
+                Record::Gone { owner, base } => (owner, Indexed::Gone { base }),
+                _ => {
+                    return Err(invalid(format!(
+                        "run {slot} page {first} holds a record that is not an owner"
+                    )));
+                }
+            };
+            if owner.as_str() < first || end.as_ref().is_some_and(|end| owner >= *end) {
+                return Err(invalid(format!(
+                    "run {slot} page {first} holds owner {owner} outside its range"
+                )));
+            }
+            held.insert(owner, indexed);
+        }
+        self.settle_range(first, end.as_deref())
     }
 
     pub(crate) fn unpaged(&self, owner: &str) -> Option<(String, Section)> {
@@ -1251,8 +1665,33 @@ impl Fold {
         let Some(Page::Cold(section)) = self.root else {
             return Ok(());
         };
+        let mut slot = None;
         for record in records {
             match record {
+                Record::Run { slot: listed, entries } => {
+                    if slot.is_some_and(|last| last >= listed) {
+                        return Err(invalid(format!(
+                            "an index root lists run {listed} after run {}",
+                            slot.unwrap_or_default()
+                        )));
+                    }
+                    slot = Some(listed);
+                    self.runs.insert(
+                        listed,
+                        IndexRun {
+                            entries,
+                            ..IndexRun::default()
+                        },
+                    );
+                }
+                Record::RunChunk { first, row, rows } => {
+                    let Some(run) = slot.and_then(|slot| self.runs.get_mut(&slot)) else {
+                        return Err(invalid(format!(
+                            "an index root lists run chunk {first} before any run"
+                        )));
+                    };
+                    run.chunks.insert(first, Page::Cold(Section { row, rows }));
+                }
                 Record::Groups { groups, chains } => {
                     self.groups = groups
                         .into_iter()
@@ -1333,6 +1772,9 @@ impl Fold {
     }
 
     pub(crate) fn unlisted(&self) -> Vec<(String, Section)> {
+        if self.runs_writing() {
+            return Vec::new();
+        }
         let mut pages = BTreeMap::new();
         for (owner, state) in &self.owners {
             if matches!(state, Owner::Warm { delta, .. } if !delta.is_empty())
@@ -1385,7 +1827,17 @@ impl Fold {
                     .map(|(row, rows)| Section { row, rows })
                     .collect(),
                 written,
+                run: 0,
             };
+            if !self.runs.is_empty() {
+                if !matches!(
+                    self.owners.get(&owner),
+                    Some(Owner::Cold { .. } | Owner::Warm { .. })
+                ) {
+                    self.base_held.insert(owner, entry);
+                }
+                continue;
+            }
             let pending = match self.owners.remove(&owner) {
                 None => Vec::new(),
                 Some(Owner::Waiting { pending }) => pending,
@@ -1396,6 +1848,9 @@ impl Fold {
                 }
             };
             self.owners.insert(owner, Owner::Cold { entry, pending });
+        }
+        if !self.runs.is_empty() {
+            return self.settle_range(first, end.as_deref());
         }
         let fresh = self
             .owners
@@ -1451,6 +1906,7 @@ impl Fold {
                         legacy: false,
                         sections: vec![section],
                         written: *bytes,
+                        run: 0,
                     },
                     pending: Vec::new(),
                 },
@@ -1772,9 +2228,66 @@ impl Fold {
                 self.owners.remove(&owner);
             }
             self.filters.insert(section.row, filter.into_boxed_slice());
+            self.base_held.retain(|owner, _| {
+                owner.as_str() < first.as_str()
+                    || self.pages.range::<str, _>((Bound::Excluded(first.as_str()), Bound::Included(owner.as_str()))).next().is_some()
+            });
             self.pages.insert(first, Page::Cold(section));
         }
+        self.evict_runs();
         self.shelve();
+    }
+
+    fn evict_runs(&mut self) {
+        let mut idle = Vec::new();
+        for (slot, run) in &self.runs {
+            let Some(held) = self.run_entries.get(slot) else {
+                continue;
+            };
+            let firsts = run.pages.keys().collect::<Vec<_>>();
+            for (at, first) in firsts.iter().enumerate() {
+                let Some(Page::Loaded(section)) = run.pages.get(*first).copied() else {
+                    continue;
+                };
+                let end = firsts.get(at + 1).map(|next| next.as_str());
+                let keys = held
+                    .range::<str, _>((
+                        Bound::Included(first.as_str()),
+                        end.map_or(Bound::Unbounded, Bound::Excluded),
+                    ))
+                    .map(|(owner, _)| owner.clone())
+                    .collect::<Vec<_>>();
+                let quiet = keys.iter().all(|owner| match self.owners.get(owner) {
+                    None => true,
+                    Some(Owner::Waiting { .. }) => false,
+                    Some(Owner::Warm { entry, .. }) => entry.run != *slot,
+                    Some(Owner::Cold { entry, pending }) => {
+                        entry.run != *slot
+                            || (pending.is_empty() && !entry.legacy && !entry.sections.is_empty())
+                    }
+                });
+                if quiet {
+                    idle.push((*slot, (*first).clone(), section, keys));
+                }
+            }
+        }
+        for (slot, first, section, keys) in idle {
+            let mut filter = keys.iter().map(|owner| key_hash(owner)).collect::<Vec<_>>();
+            filter.sort_unstable();
+            for owner in &keys {
+                if matches!(self.owners.get(owner), Some(Owner::Cold { entry, .. }) if entry.run == slot)
+                {
+                    self.owners.remove(owner);
+                }
+                if let Some(held) = self.run_entries.get_mut(&slot) {
+                    held.remove(owner);
+                }
+            }
+            self.filters.insert(section.row, filter.into_boxed_slice());
+            if let Some(run) = self.runs.get_mut(&slot) {
+                run.pages.insert(first, Page::Cold(section));
+            }
+        }
     }
 
     fn placed_owner(&self, state: &Owner) -> bool {
@@ -1791,10 +2304,14 @@ impl Fold {
 
     fn page_owners(&self, first: &str) -> impl Iterator<Item = (&String, &Owner)> {
         let end = self.page_end(first);
-        self.owners.range::<str, _>((
-            Bound::Included(first),
-            end.map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
-        ))
+        self.owners
+            .range::<str, _>((
+                Bound::Included(first),
+                end.map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
+            ))
+            .filter(|(_, state)| {
+                !matches!(state, Owner::Cold { entry, .. } | Owner::Warm { entry, .. } if entry.run != 0)
+            })
     }
 
     pub(crate) fn is_legacy(&self, owner: &str) -> bool {
@@ -2020,8 +2537,10 @@ impl Fold {
                 );
             }
         }
+        let runs = self.runs_writing();
         let unreached = written
             .keys()
+            .filter(|_| !runs)
             .map(String::as_str)
             .chain(self.unindexed().map(String::as_str))
             .find_map(|owner| self.cold_interior(owner));
@@ -2030,7 +2549,9 @@ impl Fold {
                 "a snapshot rewrites index interior {first} before it is loaded"
             )));
         }
-        let touched = if self.pages.is_empty() && self.interiors.is_empty() {
+        let touched = if runs {
+            BTreeSet::new()
+        } else if self.pages.is_empty() && self.interiors.is_empty() {
             if self.owners.is_empty() && written.is_empty() {
                 BTreeSet::new()
             } else {
@@ -2188,6 +2709,7 @@ impl Fold {
                 legacy: false,
                 sections: vec![section],
                 written: *bytes,
+                run: 0,
             };
         }
         self.place_group(section, owners.len() as u64, Some(chain));
@@ -2285,6 +2807,7 @@ impl Fold {
                         legacy: false,
                         sections: vec![section],
                         written: *bytes,
+                        run: 0,
                     },
                     pending: Vec::new(),
                 },
@@ -4777,9 +5300,19 @@ impl Fold {
                     rows: *rows,
                 }));
             }
-            Record::Owner { owner, .. } => {
+            Record::Owner { owner, .. } | Record::Gone { owner, .. } => {
                 return Err(invalid(format!(
                     "owner {owner} is listed outside an index page"
+                )));
+            }
+            Record::Run { slot, .. } => {
+                return Err(invalid(format!(
+                    "run {slot} is listed outside an index root"
+                )));
+            }
+            Record::RunChunk { first, .. } => {
+                return Err(invalid(format!(
+                    "run chunk {first} is listed outside an index root"
                 )));
             }
             Record::Placed {

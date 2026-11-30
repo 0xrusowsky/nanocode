@@ -32,7 +32,8 @@ use crate::{
         WINDOW,
     },
     fold::{
-        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, Page, Paged, Run, Section, legacy_name,
+        CachedAt, CachedFold, Entry, FOLD_SNAPSHOT_KEY, IndexRun, Indexed, Page, Paged, Run,
+        Section, legacy_name,
     },
     formats::{self, Formats, Stamp},
     stamps::{self, Landed, Stamps},
@@ -78,6 +79,8 @@ pub struct Stats {
     pub recoveries: u64,
     pub retired: u64,
     pub row_bytes: u64,
+    pub run_entries: u64,
+    pub run_fresh: u64,
     pub section_loads: u64,
     pub sections: u64,
     pub snapshot_bytes: u64,
@@ -169,10 +172,16 @@ struct Index {
     groups: BTreeMap<u64, (u64, u64)>,
     interiors: BTreeMap<String, Page>,
     leaves: BTreeMap<u64, Page>,
+    merged: Vec<u64>,
     next: u64,
     pages: BTreeMap<String, Page>,
     root: Option<Section>,
     rows: Vec<(u64, String)>,
+    run_bytes: usize,
+    run_fresh: u64,
+    run_written: Option<(u64, BTreeMap<String, Indexed>)>,
+    runs: BTreeMap<u64, IndexRun>,
+    runs_changed: bool,
     superseded: Vec<Range<u64>>,
 }
 
@@ -466,6 +475,7 @@ fn sections(
                 legacy: false,
                 sections: Vec::new(),
                 written: bytes,
+                run: base.run,
             }
         } else {
             Entry {
@@ -474,6 +484,7 @@ fn sections(
                 legacy: base.legacy,
                 sections: base.sections,
                 written: base.written + bytes,
+                run: base.run,
             }
         };
         let (packer, owners) = match &mut open {
@@ -497,6 +508,193 @@ fn sections(
     Ok(sections)
 }
 
+fn sealed_rows(
+    spare: &mut codec::Spare,
+    index: &mut Index,
+    packer: codec::Packer,
+    limit: Option<usize>,
+) -> Result<Section, StoreError> {
+    let rows = stored(index.next, packer.finish(SECTION, spare)?.packed, limit)?;
+    index.bytes += rows.iter().map(|(_, body)| body.len()).sum::<usize>();
+    let section = Section {
+        row: index.next,
+        rows: rows.len() as u64,
+    };
+    index.next += rows.len() as u64;
+    index.rows.extend(rows);
+    Ok(section)
+}
+
+fn packed_pages(
+    spare: &mut codec::Spare,
+    index: &mut Index,
+    records: impl IntoIterator<Item = (String, Record)>,
+    level: i32,
+    limit: Option<usize>,
+) -> Result<BTreeMap<String, Page>, StoreError> {
+    let mut pages = BTreeMap::new();
+    let mut lines = Vec::new();
+    let mut open: Option<(String, codec::Packer)> = None;
+    for (first, record) in records {
+        let (_, packer) = match &mut open {
+            Some(open) => open,
+            None => open.insert((first, codec::Packer::new(spare, level, &[])?)),
+        };
+        lines.clear();
+        line(&mut lines, &record)?;
+        if packer.plain() > 0 {
+            packer.write(b"\n")?;
+        }
+        packer.write(&lines)?;
+        if packer.plain() >= WINDOW
+            && let Some((first, packer)) = open.take()
+        {
+            let section = sealed_rows(spare, index, packer, limit)?;
+            pages.insert(first, Page::Loaded(section));
+        }
+    }
+    if let Some((first, packer)) = open.take() {
+        let section = sealed_rows(spare, index, packer, limit)?;
+        pages.insert(first, Page::Loaded(section));
+    }
+    Ok(pages)
+}
+
+fn index_runs(
+    spare: &mut codec::Spare,
+    fold: &Fold,
+    sections: &Sections,
+    index: &mut Index,
+    level: i32,
+    limit: Option<usize>,
+) -> Result<(), StoreError> {
+    if !fold.runs_writing() {
+        return Ok(());
+    }
+    let base = fold.base_indexed();
+    let mut fresh = BTreeMap::new();
+    for (owner, entry) in &sections.entries {
+        match entry {
+            Some(entry) if Some(entry) == fold.entry(owner) => {}
+            Some(entry) if entry.sections.is_empty() => {}
+            Some(entry) => {
+                fresh.insert(owner.clone(), Indexed::Entry(entry.clone()));
+            }
+            None => {
+                fresh.insert(owner.clone(), Indexed::Gone { base });
+            }
+        }
+    }
+    for (owner, entry) in fold.unindexed_entries() {
+        fresh.entry(owner).or_insert(Indexed::Entry(entry));
+    }
+    let merged = fold.run_merge(fresh.len() as u64);
+    index.run_fresh = fresh.len() as u64;
+    if fresh.is_empty() && merged.is_empty() {
+        return Ok(());
+    }
+    let oldest = fold.index_run_list().keys().next().copied();
+    let slot = merged.last().copied().unwrap_or_else(|| {
+        fold.index_run_list()
+            .keys()
+            .next_back()
+            .map_or(1, |last| last + 1)
+    });
+    let mut content = BTreeMap::new();
+    for merging in merged.iter().rev() {
+        let held = fold.run_held(*merging).ok_or_else(|| {
+            StoreError::NotCommitted(format!("index run {merging} merges before it is loaded"))
+        })?;
+        let run = &index.runs[merging];
+        if run
+            .pages
+            .values()
+            .chain(run.chunks.values())
+            .any(|page| matches!(page, Page::Cold(_)))
+        {
+            return Err(StoreError::NotCommitted(format!(
+                "index run {merging} merges before its pages are loaded"
+            )));
+        }
+        content.extend(held.iter().map(|(owner, indexed)| (owner.clone(), indexed.clone())));
+        for page in run.pages.values().chain(run.chunks.values()) {
+            let section = page.section();
+            index.superseded.push(section.row..section.row + section.rows);
+        }
+    }
+    content.extend(fresh);
+    let bottom = oldest.is_none() || merged.last().copied() == oldest;
+    content.retain(|_, indexed| match indexed {
+        Indexed::Gone { base } => !bottom || *base,
+        Indexed::Entry(_) => true,
+    });
+    for indexed in content.values_mut() {
+        if let Indexed::Entry(entry) = indexed {
+            entry.run = slot;
+        }
+    }
+    for merging in &merged {
+        index.runs.remove(merging);
+    }
+    index.merged = merged;
+    index.runs_changed = true;
+    if content.is_empty() {
+        index.superseded.sort_by_key(|range| range.start);
+        return Ok(());
+    }
+    let records = content.iter().map(|(owner, indexed)| {
+        let record = match indexed {
+            Indexed::Entry(entry) => Record::Owner {
+                checkpoint: entry.checkpoint,
+                full: entry.full,
+                legacy: entry.legacy,
+                owner: owner.clone(),
+                sections: entry
+                    .sections
+                    .iter()
+                    .map(|section| (section.row, section.rows))
+                    .collect(),
+                written: entry.written,
+            },
+            Indexed::Gone { base } => Record::Gone {
+                owner: owner.clone(),
+                base: *base,
+            },
+        };
+        (owner.clone(), record)
+    });
+    let before = index.bytes;
+    let pages = packed_pages(spare, index, records.collect::<Vec<_>>(), level, limit)?;
+    let listing = pages
+        .iter()
+        .map(|(first, page)| {
+            let section = page.section();
+            (
+                first.clone(),
+                Record::Index {
+                    first: first.clone(),
+                    row: section.row,
+                    rows: section.rows,
+                    shared: 0,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let chunks = packed_pages(spare, index, listing, level, limit)?;
+    index.run_bytes = index.bytes - before;
+    index.runs.insert(
+        slot,
+        IndexRun {
+            entries: content.len() as u64,
+            chunks,
+            pages,
+        },
+    );
+    index.run_written = Some((slot, content));
+    index.superseded.sort_by_key(|range| range.start);
+    Ok(())
+}
+
 fn index(
     spare: &mut codec::Spare,
     fold: &Fold,
@@ -510,13 +708,20 @@ fn index(
         groups: plan.groups,
         interiors: BTreeMap::new(),
         leaves: BTreeMap::new(),
+        merged: Vec::new(),
         next: sections.next,
         pages: plan.kept,
         root: None,
         rows: Vec::new(),
+        run_bytes: 0,
+        run_fresh: 0,
+        run_written: None,
+        runs: fold.index_run_list().clone(),
+        runs_changed: false,
         superseded: plan.superseded,
     };
     let mut lines = Vec::new();
+    index_runs(spare, fold, sections, &mut index, level, limit)?;
     for (first, records) in plan.pages {
         let mut fence = Some(first);
         let mut open: Option<(String, codec::Packer)> = None;
@@ -565,11 +770,14 @@ fn index(
     {
         index.pages.insert(String::new(), page);
     }
-    index.root = match fold.indexed(
-        &index.interiors,
-        &index.pages,
-        (&index.leaves, &index.groups),
-    ) {
+    let unchanged = fold
+        .indexed(
+            &index.interiors,
+            &index.pages,
+            (&index.leaves, &index.groups),
+        )
+        .filter(|_| !index.runs_changed);
+    index.root = match unchanged {
         Some(section) => Some(section),
         None => {
             if let Some(old) = fold.root_section() {
@@ -580,6 +788,7 @@ fn index(
                 && index.interiors.is_empty()
                 && index.leaves.is_empty()
                 && index.groups.is_empty()
+                && index.runs.is_empty()
             {
                 None
             } else {
@@ -614,6 +823,32 @@ fn index(
                     )?;
                     if packer.plain() > 0 {
                         packer.write(b"\n")?;
+                    }
+                    packer.write(&lines)?;
+                }
+                for (slot, run) in &index.runs {
+                    lines.clear();
+                    line(
+                        &mut lines,
+                        &Record::Run {
+                            slot: *slot,
+                            entries: run.entries,
+                        },
+                    )?;
+                    for (first, chunk) in &run.chunks {
+                        let section = chunk.section();
+                        line(
+                            &mut lines,
+                            &Record::RunChunk {
+                                first: first.clone(),
+                                row: section.row,
+                                rows: section.rows,
+                            },
+                        )?;
+                    }
+                    if packer.plain() > 0 {
+                        packer.write(b"
+")?;
                     }
                     packer.write(&lines)?;
                 }
@@ -1243,6 +1478,79 @@ async fn interior_pages(
     Ok(())
 }
 
+async fn run_chunks(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+) -> Result<(), StoreError> {
+    let cold = fold.cold_run_chunks();
+    if cold.is_empty() {
+        return Ok(());
+    }
+    let labelled = cold
+        .iter()
+        .map(|(slot, first, section)| (format!("index run {slot} chunk {first}"), *section))
+        .collect::<Vec<_>>();
+    let read = read_sections(host, scope, fold, chains, &labelled).await?;
+    for ((slot, first, _), records) in cold.iter().zip(read) {
+        fold.run_chunked(*slot, first, records)?;
+        stats.index_loads += 1;
+    }
+    Ok(())
+}
+
+async fn run_pages(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    pages: Vec<(u64, String, Section)>,
+) -> Result<(), StoreError> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let labelled = pages
+        .iter()
+        .map(|(slot, first, section)| (format!("index run {slot} page {first}"), *section))
+        .collect::<Vec<_>>();
+    let read = read_sections(host, scope, fold, chains, &labelled).await?;
+    for ((slot, first, _), records) in pages.iter().zip(read) {
+        fold.run_paged(*slot, first, records)?;
+        stats.index_loads += 1;
+    }
+    Ok(())
+}
+
+async fn state_runs(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    state: &str,
+) -> Result<(), StoreError> {
+    run_chunks(host, scope, fold, stats, chains).await?;
+    let (low, high) = (format!("{state}\n"), format!("{state}\u{b}"));
+    let pages = fold.cold_run_range(&low, &high);
+    run_pages(host, scope, fold, stats, chains, pages).await
+}
+
+async fn owner_runs(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    owners: &[&str],
+) -> Result<(), StoreError> {
+    run_chunks(host, scope, fold, stats, chains).await?;
+    let pages = fold.cold_run_pages(owners.iter().copied());
+    run_pages(host, scope, fold, stats, chains, pages).await
+}
+
 async fn group_leaves_of(
     host: &dyn LogHost,
     scope: &str,
@@ -1369,7 +1677,7 @@ async fn page(
     if let Some(page) = fold.unpaged(owner) {
         index_pages(host, scope, fold, stats, chains, vec![page]).await?;
     }
-    Ok(())
+    owner_runs(host, scope, fold, stats, chains, &[owner]).await
 }
 
 enum Written<'a> {
@@ -1624,7 +1932,9 @@ async fn pages(
         chains,
         pages.into_iter().collect(),
     )
-    .await
+    .await?;
+    let owners = owners.iter().map(String::as_str).collect::<Vec<_>>();
+    owner_runs(host, scope, fold, stats, chains, &owners).await
 }
 
 async fn load(
@@ -1641,6 +1951,7 @@ async fn load(
         interior_pages(host, scope, fold, stats, chains, interiors).await?;
         let pages = fold.key_pages(owner.trim_end_matches('\n'));
         index_pages(host, scope, fold, stats, chains, pages).await?;
+        state_runs(host, scope, fold, stats, chains, owner.trim_end_matches('\n')).await?;
     }
     let Some(sections) = fold.cold(owner).map(<[Section]>::to_vec) else {
         return Ok(());
@@ -1654,6 +1965,9 @@ async fn load(
             interior_pages(host, scope, fold, stats, chains, interiors).await?;
             let pages = fold.group_pages(&records);
             index_pages(host, scope, fold, stats, chains, pages).await?;
+            run_chunks(host, scope, fold, stats, chains).await?;
+            let pages = fold.cold_record_run_pages(&records);
+            run_pages(host, scope, fold, stats, chains, pages).await?;
         }
         groups.push((section, records));
     }
@@ -1725,6 +2039,12 @@ async fn load_many(
         listed.into_iter().collect(),
     )
     .await?;
+    run_chunks(host, scope, fold, stats, chains).await?;
+    let mut cold = BTreeSet::new();
+    for records in decoded.values() {
+        cold.extend(fold.cold_record_run_pages(records));
+    }
+    run_pages(host, scope, fold, stats, chains, cold.into_iter().collect()).await?;
     for owner in plain {
         let Some(sections) = fold.newest(owner) else {
             continue;
@@ -1767,6 +2087,9 @@ async fn forgetting(
     interior_pages(host, scope, fold, stats, chains, interiors).await?;
     let pages = fold.cold_pages();
     index_pages(host, scope, fold, stats, chains, pages).await?;
+    run_chunks(host, scope, fold, stats, chains).await?;
+    let pages = fold.all_cold_run_pages();
+    run_pages(host, scope, fold, stats, chains, pages).await?;
     fold.unshelve_all();
     Ok(fold.cold_owners())
 }
@@ -2033,6 +2356,7 @@ async fn warm_state(
     fold.unshelve_state(state);
     let pages = fold.key_pages(state);
     index_pages(host, scope, fold, stats, chains, pages).await?;
+    state_runs(host, scope, fold, stats, chains, state).await?;
     let keys = fold.cold_keys(state);
     warm(host, scope, fold, stats, chains, &keys).await?;
     fold.touch(state);
@@ -2918,6 +3242,17 @@ impl Writer {
             (part.index.interiors, part.index.pages),
             (part.index.leaves, part.index.groups),
             part.index.root,
+        );
+        self.stats.run_fresh += part.index.run_fresh;
+        self.stats.run_entries += part
+            .index
+            .run_written
+            .as_ref()
+            .map_or(0, |(_, held)| held.len() as u64);
+        self.fold.runs_indexed(
+            part.index.runs,
+            &part.index.merged,
+            part.index.run_written,
         );
         self.stats.sections += sectioned_rows;
         self.stats.snapshot_bytes += rewritten as u64;
@@ -3953,6 +4288,24 @@ impl Writing {
         .await?;
         let pages = writer.fold.cold_pages();
         index_pages(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            pages,
+        )
+        .await?;
+        run_chunks(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+        )
+        .await?;
+        let pages = writer.fold.all_cold_run_pages();
+        run_pages(
             &*self.host,
             &self.scope,
             &mut writer.fold,
@@ -5290,7 +5643,10 @@ impl Writing {
             let level = snapshot_level(due, bound);
             let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
             let mut leaves = writer.fold.recounted_leaves(&sections.entries);
-            if self.retain.is_some() && Formats::writes(Layout::Compacted) {
+            if self.retain.is_some()
+                && Formats::writes(Layout::Compacted)
+                && !writer.fold.runs_writing()
+            {
                 let (interiors, compacted) = writer.fold.compacted_index();
                 interior_pages(
                     &*self.host,
@@ -5314,13 +5670,38 @@ impl Writing {
                 leaves,
             )
             .await?;
+            if writer.fold.runs_writing() {
+                let fresh = sections.entries.len() + writer.fold.unindexed_entries().len();
+                let merging = writer.fold.run_merge(fresh as u64);
+                let (chunks, _) = writer.fold.merging_cold(&merging);
+                if chunks {
+                    run_chunks(
+                        &*self.host,
+                        &self.scope,
+                        &mut writer.fold,
+                        &mut writer.stats,
+                        &mut writer.chains,
+                    )
+                    .await?;
+                }
+                let (_, pages) = writer.fold.merging_cold(&merging);
+                run_pages(
+                    &*self.host,
+                    &self.scope,
+                    &mut writer.fold,
+                    &mut writer.stats,
+                    &mut writer.chains,
+                    pages,
+                )
+                .await?;
+            }
             let index = index(&mut spare, &writer.fold, &sections, level, self.limit)?;
             let head = index.next;
             for turn in &recovered {
                 writer.fold.recovered_at(turn, head);
             }
             let planned = match self.retain {
-                Some(_) if Formats::writes(Layout::Compacted) => {
+                Some(_) if Formats::writes(Layout::Compacted) && !writer.fold.runs_writing() => {
                     planned(
                         &*self.host,
                         &self.scope,
@@ -5360,7 +5741,7 @@ impl Writing {
                 }
             };
             writer.state = packed.plain;
-            let rewrite = index.bytes
+            let rewrite = index.bytes - index.run_bytes
                 + usize::try_from(
                     (sections.bytes as u128 * u128::from(sections.rewritten))
                         .checked_div(u128::from(sections.plain))

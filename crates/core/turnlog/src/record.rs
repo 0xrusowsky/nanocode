@@ -232,6 +232,20 @@ pub enum Record {
         row: u64,
         rows: u64,
     },
+    Run {
+        slot: u64,
+        entries: u64,
+    },
+    RunChunk {
+        first: String,
+        row: u64,
+        rows: u64,
+    },
+    Gone {
+        owner: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        base: bool,
+    },
     Section {
         owners: Vec<(String, bool)>,
         row: u64,

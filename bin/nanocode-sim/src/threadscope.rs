@@ -99,7 +99,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 17] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 20] = [
     (
         "snapshot_resets_recovery",
         TurnLogMutation::SnapshotResetsRecovery,
@@ -132,6 +132,9 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 17] = [
     ),
     ("decoded_kept_idle", TurnLogMutation::DecodedKeptIdle),
     ("caches_uncounted", TurnLogMutation::CachesUncounted),
+    ("index_runs_unmerged", TurnLogMutation::IndexRunsUnmerged),
+    ("index_runs_whole", TurnLogMutation::IndexRunsWhole),
+    ("index_runs_oldest_wins", TurnLogMutation::IndexRunsOldestWins),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [
@@ -2235,6 +2238,13 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         let defaults = self::world(&mut rng, time);
         crate::threadtail::defaults(&mut rng, &defaults);
         if let Some(wrong) = defaults.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
+    if world.wrong.read(Option::is_none) {
+        let runs = self::world(&mut rng, time);
+        crate::threadtail::runs(&mut rng, &runs);
+        if let Some(wrong) = runs.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
     }

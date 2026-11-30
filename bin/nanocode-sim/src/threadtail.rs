@@ -26,6 +26,13 @@ const RETAIN_FINISHED: usize = 16;
 const RETIRED_MAX: usize = 1_000_000;
 const SNAPSHOT_RATIO: usize = 2;
 const SNAPSHOTS_SLACK: u64 = 16;
+const RUNS_TURNS: Range<u64> = 32..49;
+const RUNS_REPLACES: Range<u64> = 2..7;
+const RUNS_READ_RECENT: usize = 32;
+const RUNS_READ_STRIDE: usize = 61;
+const RUNS_TAIL_ROWS: usize = 1_024;
+const RUNS_ROWS: Range<u64> = 2..9;
+const RUNS_ROWS_PPM: u64 = 500_000;
 const BEYOND_RETAINED: Range<u64> = 1..17;
 
 #[derive(Clone, Copy)]
@@ -112,6 +119,16 @@ async fn open(host: &Arc<MemoryLog>, policy: Policy) -> Result<Opened, StoreErro
 }
 
 async fn turn(opened: &mut Opened, shape: Shape, at: usize) -> Result<u64, String> {
+    churned(opened, shape, at, false, 1).await
+}
+
+async fn churned(
+    opened: &mut Opened,
+    shape: Shape,
+    at: usize,
+    scratch: bool,
+    replaces: usize,
+) -> Result<u64, String> {
     let before = opened.log.stats().await.snapshots;
     let request = format!("turn-{at}");
     let submission = Submission {
@@ -133,28 +150,46 @@ async fn turn(opened: &mut Opened, shape: Shape, at: usize) -> Result<u64, Strin
         .collect_unreachable(STATE)
         .await
         .map_err(|error| format!("turn {at} marks: {error}"))?;
-    if at > 0 {
-        let held: Vec<String> = (0..at)
-            .map(|key| hash(1, key))
-            .chain((0..at).map(|key| hash(2, key)))
-            .chain(std::iter::once(hash(3, at - 1)))
-            .collect();
+    for step in 0..replaces {
+        let key = at * replaces + step;
+        if key > 0 {
+            let read: Vec<usize> = if scratch {
+                (key.saturating_sub(RUNS_READ_RECENT)..key)
+                    .chain((0..key).step_by(RUNS_READ_STRIDE))
+                    .collect()
+            } else {
+                (0..key).collect()
+            };
+            let held: Vec<String> = read
+                .iter()
+                .map(|key| hash(1, *key))
+                .chain(read.iter().map(|key| hash(2, *key)))
+                .chain(std::iter::once(hash(3, key - 1)))
+                .collect();
+            store
+                .read_records(STATE, &held)
+                .await
+                .map_err(|error| format!("turn {at} reads: {error}"))?;
+        }
+        let payload = json!({"turn": at, "history": hash(3, key)}).to_string();
+        let mut written = records(shape, key);
+        if scratch {
+            written.push(StoreRecord {
+                key: hash(4, key),
+                value: inline(&json!({"scratch": prose(key, "scratch", shape.message)})),
+            });
+        }
         store
-            .read_records(STATE, &held)
+            .replace(
+                STATE,
+                &opened.owner,
+                key as u64,
+                &payload,
+                &written,
+            )
             .await
-            .map_err(|error| format!("turn {at} reads: {error}"))?;
+            .map_err(|error| format!("turn {at} replaces: {error}"))?;
     }
-    let payload = json!({"turn": at, "history": hash(3, at)}).to_string();
-    store
-        .replace(
-            STATE,
-            &opened.owner,
-            at as u64,
-            &payload,
-            &records(shape, at),
-        )
-        .await
-        .map_err(|error| format!("turn {at} replaces: {error}"))?;
     let result = Map::from_iter([(
         "text".to_owned(),
         Value::String(prose(at, "answer", shape.body)),
@@ -514,4 +549,175 @@ pub(crate) fn defaults(rng: &mut Rng, world: &World) {
         return;
     };
     kept(world, &reopened, &defaults, turns);
+}
+
+fn released() {
+    nanocode_turnlog::sim::release_paged_root(true);
+    nanocode_turnlog::sim::release_paged_blobs(true);
+    nanocode_turnlog::sim::release_index_runs(true);
+}
+
+fn unreleased() {
+    nanocode_turnlog::sim::release_index_runs(false);
+    nanocode_turnlog::sim::release_paged_blobs(false);
+    nanocode_turnlog::sim::release_paged_root(false);
+}
+
+fn runs_policy(rows: Option<usize>) -> Policy {
+    Policy {
+        restarts: u64::MAX,
+        retain_finished: Some(RETAIN_FINISHED),
+        retired_max: Some(RETIRED_MAX),
+        snapshot_ratio: SNAPSHOT_RATIO,
+        snapshot_rows: rows,
+        ..Policy::unbounded()
+    }
+}
+
+fn on<T>(world: &World, what: &str, future: impl Future<Output = T>) -> Option<T> {
+    released();
+    let driven = driven(world, what, future);
+    unreleased();
+    driven
+}
+
+fn runs_resumed(
+    world: &World,
+    host: &Arc<MemoryLog>,
+    policy: &Policy,
+    (turn, last): (usize, usize),
+) -> bool {
+    let Some(read) = on(world, "an index-run resume", resumed(host, policy.clone())) else {
+        return false;
+    };
+    let (state, reached, _) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            flag(&world.wrong, format!("runs: after write {last} a resume fails: {error}"));
+            return false;
+        }
+    };
+    let payload = json!({"turn": turn, "history": hash(3, last)}).to_string();
+    let missing = reached.iter().find(|(_, value)| value.is_none());
+    if state.revision != last as u64 + 1 || state.payload.as_deref() != Some(payload.as_str()) {
+        flag(
+            &world.wrong,
+            format!(
+                "runs: after write {last} a resume reads revision {} of the state, not the newest",
+                state.revision
+            ),
+        );
+        return false;
+    }
+    if let Some((key, _)) = missing {
+        flag(
+            &world.wrong,
+            format!("runs: after write {last} a resume finds no record {key} that the state reaches"),
+        );
+        return false;
+    }
+    true
+}
+
+pub(crate) fn runs(rng: &mut Rng, world: &World) {
+    let shape = Shape {
+        body: usize::try_from(rng.range(BODY_BYTES.start, BODY_BYTES.end))
+            .expect("a byte count fits"),
+        message: usize::try_from(rng.range(MESSAGE_BYTES.start, MESSAGE_BYTES.end))
+            .expect("a byte count fits"),
+        page: usize::try_from(rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end))
+            .expect("a page size fits"),
+    };
+    let turns =
+        usize::try_from(rng.range(RUNS_TURNS.start, RUNS_TURNS.end)).expect("a turn count fits");
+    let replaces =
+        usize::try_from(rng.range(RUNS_REPLACES.start, RUNS_REPLACES.end)).expect("a count fits");
+    let rows = rng.chance(RUNS_ROWS_PPM).then(|| {
+        usize::try_from(rng.range(RUNS_ROWS.start, RUNS_ROWS.end)).expect("a row count fits")
+    });
+    let policy = runs_policy(rows);
+    let reopen = rng.range(REOPEN_EVERY.start, REOPEN_EVERY.end);
+    let host = Arc::new(MemoryLog::new());
+    let opened = |world: &World| match on(world, "an index-run open", open(&host, policy.clone()))? {
+        Ok(opened) => Some(opened),
+        Err(error) => {
+            flag(&world.wrong, format!("runs: the log opens: {error}"));
+            None
+        }
+    };
+    let Some(mut log) = opened(world) else {
+        return;
+    };
+    let (mut fresh, mut written) = (0_u64, 0_u64);
+    let counted = |world: &World, log: &Opened| {
+        on(world, "stats", log.log.stats())
+            .map_or((0, 0), |stats| (stats.run_fresh, stats.run_entries))
+    };
+    for at in 0..turns {
+        let step = u64::try_from(at).expect("a turn fits");
+        if step % reopen == 0 {
+            if at > 0 && !runs_resumed(world, &host, &policy, (at - 1, at * replaces - 1)) {
+                return;
+            }
+            let Some(reopened) = opened(world) else {
+                return;
+            };
+            log = reopened;
+        }
+        let before = counted(world, &log);
+        match on(world, "an index-run turn", churned(&mut log, shape, at, true, replaces)) {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                flag(&world.wrong, format!("runs: the log: {error}"));
+                return;
+            }
+            None => return,
+        }
+        let after = counted(world, &log);
+        fresh += after.0 - before.0;
+        written += after.1 - before.1;
+        let Some(Ok(Tail { rows, .. })) = driven(world, "a tail read", tail(&host)) else {
+            flag(&world.wrong, "runs: the log's tail reads".to_owned());
+            return;
+        };
+        if rows > RUNS_TAIL_ROWS {
+            flag(
+                &world.wrong,
+                format!(
+                    "runs: after turn {at} a reopen replays {rows} tail rows, past {RUNS_TAIL_ROWS}"
+                ),
+            );
+            return;
+        }
+        let Some((runs, entries)) = on(
+            world,
+            "the run count",
+            log.log.read(|fold| (fold.index_runs(), fold.index_run_entries())),
+        ) else {
+            return;
+        };
+        let bound = 1 + entries.max(1).ilog2() as usize;
+        if runs > bound {
+            flag(
+                &world.wrong,
+                format!(
+                    "runs: after turn {at} the index holds {runs} runs for {entries} owners, more than 1 + log2 of them"
+                ),
+            );
+            return;
+        }
+    }
+    drop(log);
+    if !runs_resumed(world, &host, &policy, (turns - 1, turns * replaces - 1)) {
+        return;
+    }
+    let levels = 1 + u64::from(fresh.max(1).ilog2());
+    if written > levels * fresh {
+        flag(
+            &world.wrong,
+            format!(
+                "runs: {turns} turns index {fresh} changes in runs that write {written} entries, more than 1 + log2 of them per change"
+            ),
+        );
+    }
 }

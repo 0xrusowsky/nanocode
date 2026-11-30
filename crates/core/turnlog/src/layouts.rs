@@ -13,6 +13,7 @@ const FINISHED_INDEX_RELEASE: Release = Release::First("build-eebf5b4");
 const PAGED_BLOBS_RELEASE: Release = Release::Unreleased;
 const RESPONSE_PARTS_RELEASE: Release = Release::Unreleased;
 const MODEL_OUT_REFS_RELEASE: Release = Release::Unreleased;
+const INDEX_RUNS_RELEASE: Release = Release::Unreleased;
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
 const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
 const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
@@ -21,6 +22,7 @@ const FINISHED_INDEX_DEFAULT: Written = Written::Unwritten;
 const PAGED_BLOBS_DEFAULT: Written = Written::Unwritten;
 const RESPONSE_PARTS_DEFAULT: Written = Written::Unwritten;
 const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
+const INDEX_RUNS_DEFAULT: Written = Written::Unwritten;
 const NONE_OPTED: u8 = 0;
 static OPTED: AtomicU8 = AtomicU8::new(NONE_OPTED);
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
@@ -46,10 +48,11 @@ pub enum Layout {
     PagedBlobs,
     ResponseParts,
     ModelOutRefs,
+    IndexRuns,
 }
 
 impl Layout {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ChildScopes,
         Self::Compacted,
         Self::SegmentEnds,
@@ -58,6 +61,7 @@ impl Layout {
         Self::PagedBlobs,
         Self::ResponseParts,
         Self::ModelOutRefs,
+        Self::IndexRuns,
     ];
 
     #[must_use]
@@ -71,6 +75,7 @@ impl Layout {
             Self::PagedBlobs => "paged_blobs",
             Self::ResponseParts => "response_parts",
             Self::ModelOutRefs => "model_out_refs",
+            Self::IndexRuns => "index_runs",
         }
     }
 
@@ -84,6 +89,7 @@ impl Layout {
             Self::PagedBlobs => PAGED_BLOBS_RELEASE,
             Self::ResponseParts => RESPONSE_PARTS_RELEASE,
             Self::ModelOutRefs => MODEL_OUT_REFS_RELEASE,
+            Self::IndexRuns => INDEX_RUNS_RELEASE,
         }
     }
 
@@ -98,6 +104,7 @@ impl Layout {
             Self::PagedBlobs => PAGED_BLOBS_DEFAULT,
             Self::ResponseParts => RESPONSE_PARTS_DEFAULT,
             Self::ModelOutRefs => MODEL_OUT_REFS_DEFAULT,
+            Self::IndexRuns => INDEX_RUNS_DEFAULT,
         }
     }
 
