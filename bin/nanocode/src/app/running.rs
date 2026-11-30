@@ -46,6 +46,7 @@ pub(super) fn run(
             finder_dismissed: None,
             command_choice: None,
             workspace_files: None,
+            workspace_skills: None,
             files_loading: false,
             attachments: Vec::new(),
             attachments_by_id: HashMap::new(),

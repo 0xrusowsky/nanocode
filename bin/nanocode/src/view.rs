@@ -20,6 +20,7 @@ use nanocode_tui::{
 use crate::{
     app::{App, Overlay, TurnState},
     commands::Popup,
+    extras::Mention,
     focus::{Scope, SubagentView},
 };
 
@@ -453,9 +454,17 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
     };
     let buffer = frame.buffer_mut();
     Clear.render(popup, buffer);
+    let (kind, keys) = match finder.mention {
+        Mention::File => (
+            "files",
+            "tab complete or open a folder · enter insert · esc close",
+        ),
+        Mention::Skill => ("skills", "tab/enter insert · esc close"),
+    };
     let mut all = vec![Line::styled(
         format!(
-            "  files matching @{} · {} of {} · tab/enter insert · esc close",
+            "  {kind} matching {}{} · {} of {} · {keys}",
+            finder.mention.sigil(),
             finder.finder.query(),
             finder.finder.matches(),
             finder.finder.len()

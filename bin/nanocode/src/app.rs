@@ -342,6 +342,7 @@ pub struct App {
     pub(crate) finder_dismissed: Option<usize>,
     pub(crate) command_choice: Option<crate::commands::Choice>,
     pub(crate) workspace_files: Option<Vec<String>>,
+    pub(crate) workspace_skills: Option<Vec<String>>,
     pub(crate) files_loading: bool,
     pub(crate) attachments: Vec<PathBuf>,
     attachments_by_id: HashMap<String, Vec<PathBuf>>,
@@ -2193,20 +2194,24 @@ impl App {
         }
         if self.finder.is_some() {
             match key.code {
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::Char('k')
+                    if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     if let Some(finder) = &mut self.finder {
                         finder.finder.select_previous();
                     }
                     return;
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j')
+                    if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL =>
+                {
                     if let Some(finder) = &mut self.finder {
                         finder.finder.select_next();
                     }
                     return;
                 }
                 KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                    if self.accept_finder() || key.code == KeyCode::Tab {
+                    if self.accept_finder(key.code == KeyCode::Tab) || key.code == KeyCode::Tab {
                         return;
                     }
                 }
