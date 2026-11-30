@@ -1552,17 +1552,40 @@ impl Fold {
     ) -> Vec<(u64, String, Section)> {
         let mut cold = BTreeSet::new();
         for owner in owners {
-            for (slot, run) in &self.runs {
-                if let Some((first, Page::Cold(section))) = run
+            if matches!(
+                self.owners.get(owner),
+                Some(Owner::Cold { .. } | Owner::Warm { .. })
+            ) {
+                continue;
+            }
+            for (slot, run) in self.runs.iter().rev() {
+                let Some((first, page)) = run
                     .pages
                     .range::<str, _>((Bound::Unbounded, Bound::Included(owner)))
                     .next_back()
-                    && self
-                        .filters
-                        .get(&section.row)
-                        .is_none_or(|filter| filter.binary_search(&key_hash(owner)).is_ok())
-                {
-                    cold.insert((*slot, first.clone(), *section));
+                else {
+                    continue;
+                };
+                match page {
+                    Page::Cold(section) => {
+                        if self
+                            .filters
+                            .get(&section.row)
+                            .is_none_or(|filter| filter.binary_search(&key_hash(owner)).is_ok())
+                        {
+                            cold.insert((*slot, first.clone(), *section));
+                            break;
+                        }
+                    }
+                    Page::Loaded(_) => {
+                        let held = self
+                            .run_entries
+                            .get(slot)
+                            .is_some_and(|held| held.contains_key(owner));
+                        if held {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2746,9 +2769,11 @@ impl Fold {
             self.owners.insert(owner, state);
         }
         self.pages = pages;
+        let runs = self.runs.values().flat_map(|run| run.pages.values());
         let cold = self
             .pages
             .values()
+            .chain(runs)
             .filter_map(|page| match page {
                 Page::Cold(section) => Some(section.row),
                 Page::Loaded(_) => None,

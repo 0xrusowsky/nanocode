@@ -1573,8 +1573,13 @@ async fn owner_runs(
     owners: &[&str],
 ) -> Result<(), StoreError> {
     run_chunks(host, scope, fold, stats, chains).await?;
-    let pages = fold.cold_run_pages(owners.iter().copied());
-    run_pages(host, scope, fold, stats, chains, pages).await
+    loop {
+        let pages = fold.cold_run_pages(owners.iter().copied());
+        if pages.is_empty() {
+            return Ok(());
+        }
+        run_pages(host, scope, fold, stats, chains, pages).await?;
+    }
 }
 
 async fn group_leaves_of(
@@ -4669,9 +4674,7 @@ impl Writing {
         };
         let share = bytes_max / READS_IN_BUDGET;
         assert!(share > 0, "a memory budget holds a read");
-        let batch_bytes = self
-            .limit
-            .map_or(share, |limit| share.min(limit as u64));
+        let batch_bytes = self.limit.map_or(share, |limit| share.min(limit as u64));
         let writer = &mut self.writer;
         writer.live()?;
         locate(
