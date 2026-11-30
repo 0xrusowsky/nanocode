@@ -14,6 +14,8 @@ pub enum Mutation {
     RenewIgnoresEpoch,
     ReleaseDropsCursor,
     UnboundedLoad,
+    KeyedReentrant,
+    KeyedSkipsExpiry,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

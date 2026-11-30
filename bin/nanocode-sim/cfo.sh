@@ -786,6 +786,8 @@ default_table='
 1 canary_lease_release_drops_cursor canary:400 --scenario lease --mutation release_drops_cursor
 1 canary_lease_renew_ignores_epoch canary:400 --scenario lease --mutation renew_ignores_epoch
 1 canary_lease_claim_skips_grace canary:64 --scenario lease --mutation claim_skips_grace
+1 canary_lease_keyed_reentrant canary:64 --scenario lease --mutation keyed_reentrant
+1 canary_lease_keyed_skips_expiry canary:64 --scenario lease --mutation keyed_skips_expiry
 1 canary_lease_claim_steals_live canary:64 --scenario lease --mutation claim_steals_live
 1 canary_lease_write_skips_head_cas canary:64 --scenario lease --mutation write_skips_head_cas
 1 canary_lease_commit_locks_lease canary:64 --scenario lease --mutation commit_locks_lease

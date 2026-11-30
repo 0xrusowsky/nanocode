@@ -8,6 +8,8 @@ use nanocode_partitions::{
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
+mod keyed;
+
 const NODES_MIN: u64 = 2;
 const NODES_MAX: u64 = 4;
 const STEPS_MIN: u64 = 40;
@@ -36,10 +38,12 @@ pub enum LeaseMutation {
     ClaimStealsLive,
     WriteSkipsHeadCas,
     CommitLocksLease,
+    KeyedReentrant,
+    KeyedSkipsExpiry,
 }
 
 impl LeaseMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::ClaimKeepsEpoch,
         Self::ReleaseDropsCursor,
@@ -48,6 +52,8 @@ impl LeaseMutation {
         Self::ClaimStealsLive,
         Self::WriteSkipsHeadCas,
         Self::CommitLocksLease,
+        Self::KeyedReentrant,
+        Self::KeyedSkipsExpiry,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -66,6 +72,8 @@ impl LeaseMutation {
             Self::ClaimStealsLive => "claim_steals_live",
             Self::WriteSkipsHeadCas => "write_skips_head_cas",
             Self::CommitLocksLease => "commit_locks_lease",
+            Self::KeyedReentrant => "keyed_reentrant",
+            Self::KeyedSkipsExpiry => "keyed_skips_expiry",
         }
     }
 
@@ -86,6 +94,8 @@ impl LeaseMutation {
             Self::ClaimSkipsGrace => Rule::ClaimSkipsGrace,
             Self::ClaimStealsLive => Rule::ClaimStealsLive,
             Self::WriteSkipsHeadCas => Rule::Unfenced,
+            Self::KeyedReentrant => Rule::KeyedReentrant,
+            Self::KeyedSkipsExpiry => Rule::KeyedSkipsExpiry,
             Self::None | Self::CommitLocksLease => Rule::None,
         }
     }
@@ -123,10 +133,16 @@ pub struct LeaseStats {
     pub skews: u64,
     pub stale_replayed: u64,
     pub stale_refused: u64,
+    pub keyed_claimed: u64,
+    pub keyed_refused: u64,
+    pub keyed_renewed: u64,
+    pub keyed_released: u64,
+    pub keyed_takeovers: u64,
+    pub keyed_lapsed: u64,
 }
 
 impl LeaseStats {
-    const fn counters(&self) -> [(&'static str, u64); 29] {
+    const fn counters(&self) -> [(&'static str, u64); 35] {
         [
             ("steps", self.steps),
             ("claims_sent", self.claims_sent),
@@ -157,11 +173,17 @@ impl LeaseStats {
             ("skews", self.skews),
             ("stale_replayed", self.stale_replayed),
             ("stale_refused", self.stale_refused),
+            ("keyed_claimed", self.keyed_claimed),
+            ("keyed_refused", self.keyed_refused),
+            ("keyed_renewed", self.keyed_renewed),
+            ("keyed_released", self.keyed_released),
+            ("keyed_takeovers", self.keyed_takeovers),
+            ("keyed_lapsed", self.keyed_lapsed),
         ]
     }
 
     pub fn add(&mut self, other: &Self) {
-        let mut sum = [0_u64; 30];
+        let mut sum = [0_u64; 36];
         sum[0] = self.seeds + other.seeds;
         for (index, ((_, mine), (_, theirs))) in
             self.counters().iter().zip(other.counters()).enumerate()
@@ -199,6 +221,12 @@ impl LeaseStats {
             skews: sum[27],
             stale_replayed: sum[28],
             stale_refused: sum[29],
+            keyed_claimed: sum[30],
+            keyed_refused: sum[31],
+            keyed_renewed: sum[32],
+            keyed_released: sum[33],
+            keyed_takeovers: sum[34],
+            keyed_lapsed: sum[35],
         };
     }
 
@@ -987,10 +1015,11 @@ fn run(seed: u64, mutation: LeaseMutation, stats: &mut LeaseStats) -> Result<u64
             break;
         }
     }
+    let keyed = verdict.and_then(|()| keyed::run(seed, &mut world.stats));
     partitions_sim::mutate(Rule::None);
     world.stats.seeds = 1;
     *stats = world.stats;
-    verdict.map(|()| world.digest())
+    keyed.map(|keyed| fnv(world.digest(), &keyed.to_le_bytes()))
 }
 
 pub struct LeaseOutcome {

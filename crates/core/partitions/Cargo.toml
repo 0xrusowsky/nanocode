@@ -9,7 +9,7 @@ publish.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Partitioned ownership without a leader: stable partition hashing, rendezvous assignment over live nodes, and fenced per-partition lease rows"
+description = "Partitioned ownership without a leader: stable partition hashing, rendezvous assignment over live nodes, fenced per-partition lease rows, and keyed lease rows"
 
 [dependencies]
 

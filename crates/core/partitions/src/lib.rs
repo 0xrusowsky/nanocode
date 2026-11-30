@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+pub mod keyed;
 pub mod lease;
 pub mod sim;
 
