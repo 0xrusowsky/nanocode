@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use nanocode_digest::Blake3;
 use nanocode_sys::base64::{URL_SAFE_NO_PAD, encoded_length};
@@ -25,8 +25,8 @@ const RESPONSE_PARTS_DEFAULT: Written = Written::Unwritten;
 const MODEL_OUT_REFS_DEFAULT: Written = Written::Unwritten;
 const INDEX_RUNS_DEFAULT: Written = Written::Unwritten;
 const WRITTEN_AHEAD_DEFAULT: Written = Written::Unwritten;
-const NONE_OPTED: u8 = 0;
-static OPTED: AtomicU8 = AtomicU8::new(NONE_OPTED);
+const NONE_OPTED: u16 = 0;
+static OPTED: AtomicU16 = AtomicU16::new(NONE_OPTED);
 const CHILD_SCOPE_DOMAIN: &[u8] = b"nanocode child scope\0";
 pub const CHILD_SCOPE_DIGEST_BYTES: usize = 16;
 pub const CHILD_SCOPE_CHARS: usize = match encoded_length(CHILD_SCOPE_DIGEST_BYTES, false) {
@@ -116,8 +116,12 @@ impl Layout {
     }
 
     #[must_use]
-    pub const fn bit(self) -> u8 {
-        1 << self as u8
+    pub const fn bit(self) -> u16 {
+        assert!(
+            (self as u32) < u16::BITS,
+            "every layout has its own opt-in bit"
+        );
+        1 << self as u16
     }
 }
 
@@ -191,7 +195,7 @@ impl Formats {
     }
 
     #[must_use]
-    pub fn opted() -> u8 {
+    pub fn opted() -> u16 {
         OPTED.load(Ordering::Relaxed)
     }
 
@@ -201,9 +205,9 @@ impl Formats {
     }
 
     #[must_use]
-    pub fn written(layout: Layout, opted: u8) -> bool {
+    pub fn written(layout: Layout, opted: u16) -> bool {
         let opted = if crate::sim::mutated(crate::sim::Mutation::OptInIgnored) {
-            u8::MIN
+            u16::MIN
         } else {
             opted
         };

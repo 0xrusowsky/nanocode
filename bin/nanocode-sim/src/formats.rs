@@ -604,13 +604,20 @@ fn row_tail() -> Result<(), String> {
 fn opt_ins() -> Result<(), String> {
     let every = Layout::ALL
         .iter()
-        .fold(u8::MIN, |bits, layout| bits | layout.bit());
+        .fold(u16::MIN, |bits, layout| bits | layout.bit());
+    if every.count_ones() as usize != Layout::ALL.len() {
+        return Err(format!(
+            "{} layouts share {} opt-in bits, one each",
+            Layout::ALL.len(),
+            every.count_ones()
+        ));
+    }
     for (layout, release) in Formats::layouts() {
         let reads = Formats::layout(layout).is_ok();
         let by_default = reads
             && (release == Release::Unreleased || layout.default_written() == Written::Written);
         if Formats::written(layout, every) != reads
-            || Formats::written(layout, u8::MIN) != by_default
+            || Formats::written(layout, u16::MIN) != by_default
         {
             return Err(format!(
                 "formats: layout {} is written without a release that reads it and a default or opt-in that names it",
