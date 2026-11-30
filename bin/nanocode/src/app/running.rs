@@ -94,6 +94,7 @@ pub(super) fn run(
                 .map(|title| crate::naming::Naming::Chosen { title }),
             rewinds: Vec::new(),
             boundary: None,
+            slash: crate::slash::Slash::default(),
         };
         if !terminal.options().alternate_screen {
             app.transcript.keep_scrollback();

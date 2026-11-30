@@ -243,6 +243,8 @@ pub enum PickerPurpose {
     Theme,
     Skill(Vec<String>),
     Rewind(Vec<crate::rewind::Rewind>),
+    Help(Vec<Option<crate::slash::HelpEntry>>),
+    StatusLine,
 }
 
 pub enum Overlay {
@@ -357,6 +359,7 @@ pub struct App {
     pub(crate) naming: Option<crate::naming::Naming>,
     pub(crate) rewinds: Vec<crate::rewind::Rewind>,
     pub(crate) boundary: Option<crate::rewind::Before>,
+    pub(crate) slash: crate::slash::Slash,
 }
 
 pub async fn run(launch: Launch, terminal: TerminalSession) -> Result<()> {
@@ -1495,6 +1498,7 @@ impl App {
     }
 
     fn generated_event(&mut self, generation: u64, event: &TimedAgentEvent) -> Redraw {
+        self.slash.stream_events += 1;
         if generation == self.generation {
             self.agent_event(
                 &event.event,
@@ -1988,6 +1992,7 @@ impl App {
                         Err(error) => self.flash(format!("copy failed: {error}")),
                     }
                 }
+                self.terminal_request(terminal);
                 if std::mem::take(&mut self.toggle_mouse) {
                     let enabled = !terminal.mouse_capture();
                     drop(terminal.set_mouse_capture(enabled));
@@ -2052,7 +2057,10 @@ impl App {
                 };
                 selected || handled
             }
-            Event::Resize(..) => true,
+            Event::Resize(..) => {
+                self.slash.resizes += 1;
+                true
+            }
             Event::FocusGained | Event::FocusLost => {
                 terminal.set_focused(event == Event::FocusGained);
                 false
@@ -2703,6 +2711,9 @@ impl App {
                 }
                 Err(error) => self.notice(NoticeLevel::Error, error.to_string()),
             },
+            "fast" if argument == "on" => self.switch_tier(ServiceTier::Fast),
+            "fast" if argument == "off" => self.switch_tier(ServiceTier::Standard),
+            "ultrafast" => self.ultrafast(argument),
             "fast" | "tier" => {
                 let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
                 let tiers = capabilities.service_tiers().collect::<Vec<_>>();
@@ -2736,6 +2747,8 @@ impl App {
             "pass" => self.pass(argument),
             "resume" | "sessions" => self.open_session_picker(),
             "new" | "clear" => self.new_session(),
+            "reset" => self.reset_session(),
+            "fork" => self.open_rewind(),
             "agents" => self.agents_command(argument),
             name if self
                 .host
@@ -2749,31 +2762,11 @@ impl App {
             "stop" | "stop-agent" => self.stop_command(Scope::Main, argument),
             "compact" => self.compact(),
             "runner" => self.runner_command(argument),
-            "session" | "status" => {
-                let session = self.session_id().unwrap_or_else(|| "not started".into());
-                let store = if self.host.config.store.is_some() {
-                    "durable"
-                } else {
-                    "ephemeral"
-                };
-                let remote = self.runner_status();
-                let route = self
-                    .host
-                    .config
-                    .gateway
-                    .as_ref()
-                    .map_or_else(String::new, |gateway| format!(" · {}", gateway.describe()));
-                self.notice(
-                    NoticeLevel::Info,
-                    format!(
-                        "session {session} ({store}) · {} · thinking {} · {} · {} · {remote}{route}",
-                        self.route.label(&self.model),
-                        self.thinking,
-                        self.tier.as_str(),
-                        self.host.config.workspace.display()
-                    ),
-                );
-            }
+            "session" | "status" => self.status_report(),
+            "stats" => self.slash.terminal = Some(crate::slash::TerminalRequest::Stats),
+            "version" => self.version(),
+            "sound" => self.sound(argument),
+            "statusline" => self.statusline(argument),
             "id" => match self.session_id() {
                 Some(session) => {
                     self.notice(NoticeLevel::Info, format!("session {session}"));
@@ -2787,16 +2780,15 @@ impl App {
             "theme" if argument.is_empty() => self.open_theme_picker(),
             "theme" => self.set_theme(argument),
             "copy" => self.copy_last_reply(),
-            "context" => self.context_report(),
+            "context" | "usage" => self.context_report(),
             "skills" | "skill" => self.open_skills(),
-            "image" | "paste" => self.paste_image(),
-            "detach" => {
-                let count = self.attachments.len();
-                self.attachments.clear();
-                self.flash(format!("removed {count} attachment(s)"));
-            }
+            "image" | "img" => self.attach_image(argument),
+            "paste" => self.paste_image(),
+            "images" => self.images(argument),
+            "detach" => self.images("clear"),
             "mouse" => self.toggle_mouse = true,
-            "help" | "keys" | "?" => self.overlay = Some(Overlay::Help),
+            "help" => self.open_help(),
+            "keys" | "?" => self.overlay = Some(Overlay::Help),
             "quit" | "exit" | "q" => self.quit = true,
             "reload" | "restart" => self.request_reload(true),
             other => self.notice(
@@ -3198,6 +3190,12 @@ impl App {
                     self.rewind(rewind.clone());
                 }
             }
+            PickerPurpose::Help(entries) => {
+                if let Some(Some(entry)) = entries.get(index) {
+                    self.help_picked(entry);
+                }
+            }
+            PickerPurpose::StatusLine => self.statusline_picked(index),
             PickerPurpose::Recent(entries) => {
                 if let Some(entry) = entries.get(index) {
                     self.composer.set_text(entry.clone());

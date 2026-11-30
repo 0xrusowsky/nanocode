@@ -32,6 +32,7 @@ mod rewind;
 mod sessions;
 mod setup;
 mod side;
+mod slash;
 mod split;
 mod stream;
 mod telemetry;

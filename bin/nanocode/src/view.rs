@@ -179,8 +179,8 @@ pub const BINDINGS: [Binding; 39] = [
         action: "list, connect, listen, disconnect, stop-listening",
     },
     Binding {
-        keys: "F1 · /help",
-        action: "this help",
+        keys: "F1 · /keys",
+        action: "this help; /help browses every command",
     },
 ];
 
@@ -913,7 +913,15 @@ fn footer(app: &App) -> Line<'static> {
             Style::default().fg(theme.thinking_medium()),
         ));
     }
-    if let Some(session) = app.session_id() {
+    if app.slash.statusline.context {
+        spans.push(Span::styled(
+            format!(" · {} context tokens", app.mapper.last_usage().input),
+            Style::default().fg(theme.muted()),
+        ));
+    }
+    if app.slash.statusline.session
+        && let Some(session) = app.session_id()
+    {
         let short = session
             .get(session.len().saturating_sub(8)..)
             .unwrap_or(&session)
@@ -936,12 +944,14 @@ fn footer(app: &App) -> Line<'static> {
             Style::default().fg(theme.muted()),
         ));
     }
-    spans.push(Span::styled(
-        format!(
-            " · {}",
-            nanocode_tui::format::shorten_home(&app.host.config.workspace)
-        ),
-        Style::default().fg(theme.muted()),
-    ));
+    if app.slash.statusline.workspace {
+        spans.push(Span::styled(
+            format!(
+                " · {}",
+                nanocode_tui::format::shorten_home(&app.host.config.workspace)
+            ),
+            Style::default().fg(theme.muted()),
+        ));
+    }
     Line::from(spans)
 }

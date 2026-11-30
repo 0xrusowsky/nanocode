@@ -1,4 +1,4 @@
-pub const COMMANDS: [(&str, &str, &str); 39] = [
+pub const COMMANDS: [(&str, &str, &str); 53] = [
     (
         "/model",
         "[model]",
@@ -21,8 +21,13 @@ pub const COMMANDS: [(&str, &str, &str); 39] = [
     ),
     (
         "/fast",
-        "[standard|fast|ultrafast]",
-        "set the service tier, or cycle it",
+        "[on|off|standard|fast|ultrafast]",
+        "turn Fast mode on or off, set the service tier, or cycle it",
+    ),
+    (
+        "/ultrafast",
+        "[on|off|status]",
+        "turn the Ultrafast tier on or off; alone or with status shows it",
     ),
     (
         "/btw",
@@ -57,9 +62,19 @@ pub const COMMANDS: [(&str, &str, &str); 39] = [
     ),
     ("/new", "", "start a new session"),
     (
+        "/reset",
+        "",
+        "start a new session and stop running shell commands",
+    ),
+    (
         "/rename",
         "[title]",
         "name this session; alone names it from its latest messages",
+    ),
+    (
+        "/fork",
+        "",
+        "start a new session from before a chosen prompt, with that prompt in the composer",
     ),
     (
         "/agents",
@@ -72,10 +87,26 @@ pub const COMMANDS: [(&str, &str, &str); 39] = [
         "",
         "token usage for the last turn and the session",
     ),
+    (
+        "/usage",
+        "",
+        "token usage for the last turn and the session",
+    ),
     ("/copy", "", "copy the last reply to the clipboard"),
     ("/theme", "[auto|dark|light]", "choose the theme"),
     ("/skills", "", "insert a skill from this workspace"),
-    ("/image", "", "attach an image from the clipboard"),
+    (
+        "/image",
+        "[path]",
+        "attach an image file; alone attaches the clipboard image",
+    ),
+    ("/img", "[path]", "attach an image file (alias of /image)"),
+    (
+        "/images",
+        "[clear]",
+        "list pending images, or remove them with clear",
+    ),
+    ("/paste", "", "attach an image from the clipboard"),
     ("/detach", "", "remove pending image attachments"),
     (
         "/default",
@@ -83,6 +114,27 @@ pub const COMMANDS: [(&str, &str, &str); 39] = [
         "show or save the harness, model, thinking and tier new sessions start with, as nc default does",
     ),
     ("/session", "", "show session, model and tool details"),
+    (
+        "/status",
+        "",
+        "show the session id, model, harness, workspace and tools",
+    ),
+    (
+        "/stats",
+        "",
+        "show terminal rendering counters: bytes written, frames, repaints, resizes and stream events",
+    ),
+    ("/version", "", "show the installed version"),
+    (
+        "/statusline",
+        "[context|session|workspace]",
+        "choose which fields the footer shows, or toggle the one you name",
+    ),
+    (
+        "/sound",
+        "[on|off]",
+        "turn the bell or notification for finished turns on or off; alone toggles it",
+    ),
     (
         "/id",
         "",
@@ -104,7 +156,12 @@ pub const COMMANDS: [(&str, &str, &str); 39] = [
         "",
         "toggle mouse capture for native text selection",
     ),
-    ("/help", "", "show key bindings"),
+    (
+        "/help",
+        "",
+        "browse every command; type to filter by name, description or section",
+    ),
+    ("/keys", "", "show key bindings"),
     ("/clear", "", "start a new session"),
     (
         "/collapse",
@@ -138,6 +195,7 @@ pub const COMMANDS: [(&str, &str, &str); 39] = [
         "restart all nc windows with the newest binary, continuing active turns and queued prompts",
     ),
     ("/quit", "", "exit nanocode"),
+    ("/exit", "", "exit nanocode (alias of /quit)"),
 ];
 
 use std::borrow::Cow;
