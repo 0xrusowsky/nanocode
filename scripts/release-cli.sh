@@ -90,8 +90,13 @@ cua_app() {
   "$driver" write-app "$app" "$driver"
   codesign --force --options runtime --timestamp --sign "$identity" --identifier xyz.nanocode.computer-use "$app"
   ditto -c -k --keepParent "$app" "$work/notarize.zip"
-  xcrun notarytool submit "$work/notarize.zip" --keychain-profile nanocode-notary --wait --output-format json > "$work/notarize.json"
-  python3 -c 'import json, sys; answer = json.load(open(sys.argv[1])); sys.exit(0 if answer.get("status") == "Accepted" else "release-cli.sh: notarizing the computer use app ended " + str(answer.get("status")) + "; xcrun notarytool log " + str(answer.get("id")) + " --keychain-profile nanocode-notary says why")' "$work/notarize.json"
+  if [ -n "${NANOCODE_NOTARY_KEY:-}" ]; then
+    set -- --key "$NANOCODE_NOTARY_KEY" --key-id "$NANOCODE_NOTARY_KEY_ID" --issuer "$NANOCODE_NOTARY_ISSUER"
+  else
+    set -- --keychain-profile nanocode-notary
+  fi
+  xcrun notarytool submit "$work/notarize.zip" "$@" --wait --output-format json > "$work/notarize.json"
+  python3 -c 'import json, sys; answer = json.load(open(sys.argv[1])); sys.exit(0 if answer.get("status") == "Accepted" else "release-cli.sh: notarizing the computer use app ended " + str(answer.get("status")) + "; xcrun notarytool log " + str(answer.get("id")) + " says why")' "$work/notarize.json"
   xcrun stapler staple "$app" >&2
   "$driver" verify-app "$app"
   spctl --assess --type execute "$app"
