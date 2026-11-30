@@ -822,6 +822,9 @@ default_table='
 1 canary_durable_copy_drops_legacy canary:16 --scenario durable --mutation copy_drops_legacy
 1 canary_durable_drop_skips_copy_check canary:16 --scenario durable --mutation drop_skips_copy_check
 1 canary_durable_copy_state_unnamed canary:16 --scenario durable --mutation copy_state_unnamed
+1 canary_durable_tail_rewritten canary:16 --scenario durable --mutation tail_rewritten
+1 canary_durable_load_skips_tail canary:16 --scenario durable --mutation load_skips_tail
+1 canary_durable_fold_drops_tail canary:16 --scenario durable --mutation fold_drops_tail
 4 scale pass --scenario scale
 1 scale_twice pass --scenario scale --twice
 1 canary_scale_global_lock canary:16 --scenario scale --mutation global_lock

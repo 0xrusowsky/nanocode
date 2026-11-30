@@ -18,6 +18,10 @@ pub enum Mutation {
     RowsDropUnchecked,
     RowsCopyStateUnnamed,
     ContentRefDropped,
+    RowsTailRewritten,
+    RowsLoadSkipsTail,
+    RowsFoldDropsTail,
+    RowsTailUnreleasedDefault,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -32,6 +36,7 @@ pub fn mutated(mutation: Mutation) -> bool {
 
 std::thread_local! {
     static STATE_FORMATS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAIL_ROWS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn release_state_formats(released: bool) {
@@ -45,4 +50,17 @@ pub fn release_state_formats(released: bool) {
 
 pub(crate) fn state_formats_released() -> bool {
     STATE_FORMATS_RELEASED.get()
+}
+
+pub fn release_tail_rows(released: bool) {
+    TAIL_ROWS_RELEASED.set(released);
+    assert_eq!(
+        TAIL_ROWS_RELEASED.get(),
+        released,
+        "a seed's thread holds the row tail formats it released"
+    );
+}
+
+pub(crate) fn tail_rows_released() -> bool {
+    TAIL_ROWS_RELEASED.get()
 }

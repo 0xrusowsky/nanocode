@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -27,6 +27,13 @@ const SEAL_BYTES: usize = 16 * 1024;
 
 const ROWS: &str = "state_rows";
 const PAGES: &str = "state_pages";
+
+const TAIL_PAGES: u64 = (i64::MAX as u64 >> 1) + 1;
+
+const TAIL_RELEASES: [(Tail, Option<&str>); 2] =
+    [(Tail::Column, Some("build-b9cf33f")), (Tail::Rows, None)];
+
+const DEFAULT_TAIL: Tail = Tail::Column;
 
 const SCHEMA: [&[&str]; 2] = [
     &[
@@ -184,8 +191,16 @@ const PAGE: Dialects = [
     "SELECT CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text AND page = CAST($2::text AS BIGINT)",
 ];
 const BODIES: Dialects = [
-    "SELECT body FROM state_pages WHERE id = ?1 ORDER BY page",
-    "SELECT CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text ORDER BY page",
+    "SELECT CAST(page AS TEXT), body FROM state_pages WHERE id = ?1 ORDER BY page",
+    "SELECT CAST(page AS TEXT), CASE WHEN substr(body, 1, 1) = decode('0a', 'hex') THEN chr(10) || encode(substr(body, 2), 'base64') ELSE convert_from(body, 'UTF8') END FROM state_pages WHERE id = $1::text ORDER BY page",
+];
+const TAIL_ROW: Dialects = [
+    "INSERT INTO state_pages (id, page, keys, body) SELECT id, CAST(?5 AS INTEGER), ?6, ?7 FROM state_rows WHERE id = ?1 AND owner = ?2 AND fence = CAST(?3 AS INTEGER) AND revision = CAST(?4 AS INTEGER)",
+    "INSERT INTO state_pages (id, page, keys, body) SELECT id, CAST($5::text AS BIGINT), $6::text, CASE WHEN left($7::text, 1) = chr(10) THEN decode('0a', 'hex') || decode(substr($7::text, 2), 'base64') ELSE convert_to($7::text, 'UTF8') END FROM state_rows WHERE id = $1::text AND owner = $2::text AND fence = CAST($3::text AS BIGINT) AND revision = CAST($4::text AS BIGINT)",
+];
+const DROP_ROWS: Dialects = [
+    "DELETE FROM state_pages WHERE id = ?1 AND page IN (SELECT CAST(value AS INTEGER) FROM json_each(?6)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = ?1 AND revision = CAST(?2 AS INTEGER) AND pages = CAST(?3 AS INTEGER) AND owner = ?4 AND fence = CAST(?5 AS INTEGER))",
+    "DELETE FROM state_pages WHERE id = $1::text AND page IN (SELECT CAST(dropped.value AS BIGINT) FROM json_array_elements_text($6::text::json) AS dropped (value)) AND EXISTS (SELECT 1 FROM state_rows WHERE id = $1::text AND revision = CAST($2::text AS BIGINT) AND pages = CAST($3::text AS BIGINT) AND owner = $4::text AND fence = CAST($5::text AS BIGINT))",
 ];
 const SIZE: Dialects = [
     "SELECT CAST(COALESCE(length(CAST(payload AS BLOB)), 0) + length(CAST(tail AS BLOB)) + COALESCE((SELECT SUM(length(CAST(body AS BLOB))) FROM state_pages WHERE state_pages.id = state_rows.id), 0) AS TEXT) FROM state_rows WHERE id = ?1",
@@ -309,6 +324,56 @@ fn format_in(schema: &str) -> &'static Format {
     FORMATS.update(|formats| *formats.entry(schema.to_owned()).or_insert(format))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tail {
+    Column,
+    Rows,
+}
+
+impl Tail {
+    #[must_use]
+    pub const fn format(self) -> u8 {
+        match self {
+            Self::Column => 1,
+            Self::Rows => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn releases() -> Vec<(u8, Option<&'static str>)> {
+        TAIL_RELEASES
+            .iter()
+            .map(|(tail, release)| (tail.format(), *release))
+            .collect()
+    }
+
+    fn released(self) -> bool {
+        crate::sim::tail_rows_released()
+            || TAIL_RELEASES
+                .iter()
+                .any(|(tail, release)| *tail == self && release.is_some())
+    }
+
+    #[must_use]
+    pub fn writable() -> Self {
+        if crate::sim::mutated(crate::sim::Mutation::RowsTailUnreleasedDefault) {
+            return Self::Rows;
+        }
+        assert!(
+            DEFAULT_TAIL.released(),
+            "a release reads the default row tail format"
+        );
+        DEFAULT_TAIL
+    }
+}
+
+fn tail_page(revision: u64) -> Result<u64, StoreError> {
+    TAIL_PAGES
+        .checked_add(revision)
+        .filter(|page| i64::try_from(*page).is_ok())
+        .ok_or_else(|| StoreError::NotCommitted("row store revision overflow".to_owned()))
+}
+
 #[derive(Default)]
 struct Held {
     values: HashMap<Arc<str>, Arc<str>>,
@@ -318,6 +383,8 @@ struct Held {
     revision: u64,
     sealed: HashMap<Arc<str>, u64>,
     listed: HashSet<u64>,
+    recent: VecDeque<(Arc<str>, usize)>,
+    recent_bytes: usize,
     used: u64,
 }
 
@@ -366,6 +433,24 @@ enum Applied {
         page: u64,
         keys: Vec<Arc<str>>,
     },
+    Tailed {
+        state: Arc<str>,
+        revision: u64,
+        page: u64,
+        records: Vec<(Arc<str>, Arc<str>)>,
+    },
+}
+
+impl Applied {
+    fn state(&self) -> &Arc<str> {
+        match self {
+            Self::Moved { state, .. }
+            | Self::Appended { state, .. }
+            | Self::Sealed { state, .. }
+            | Self::Put { state, .. }
+            | Self::Tailed { state, .. } => state,
+        }
+    }
 }
 
 struct Loaded {
@@ -402,10 +487,10 @@ impl Index {
             .map(|held| held.listed.iter().copied().collect())
     }
 
-    fn current(&self, state: &str, bytes: usize, pages: u64) -> Option<bool> {
-        self.states
-            .get(state)
-            .map(|held| held.bytes == bytes && held.pages == pages)
+    fn current(&self, state: &str, bytes: usize, pages: u64, revision: u64) -> Option<bool> {
+        self.states.get(state).map(|held| {
+            held.bytes == bytes && held.pages == pages && held.revision == revision
+        })
     }
 
     fn find(&mut self, state: &str, key: &str) -> Option<Found> {
@@ -442,63 +527,88 @@ impl Index {
     fn apply(&mut self, applied: Applied) -> Option<Arc<str>> {
         self.clock += 1;
         let clock = self.clock;
-        let (state, added, stale) = match applied {
-            Applied::Moved { state, revision } => {
-                let held = self.states.get_mut(&state)?;
+        let state = Arc::clone(applied.state());
+        let held = self.states.get_mut(&state)?;
+        let before = held.keys();
+        let stale = match applied {
+            Applied::Moved { revision, .. } => {
                 held.revision = revision;
-                (state, 0, false)
+                false
             }
             Applied::Appended {
-                state,
                 revision,
                 bytes,
                 records,
+                ..
             } => {
-                let held = self.states.get_mut(&state)?;
                 held.revision = revision;
                 held.bytes += bytes;
-                let added = records.len();
                 for (key, value) in records {
                     held.tail.push(Arc::clone(&key));
                     held.values.insert(key, value);
                 }
-                (state, added, false)
+                false
             }
             Applied::Sealed {
-                state,
                 revision,
                 page,
                 keys,
+                ..
             } => {
-                let held = self.states.get_mut(&state)?;
                 let stale = held.pages != page;
                 held.revision = revision;
                 held.values.clear();
+                held.recent.clear();
+                held.recent_bytes = 0;
                 held.bytes = 0;
                 held.pages = page + 1;
                 held.listed.insert(page);
-                let added = keys.len();
                 for key in std::mem::take(&mut held.tail).into_iter().chain(keys) {
                     held.sealed.insert(key, page);
                 }
-                (state, added, stale)
+                stale
             }
-            Applied::Put { state, page, keys } => {
-                let held = self.states.get_mut(&state)?;
+            Applied::Put { page, keys, .. } => {
                 let stale = held.pages != page;
                 held.pages = page + 1;
                 held.listed.insert(page);
-                let added = keys.len();
                 for key in keys {
                     held.sealed.insert(key, page);
                 }
-                (state, added, stale)
+                stale
+            }
+            Applied::Tailed {
+                revision,
+                page,
+                records,
+                ..
+            } => {
+                held.revision = revision;
+                held.listed.insert(page);
+                for (key, value) in records {
+                    let bytes = record_bytes(&key, value.len());
+                    held.sealed.insert(Arc::clone(&key), page);
+                    held.values.insert(Arc::clone(&key), value);
+                    held.recent.push_back((key, bytes));
+                    held.recent_bytes += bytes;
+                }
+                while held.recent_bytes > SEAL_BYTES {
+                    let Some((key, bytes)) = held.recent.pop_front() else {
+                        break;
+                    };
+                    held.recent_bytes -= bytes;
+                    held.values.remove(&key);
+                }
+                false
             }
         };
-        self.keys += added;
-        if let Some(held) = self.states.get_mut(&state) {
-            held.used = clock;
-        }
+        held.used = clock;
+        let after = held.keys();
+        assert!(
+            self.keys >= before,
+            "the row index counts every key an applied state held"
+        );
+        self.keys = self.keys - before + after;
         stale.then_some(state)
     }
 
@@ -516,6 +626,8 @@ impl Index {
         }
         let before = held.keys();
         held.values.clear();
+        held.recent.clear();
+        held.recent_bytes = 0;
         held.tail.clear();
         for (key, value) in records {
             held.tail.push(Arc::clone(&key));
@@ -524,11 +636,17 @@ impl Index {
         held.bytes = loaded.tail.len();
         held.pages = loaded.pages;
         held.revision = loaded.revision;
-        let present: HashSet<u64> = loaded.listed.iter().map(|(page, _)| *page).collect();
+        let skips = crate::sim::mutated(crate::sim::Mutation::RowsLoadSkipsTail);
+        let listed: Listed = loaded
+            .listed
+            .into_iter()
+            .filter(|(page, _)| !(skips && *page >= TAIL_PAGES))
+            .collect();
+        let present: HashSet<u64> = listed.iter().map(|(page, _)| *page).collect();
         if held.listed.iter().any(|page| !present.contains(page)) {
             held.sealed.retain(|_, page| present.contains(page));
         }
-        for (page, keys) in loaded.listed {
+        for (page, keys) in listed {
             for key in keys.into_iter().flatten() {
                 held.sealed.insert(key.into(), page);
             }
@@ -588,6 +706,7 @@ pub struct RowStore<H: ?Sized> {
     codec: Option<Arc<dyn PageCodec>>,
     lent: bool,
     lease: Option<Lease>,
+    tail: Tail,
 }
 
 impl<H: ?Sized> Clone for RowStore<H> {
@@ -602,6 +721,7 @@ impl<H: ?Sized> Clone for RowStore<H> {
             codec: self.codec.clone(),
             lent: self.lent,
             lease: self.lease,
+            tail: self.tail,
         }
     }
 }
@@ -660,6 +780,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
             codec: None,
             lent: false,
             lease: None,
+            tail: Tail::writable(),
         }
     }
 
@@ -697,6 +818,17 @@ impl<H: Sql + ?Sized> RowStore<H> {
             || (String::new(), String::new()),
             |lease| (lease.ttl_ms.to_string(), lease.grace_ms.to_string()),
         )
+    }
+
+    pub fn tail(mut self, tail: Tail) -> Result<Self, StoreError> {
+        if !tail.released() {
+            return Err(StoreError::Backend(format!(
+                "row tail format {} has no release that reads it, so nothing writes it yet",
+                tail.format()
+            )));
+        }
+        self.tail = tail;
+        Ok(self)
     }
 
     #[must_use]
@@ -754,6 +886,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
             codec: self.codec.clone(),
             lent: true,
             lease: self.lease,
+            tail: self.tail,
         }
     }
 
@@ -1210,7 +1343,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
             let current = self
                 .index
                 .call(move |index| {
-                    let current = index.current(&state, bytes, pages);
+                    let current = index.current(&state, bytes, pages, revision);
                     if current.is_none() && bytes == 0 && pages == 0 {
                         index.states.insert(
                             state,
@@ -1370,28 +1503,36 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 let (write, (fresh, sealing, _)) = (*write).zip(fresh)?;
                 let sealing = sealing.filter(|_| !(self.lent && fresh.is_empty()));
                 let tail = sealing.as_ref().map_or(0, |sealing| sealing.bytes);
-                let added = fresh.iter().map(|at| {
-                    let record = &write.records[*at];
-                    (record.key.as_str(), &*record.value)
-                });
-                let (page, encoded) = match sealing {
+                let added = || {
+                    fresh.iter().map(|at| {
+                        let record = &write.records[*at];
+                        (record.key.as_str(), &*record.value)
+                    })
+                };
+                let rows = self.tail == Tail::Rows
+                    && !self.lent
+                    && !crate::sim::mutated(crate::sim::Mutation::RowsTailRewritten);
+                let shape = match sealing {
+                    _ if rows && fresh.is_empty() => Shape::Moved,
+                    _ if rows => Shape::Tailed(self.tail_row(write.revision, added())),
                     Some(sealing) => {
                         let mut records: Vec<(&str, &str)> = sealing
                             .records
                             .iter()
                             .map(|(key, value)| (&**key, &**value))
                             .collect();
-                        records.extend(added);
-                        let page = keys_json(records.iter().map(|(key, _)| *key))
-                            .and_then(|keys| Ok((keys, self.pack(records.iter().copied())?)));
-                        (Some(page), String::new())
+                        records.extend(added());
+                        Shape::Sealed(
+                            keys_json(records.iter().map(|(key, _)| *key))
+                                .and_then(|keys| Ok((keys, self.pack(records.iter().copied())?))),
+                        )
                     }
-                    None => (None, encode_records(added)),
+                    None if fresh.is_empty() => Shape::Moved,
+                    None => Shape::Appended(encode_records(added())),
                 };
                 Some(Planned {
                     fresh,
-                    encoded,
-                    page,
+                    shape,
                     counters: [
                         write.owner.fence().to_string(),
                         write.expected.to_string(),
@@ -1404,18 +1545,33 @@ impl<H: Sql + ?Sized> RowStore<H> {
             .collect())
     }
 
+    fn tail_row<'a>(
+        &self,
+        revision: u64,
+        records: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<TailRow, StoreError> {
+        let page = tail_page(revision)?;
+        let records: Vec<(&str, &str)> = records.collect();
+        Ok(TailRow {
+            page,
+            number: page.to_string(),
+            keys: keys_json(records.iter().map(|(key, _)| *key))?,
+            body: self.pack(records.into_iter())?,
+        })
+    }
+
     fn statements<'a>(
         &self,
         write: &'a Write<'a>,
         planned: &'a Planned,
         out: &mut Vec<SqlStatement<'a>>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
         let owner = write.owner.owner_id().as_str();
         let [fence, expected, revision, tail, ttl] = &planned.counters;
         let fenced = vec![write.state_id, owner, fence.as_str(), expected.as_str()];
         let head = [fenced.clone(), vec![revision.as_str(), write.payload]].concat();
-        match &planned.page {
-            Some(page) => {
+        match &planned.shape {
+            Shape::Sealed(page) => {
                 let (keys, body) = page.as_ref().map_err(Clone::clone)?;
                 let page = [fenced, vec![keys.as_str(), body.as_str()]].concat();
                 if self.lent {
@@ -1428,39 +1584,63 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     );
                 }
             }
-            None if planned.fresh.is_empty() => {
-                out.push(self.statement(&MOVE, [head, vec![ttl.as_str()]].concat()))
-            }
-            None => out.push(self.statement(
+            Shape::Moved => out.push(self.statement(&MOVE, [head, vec![ttl.as_str()]].concat())),
+            Shape::Appended(encoded) => out.push(self.statement(
                 &APPEND,
-                [head, vec![planned.encoded.as_str(), ttl.as_str()]].concat(),
+                [head, vec![encoded.as_str(), ttl.as_str()]].concat(),
             )),
+            Shape::Tailed(row) => {
+                let row = row.as_ref().map_err(Clone::clone)?;
+                out.push(self.statement(&MOVE, [head, vec![ttl.as_str()]].concat()));
+                let landed = out.len() - 1;
+                out.push(self.statement(
+                    &TAIL_ROW,
+                    vec![
+                        write.state_id,
+                        owner,
+                        fence.as_str(),
+                        revision.as_str(),
+                        row.number.as_str(),
+                        row.keys.as_str(),
+                        row.body.as_str(),
+                    ],
+                ));
+                return Ok(landed);
+            }
         }
-        Ok(())
+        Ok(out.len() - 1)
     }
 
-    fn applied(write: &Write<'_>, planned: &Planned, revision: u64, pages: u64) -> Applied {
+    fn applied(write: &Write<'_>, planned: &Planned, revision: u64, pages: u64) -> Option<Applied> {
         let state: Arc<str> = write.state_id.into();
         let fresh = planned.fresh.iter().map(|at| &write.records[*at]);
-        if planned.page.is_some() {
-            return Applied::Sealed {
+        let records = || {
+            fresh
+                .clone()
+                .map(|record| (record.key.as_str().into(), Arc::clone(&record.value)))
+                .collect()
+        };
+        Some(match &planned.shape {
+            Shape::Sealed(_) => Applied::Sealed {
                 state,
                 revision,
                 page: pages.saturating_sub(1),
-                keys: fresh.map(|record| record.key.as_str().into()).collect(),
-            };
-        }
-        if planned.fresh.is_empty() {
-            return Applied::Moved { state, revision };
-        }
-        Applied::Appended {
-            state,
-            revision,
-            bytes: planned.encoded.len(),
-            records: fresh
-                .map(|record| (record.key.as_str().into(), Arc::clone(&record.value)))
-                .collect(),
-        }
+                keys: fresh.clone().map(|record| record.key.as_str().into()).collect(),
+            },
+            Shape::Moved => Applied::Moved { state, revision },
+            Shape::Appended(encoded) => Applied::Appended {
+                state,
+                revision,
+                bytes: encoded.len(),
+                records: records(),
+            },
+            Shape::Tailed(row) => Applied::Tailed {
+                state,
+                revision,
+                page: row.as_ref().ok()?.page,
+                records: records(),
+            },
+        })
     }
 
     async fn apply(&mut self, applied: Vec<Applied>) -> Result<(), StoreError> {
@@ -1507,12 +1687,16 @@ impl<H: Sql + ?Sized> RowStore<H> {
             .flatten()
             .ok_or_else(|| invalid("a row store write was not planned"))?;
         let mut statements = Vec::with_capacity(2);
-        self.statements(&write, &planned, &mut statements)?;
+        let landed = self.statements(&write, &planned, &mut statements)?;
         let results = self.settled(settle, "replace", statements).await?;
-        match Self::landed(results.last())? {
+        match Self::landed(results.get(landed))? {
             Some((revision, pages)) => {
-                self.apply(vec![Self::applied(&write, &planned, revision, pages)])
-                    .await?;
+                self.apply(
+                    Self::applied(&write, &planned, revision, pages)
+                        .into_iter()
+                        .collect(),
+                )
+                .await?;
                 Ok(revision)
             }
             None => Err(self
@@ -1569,8 +1753,8 @@ impl<H: Sql + ?Sized> RowStore<H> {
                 continue;
             };
             match self.statements(write, planned, &mut statements) {
-                Ok(()) => {
-                    ends.push(Some(statements.len() - 1));
+                Ok(landed) => {
+                    ends.push(Some(landed));
                     failures.push(None);
                 }
                 Err(error) => {
@@ -1608,7 +1792,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
             match Self::landed(ends[index].and_then(|end| results.get(end))) {
                 Ok(Some((revision, pages))) => {
                     if let Some(planned) = &planned[index] {
-                        applied.push(Self::applied(write, planned, revision, pages));
+                        applied.extend(Self::applied(write, planned, revision, pages));
                     }
                     outcomes.push(Ok(Committed {
                         revision,
@@ -1712,28 +1896,38 @@ impl<H: Sql + ?Sized> RowStore<H> {
             return Ok(None);
         };
         let (tail, pages, revision) = (text(row, 0)?, counter(row, 1)?, counter(row, 2)?);
-        let mut seen = HashSet::new();
-        let (mut released, mut dead_bytes, mut live_bytes) = (0, 0, 0);
-        let mut kept = Vec::new();
-        let mut page: Vec<(&str, &str)> = Vec::new();
-        let mut bytes = 0;
-        let mut seal = |page: &mut Vec<(&str, &str)>| -> Result<(), StoreError> {
-            kept.push((
-                keys_json(page.iter().map(|(key, _)| *key))?,
-                self.pack(page.drain(..))?,
-            ));
-            Ok(())
-        };
         let mut unpacked = false;
         let mut bodies = Vec::with_capacity(results[1].len() + 1);
         for row in &results[1] {
-            let body = self.unpack(text(row, 0)?)?;
+            let body = self.unpack(text(row, 1)?)?;
             unpacked |= self.codec.is_some() && matches!(body, Cow::Borrowed(_));
-            bodies.push(body);
+            bodies.push((Some(counter(row, 0)?), body));
         }
-        bodies.push(Cow::Borrowed(tail));
-        for body in &bodies {
-            for (key, value) in decode_records(body)? {
+        bodies.push((None, Cow::Borrowed(tail)));
+        let mut seen = HashSet::new();
+        let (mut released, mut dead_bytes, mut live_bytes) = (0, 0, 0);
+        let mut kept = Packer::default();
+        let mut folding: Vec<(u64, Vec<(&str, &str)>)> = Vec::new();
+        let mut column = Vec::new();
+        let mut tail_bytes = 0;
+        for (page, body) in &bodies {
+            let records = decode_records(body)?;
+            let size: usize = records
+                .iter()
+                .map(|(key, value)| record_bytes(key, value.len()))
+                .sum();
+            match page {
+                Some(page) if *page >= TAIL_PAGES && size < SEAL_BYTES => {
+                    tail_bytes += size;
+                    folding.push((*page, records.clone()));
+                }
+                Some(_) => {}
+                None => {
+                    tail_bytes += size;
+                    column.clone_from(&records);
+                }
+            }
+            for (key, value) in records {
                 if !seen.insert(key) {
                     continue;
                 }
@@ -1744,25 +1938,36 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     continue;
                 }
                 live_bytes += size;
-                bytes += size;
-                page.push((key, value));
-                if bytes > SEAL_BYTES {
-                    seal(&mut page)?;
-                    bytes = 0;
-                }
+                kept.push(self, key, value)?;
             }
         }
-        if !page.is_empty() {
-            seal(&mut page)?;
-        }
+        let rewrite = unpacked || (dead_bytes > 0 && dead_bytes >= live_bytes);
+        let plan = if rewrite {
+            Plan::Rewrite
+        } else if tail_bytes > SEAL_BYTES {
+            let rows: Vec<u64> = folding.iter().map(|(page, _)| *page).collect();
+            if crate::sim::mutated(crate::sim::Mutation::RowsFoldDropsTail) {
+                folding.pop();
+            }
+            let mut folded = Packer::default();
+            for (key, value) in folding.into_iter().flat_map(|(_, records)| records).chain(column) {
+                folded.push(self, key, value)?;
+            }
+            Plan::Fold {
+                pages: folded.finish(self)?,
+                rows,
+            }
+        } else {
+            Plan::Keep
+        };
         Ok(Some(Examined {
             state: state_id.to_owned(),
             revision,
             pages,
-            kept,
+            kept: kept.finish(self)?,
+            plan,
             released,
             deleted: results[1].len() as u64,
-            worth: unpacked || (dead_bytes > 0 && dead_bytes >= live_bytes),
         }))
     }
 
@@ -1794,24 +1999,52 @@ impl<H: Sql + ?Sized> RowStore<H> {
             &KEPT,
             [fenced.clone(), owned.clone(), vec![ttl.as_str()]].concat(),
         );
-        if !examined.worth {
-            let results = self.transaction("keep", vec![head]).await?;
-            return Ok(results
-                .last()
-                .map(|rows| single(rows))
-                .transpose()?
-                .flatten()
-                .map(|_| Collected::default()));
-        }
-        let numbers: Vec<String> = (0..examined.kept.len() as u64)
+        let (written, dropped, collected) = match &examined.plan {
+            Plan::Keep => {
+                let results = self.transaction("keep", vec![head]).await?;
+                return Ok(results
+                    .last()
+                    .map(|rows| single(rows))
+                    .transpose()?
+                    .flatten()
+                    .map(|_| Collected::default()));
+            }
+            Plan::Fold { pages, rows } => (
+                pages,
+                Some(keys_json(rows.iter().map(u64::to_string))?),
+                Collected {
+                    released: 0,
+                    deleted: rows.len() as u64,
+                },
+            ),
+            Plan::Rewrite => (
+                &examined.kept,
+                None,
+                Collected {
+                    released: examined.released,
+                    deleted: examined.deleted,
+                },
+            ),
+        };
+        let numbers: Vec<String> = (0..written.len() as u64)
             .map(|at| (examined.pages + at).to_string())
             .collect();
-        let after = (examined.pages + (examined.kept.len() as u64).max(1)).to_string();
-        let mut statements = vec![
-            head,
-            self.statement(&DROP_PAGES, [fenced.clone(), owned.clone()].concat()),
-        ];
-        for (number, (keys, body)) in numbers.iter().zip(&examined.kept) {
+        let grown = match dropped {
+            Some(_) => written.len() as u64,
+            None => (written.len() as u64).max(1),
+        };
+        let after = (examined.pages + grown).to_string();
+        let mut statements = vec![head];
+        match &dropped {
+            Some(dropped) => statements.push(self.statement(
+                &DROP_ROWS,
+                [fenced.clone(), owned.clone(), vec![dropped.as_str()]].concat(),
+            )),
+            None => statements.push(
+                self.statement(&DROP_PAGES, [fenced.clone(), owned.clone()].concat()),
+            ),
+        }
+        for (number, (keys, body)) in numbers.iter().zip(written) {
             statements.push(
                 self.statement(
                     &KEEP_PAGE,
@@ -1838,10 +2071,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
         if !self.lent {
             self.load(state_id).await?;
         }
-        Ok(Some(Collected {
-            released: examined.released,
-            deleted: examined.deleted,
-        }))
+        Ok(Some(collected))
     }
 
     pub async fn collect(
@@ -1861,7 +2091,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
         if examined.revision != revision {
             return Ok(None);
         }
-        examined.worth = true;
+        examined.plan = Plan::Rewrite;
         self.compact(&examined, owner).await
     }
 
@@ -1876,9 +2106,60 @@ pub struct Examined {
     revision: u64,
     pages: u64,
     kept: Vec<(String, String)>,
+    plan: Plan,
     released: u64,
     deleted: u64,
-    worth: bool,
+}
+
+enum Plan {
+    Keep,
+    Fold {
+        pages: Vec<(String, String)>,
+        rows: Vec<u64>,
+    },
+    Rewrite,
+}
+
+#[derive(Default)]
+struct Packer<'a> {
+    page: Vec<(&'a str, &'a str)>,
+    bytes: usize,
+    pages: Vec<(String, String)>,
+}
+
+impl<'a> Packer<'a> {
+    fn push<H: Sql + ?Sized>(
+        &mut self,
+        store: &RowStore<H>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Result<(), StoreError> {
+        self.bytes += record_bytes(key, value.len());
+        self.page.push((key, value));
+        if self.bytes > SEAL_BYTES {
+            self.seal(store)?;
+        }
+        Ok(())
+    }
+
+    fn seal<H: Sql + ?Sized>(&mut self, store: &RowStore<H>) -> Result<(), StoreError> {
+        self.pages.push((
+            keys_json(self.page.iter().map(|(key, _)| *key))?,
+            store.pack(self.page.drain(..))?,
+        ));
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn finish<H: Sql + ?Sized>(
+        mut self,
+        store: &RowStore<H>,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if !self.page.is_empty() {
+            self.seal(store)?;
+        }
+        Ok(self.pages)
+    }
 }
 
 impl Examined {
@@ -1889,7 +2170,7 @@ impl Examined {
 
     #[must_use]
     pub const fn worth(&self) -> bool {
-        self.worth
+        !matches!(self.plan, Plan::Keep)
     }
 }
 
@@ -1904,9 +2185,22 @@ struct Write<'a> {
 
 struct Planned {
     fresh: Vec<usize>,
-    encoded: String,
-    page: Option<Result<(String, String), StoreError>>,
+    shape: Shape,
     counters: [String; 5],
+}
+
+enum Shape {
+    Moved,
+    Appended(String),
+    Sealed(Result<(String, String), StoreError>),
+    Tailed(Result<TailRow, StoreError>),
+}
+
+struct TailRow {
+    page: u64,
+    number: String,
+    keys: String,
+    body: String,
 }
 
 pub trait PageCodec: MaybeSend + MaybeSync {
@@ -2104,6 +2398,7 @@ impl<H: Sql + ?Sized> StateStore for RowStore<H> {
             codec: self.codec.clone(),
             lent: self.lent,
             lease: self.lease,
+            tail: self.tail,
         }))
     }
 
@@ -2120,6 +2415,7 @@ impl<H: Sql + ?Sized> StateStore for RowStore<H> {
             codec: self.codec.clone(),
             lent: self.lent,
             lease: self.lease,
+            tail: self.tail,
         }))
     }
 }
