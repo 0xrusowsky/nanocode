@@ -11,8 +11,9 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    Digest, Fact, FactSink, FoldError, InputKind, Marker, OwnedFact, Snapshot as FoldSnapshot,
-    SqlStatement, StoreError, StoreFuture, StoredFact, VALUE_INLINE_BYTES, Value,
+    Digest, Fact, FactSink, FoldError, Input, InputKind, Marker, OwnedFact,
+    Snapshot as FoldSnapshot, SqlStatement, StoreError, StoreFuture, StoredFact,
+    VALUE_INLINE_BYTES, Value,
 };
 #[cfg(not(target_family = "wasm"))]
 use nanocode_sync::future::Shared;
@@ -3071,6 +3072,7 @@ fn ahead_limit(limit: Option<usize>) -> Option<usize> {
 impl Ahead {
     fn of(
         buffer: &[Record],
+        fold: &Fold,
         spare: &mut codec::Spare,
         limit: Option<usize>,
     ) -> Result<Option<Self>, StoreError> {
@@ -3083,10 +3085,12 @@ impl Ahead {
             let Record::Stored { key, value } = record else {
                 continue;
             };
-            if Digest::of(value.as_bytes()).key().as_str() != key
-                || blobs.iter().any(|blob| blob.key == *key)
-            {
+            let digest = Digest::of(value.as_bytes());
+            if digest.key().as_str() != key || blobs.iter().any(|blob| blob.key == *key) {
                 continue;
+            }
+            if fold.blob_body(&digest).is_some() {
+                crate::sim::body_rewritten();
             }
             let plain = crate::record::encode_all(std::iter::once(record))?;
             let body = codec::pack(spare, SECTION, &plain, &[])?;
@@ -3247,6 +3251,10 @@ impl Follower {
             .await?;
         }
         self.fold.assemble_blobs()?;
+        self.resolve_prompts().await
+    }
+
+    async fn resolve_prompts(&mut self) -> Result<(), StoreError> {
         let pointed = self.fold.unresolved_prompts();
         if pointed.is_empty() {
             return Ok(());
@@ -3333,6 +3341,7 @@ impl Follower {
         self.fold_rows(stored, None)?;
         self.warm_blobs().await?;
         self.fold_rows(tail, None)?;
+        self.resolve_prompts().await?;
         if let Some(folded) = folded {
             self.on_hand = self.on_hand.split_off(&folded);
         }
@@ -5335,6 +5344,16 @@ impl Writing {
     ) -> Result<u64, FoldError> {
         let mut fresh: Vec<(Digest, &RawValue)> = Vec::new();
         let mut sealed: Vec<(Digest, &RawValue)> = Vec::new();
+        let mut lent: Vec<(Digest, &RawValue)> = Vec::new();
+        let lendable = match fact {
+            Fact::Input(Input {
+                kind: InputKind::Prompt,
+                value,
+                metadata,
+                ..
+            }) if value.get() != metadata.get() => Some(Digest::of(value.get().as_bytes())),
+            _ => None,
+        };
         let named: Result<_, FoldError> = fact.try_map(
             |json| {
                 if json.get().len() >= VALUE_INLINE_BYTES {
@@ -5345,7 +5364,14 @@ impl Writing {
                     if !known {
                         fresh.push((digest, &**json));
                     } else if interned && state.is_none() && !fold.blob_resident(&digest) {
-                        sealed.push((digest, &**json));
+                        if lendable == Some(digest)
+                            && fold.blob_body(&digest).is_some()
+                            && !crate::sim::mutated(crate::sim::Mutation::AheadRewritten)
+                        {
+                            lent.push((digest, &**json));
+                        } else {
+                            sealed.push((digest, &**json));
+                        }
                     }
                 }
                 Ok(())
@@ -5378,7 +5404,12 @@ impl Writing {
                     .map_err(|error| FoldError::Encode(error.to_string()))
             },
         )?;
-        self.append_in(state, stored)
+        for (digest, json) in lent {
+            self.writer.fold.lend(digest, json.to_owned());
+        }
+        let appended = self.append_in(state, stored);
+        self.writer.fold.unlend();
+        appended
     }
 
     pub fn append_in(&mut self, state: Option<&str>, fact: StoredFact) -> Result<u64, FoldError> {
@@ -5410,7 +5441,9 @@ impl FactSink for Writing {
             "a blob is put under the digest of its value"
         );
         let key = digest.key().as_str().to_owned();
-        if self.writer.fold.contains(&key) {
+        let pointed = self.writer.fold.blob_body(digest).is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::AheadRewritten);
+        if self.writer.fold.contains(&key) || pointed {
             return Ok(());
         }
         self.push(Record::Stored {
@@ -5998,7 +6031,7 @@ impl Writing {
         )
         .await?;
         let mut spare = codec::Spare::default();
-        let mut ahead = Ahead::of(&writer.buffer, &mut spare, self.limit)?;
+        let mut ahead = Ahead::of(&writer.buffer, &writer.fold, &mut spare, self.limit)?;
         let ahead_rows = ahead.as_ref().map_or(0, Ahead::rows);
         writer.fold.point_ahead(
             ahead

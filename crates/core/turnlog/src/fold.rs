@@ -833,7 +833,9 @@ pub struct Fold {
     ahead: BTreeMap<String, Body>,
     on_hand: BTreeMap<u64, String>,
     prompted: BTreeMap<String, Prompted>,
+    lent: BTreeMap<Digest, Box<RawValue>>,
     unresolved: BTreeMap<String, Digest>,
+    lowered: BTreeSet<String>,
     retired: BTreeMap<u128, Retired>,
     retired_runs: RetiredRuns,
     turns: Vec<Turn>,
@@ -4063,6 +4065,27 @@ impl Fold {
         landed
     }
 
+    pub(crate) fn lend(&mut self, digest: Digest, json: Box<RawValue>) {
+        assert!(
+            self.blob_body(&digest).is_some(),
+            "a lent blob has a body written ahead"
+        );
+        assert_eq!(
+            Digest::of(json.get().as_bytes()),
+            digest,
+            "a lent blob is the body its pointer names"
+        );
+        self.lent.insert(digest, json);
+    }
+
+    pub(crate) fn unlend(&mut self) {
+        self.lent.clear();
+        assert!(
+            self.lent.is_empty(),
+            "a fact lends its blobs only while it folds"
+        );
+    }
+
     pub(crate) fn hand(&mut self, rows: BTreeMap<u64, String>) {
         assert!(self.on_hand.is_empty(), "a fold holds one batch of rows");
         self.on_hand = rows;
@@ -4346,11 +4369,13 @@ impl Fold {
         let streaming = &mut self.streaming;
         let prompted = &mut self.prompted;
         let unresolved = &mut self.unresolved;
+        let lowered = &mut self.lowered;
         self.turns.retain(|turn| {
             let gone = drop(turn);
             if gone {
                 prompted.remove(&turn.id);
                 unresolved.remove(&turn.id);
+                lowered.remove(&turn.id);
                 models.remove(&turn.id);
                 responses.remove(&turn.id);
                 streaming.retain(|_, open| open.turn != turn.id);
@@ -4855,6 +4880,11 @@ impl Fold {
                     .digest(*blob)
                     .ok_or_else(|| invalid(format!("blob {} was never interned", blob.index())))?;
                 match (self.blob(digest), self.blob_body(digest)) {
+                    (Err(FoldError::MissingBlob { .. }), Some(_))
+                        if let Some(json) = self.lent.get(digest) =>
+                    {
+                        Ok(Cow::Borrowed(&**json))
+                    }
                     (Err(FoldError::MissingBlob { .. }), Some(body)) => {
                         let rows = self
                             .on_hand
@@ -4978,15 +5008,20 @@ impl Fold {
             let prompt = found
                 .get(&blob)
                 .ok_or(FoldError::MissingBlob { digest: blob })?;
+            let lowered = self.lowered.remove(&turn);
             let Some(held) = self.turn_mut(&turn) else {
                 continue;
             };
-            if input_digest(prompt, held.hand.as_deref()) != held.digest {
+            let digest = input_digest(prompt, held.hand.as_deref());
+            if lowered {
+                held.digest = digest;
+            } else if digest != held.digest {
                 return Err(FoldError::CorruptBlob { digest: blob }.into());
             }
             held.prompt.clone_from(prompt);
         }
         assert!(self.unresolved.is_empty(), "every prompt body resolves");
+        self.lowered.clear();
         Ok(())
     }
 
@@ -5002,8 +5037,26 @@ impl Fold {
         Some((prompted.blob, body))
     }
 
+    fn deferred_prompt(&self, input: &Input<Value>) -> Option<Digest> {
+        let (InputKind::Prompt, Value::Blob(blob)) = (&input.kind, &input.value) else {
+            return None;
+        };
+        let digest = *self.values.digest(*blob)?;
+        let body = self.blob_body(&digest)?;
+        let held = self.blob_resident(&digest)
+            || self.lent.contains_key(&digest)
+            || self.on_hand.range(body.range()).count() as u64 == body.rows;
+        (!held).then_some(digest)
+    }
+
     fn lower_input(&mut self, seq: u64, input: &Input<Value>) -> Result<(), StoreError> {
-        let prompt = self.value(&input.value)?.into_owned();
+        let deferred = self.deferred_prompt(input);
+        let prompt = match deferred {
+            Some(_) => RawValue::from_string(UNRESOLVED_PROMPT.to_owned()).map_err(|error| {
+                invalid(format!("an unresolved prompt does not encode: {error}"))
+            })?,
+            None => self.value(&input.value)?.into_owned(),
+        };
         let metadata = self.value(&input.metadata)?.into_owned();
         let record = match &input.kind {
             InputKind::Prompt => Record::Admitted {
@@ -5029,6 +5082,10 @@ impl Fold {
             InputKind::Steer { .. } => return Ok(()),
         };
         self.fold_in(&record, None)?;
+        if let Some(blob) = deferred {
+            self.unresolved.insert(input.turn.clone(), blob);
+            self.lowered.insert(input.turn.clone());
+        }
         if let (InputKind::Prompt, Value::Blob(blob)) = (&input.kind, &input.value)
             && let Some(blob) = self.values.digest(*blob).copied()
         {

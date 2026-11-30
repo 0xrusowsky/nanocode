@@ -69,10 +69,11 @@ pub enum FactsMutation {
     AheadUnskipped,
     AheadLinked,
     AheadAdmitted,
+    AheadRewritten,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -86,6 +87,7 @@ impl FactsMutation {
         Self::AheadUnskipped,
         Self::AheadLinked,
         Self::AheadAdmitted,
+        Self::AheadRewritten,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -104,6 +106,7 @@ impl FactsMutation {
             Self::AheadUnskipped => "ahead_unskipped",
             Self::AheadLinked => "ahead_linked",
             Self::AheadAdmitted => "ahead_admitted",
+            Self::AheadRewritten => "ahead_rewritten",
         }
     }
 
@@ -412,6 +415,7 @@ impl World {
         let huge = crate::factsahead::forced();
         let forced = mutated(FactsMutation::AheadInline)
             || mutated(FactsMutation::AheadUnskipped)
+            || mutated(FactsMutation::AheadRewritten)
             || huge.is_some();
         let released = forced || drawn.chance(AHEAD_PPM);
         let big = released
@@ -928,6 +932,7 @@ fn run(seed: u64, verbose: bool) -> Result<u64, String> {
             big: world.ahead.big,
             forced: crate::factsahead::forced(),
             always_fault: mutated(FactsMutation::AheadUnskipped),
+            always_repeat: mutated(FactsMutation::AheadRewritten),
         })?;
         world.stats.big += ahead.big;
         world.stats.faults += ahead.faults;
@@ -973,6 +978,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::AheadAdmitted => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadAdmitted);
+        }
+        FactsMutation::AheadRewritten => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadRewritten);
         }
         _ => {}
     }

@@ -29,6 +29,7 @@ const CACHE_PPM: u64 = 300_000;
 const REOPEN_PPM: u64 = 250_000;
 const FAULT_PPM: u64 = 250_000;
 const LANDED_PPM: u64 = 500_000;
+const REPEAT_PPM: u64 = 300_000;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const CHAR_BITS: u32 = 6;
 
@@ -38,6 +39,7 @@ pub struct AheadStats {
     pub big: u64,
     pub cached: u64,
     pub prompts: u64,
+    pub repeats: u64,
     pub faults: u64,
     pub reopens: u64,
     pub appended_max: u64,
@@ -68,6 +70,7 @@ pub struct Phase<'a> {
     pub big: bool,
     pub forced: Option<Huge>,
     pub always_fault: bool,
+    pub always_repeat: bool,
 }
 
 struct World<'a> {
@@ -139,6 +142,12 @@ impl World<'_> {
             }
         })?;
         self.phase.faults.disarm();
+        let rewritten = nanocode_turnlog::sim::bodies_rewritten();
+        if rewritten > 0 {
+            return Err(format!(
+                "{rewritten} blob bodies were written ahead again while a live pointer named them"
+            ));
+        }
         let appended = nanocode_turnlog::sim::appended_max();
         self.stats.appended_max = self.stats.appended_max.max(appended);
         if appended > APPEND_BYTES_MAX as u64 {
@@ -190,9 +199,25 @@ impl World<'_> {
     fn prompt(&mut self, bytes: usize) -> Result<(), String> {
         let value =
             to_raw_value(&text(self.phase.rng, bytes)).map_err(|error| error.to_string())?;
+        self.admit(value)
+    }
+
+    fn repeat(&mut self, value: Box<RawValue>) -> Result<(), String> {
+        self.stats.repeats += 1;
+        self.admit(value)
+    }
+
+    fn admit(&mut self, value: Box<RawValue>) -> Result<(), String> {
+        let fresh = !self.blobs.contains_key(&Digest::of(value.get().as_bytes()))
+            && !self
+                .prompts
+                .values()
+                .any(|prompt| prompt.get() == value.get());
         let turn = format!("ahead-turn-{}", self.prompts.len());
         self.prompts.insert(turn.clone(), value.clone());
-        self.stats.prompts += 1;
+        if fresh {
+            self.stats.prompts += 1;
+        }
         let metadata =
             RawValue::from_string(EMPTY_METADATA.to_owned()).map_err(|error| error.to_string())?;
         self.commit(move |writing| {
@@ -296,6 +321,7 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
     let rows = usize::try_from(phase.rng.range(SNAPSHOT_ROWS_MIN, SNAPSHOT_ROWS_MAX))
         .expect("a row count fits");
     let log = open(phase.faults, rows)?;
+    let _ = nanocode_turnlog::sim::bodies_rewritten();
     let mut world = World {
         phase,
         log,
@@ -333,6 +359,12 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
             world.cache(bytes)?;
         } else {
             world.blob(bytes)?;
+        }
+        if let Some((_, json)) = world.blobs.last_key_value()
+            && (world.phase.always_repeat || world.phase.rng.chance(REPEAT_PPM))
+        {
+            let json = json.clone();
+            world.repeat(json)?;
         }
         if world.phase.rng.chance(REOPEN_PPM) {
             world.reopen()?;

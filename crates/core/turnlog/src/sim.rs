@@ -96,6 +96,7 @@ pub enum Mutation {
     AheadLinked,
     AheadAdmitted,
     ExtendsPastNext,
+    AheadRewritten,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -113,6 +114,7 @@ thread_local! {
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static APPENDED_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static APPENDS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BODIES_REWRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -330,6 +332,17 @@ pub fn appends_ahead() -> u64 {
 
 pub(crate) fn appended_ahead() {
     APPENDS_AHEAD.set(APPENDS_AHEAD.get() + 1);
+}
+
+#[must_use]
+pub fn bodies_rewritten() -> u64 {
+    BODIES_REWRITTEN.replace(0)
+}
+
+pub(crate) fn body_rewritten() {
+    let before = BODIES_REWRITTEN.get();
+    BODIES_REWRITTEN.set(before + 1);
+    assert!(BODIES_REWRITTEN.get() > before, "a rewritten body counts");
 }
 
 pub(crate) fn appended(bytes: usize) {
