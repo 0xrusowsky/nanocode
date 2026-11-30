@@ -7,6 +7,8 @@ use nanocode_tui::{
 use crate::app::{App, Overlay, PickerPurpose, TurnState};
 use crate::commands::COMMANDS;
 
+pub const INTERRUPTED_TURN: &str = "Interrupted turn · /resume to continue";
+
 const SECTIONS: [&str; 6] = [
     "Sessions",
     "Model and runtime",
@@ -94,6 +96,13 @@ pub enum TerminalRequest {
     Sound(Option<bool>),
 }
 
+pub enum LastSession {
+    NotChecked,
+    Settled,
+    Interrupted,
+    Unreadable(String),
+}
+
 pub struct Slash {
     pub statusline: StatusLine,
     pub terminal: Option<TerminalRequest>,
@@ -123,7 +132,49 @@ pub enum HelpEntry {
     Command(&'static str, bool),
 }
 
+pub async fn last_session(host: &crate::host::Host) -> LastSession {
+    let Some(store) = host.config.store.as_ref() else {
+        return LastSession::NotChecked;
+    };
+    let latest = match store
+        .brief_page(
+            Some(host.config.workspace.as_path()),
+            1,
+            crate::sessions::user_facing,
+        )
+        .await
+    {
+        Ok(page) => page.into_iter().next(),
+        Err(error) => return LastSession::Unreadable(error.to_string()),
+    };
+    let Some(latest) = latest else {
+        return LastSession::Settled;
+    };
+    match store.turns(&latest.session_id).await {
+        Ok(turns)
+            if turns
+                .iter()
+                .any(|turn| turn.status == nanocode::durability::TurnStatus::Pending) =>
+        {
+            LastSession::Interrupted
+        }
+        Ok(_) => LastSession::Settled,
+        Err(error) => LastSession::Unreadable(error.to_string()),
+    }
+}
+
 impl App {
+    pub(crate) fn show_last_session(&mut self, last: LastSession) {
+        match last {
+            LastSession::Interrupted => self.notice(NoticeLevel::Info, INTERRUPTED_TURN),
+            LastSession::Unreadable(error) => self.notice(
+                NoticeLevel::Warning,
+                format!("could not read the last session's turns: {error}"),
+            ),
+            LastSession::NotChecked | LastSession::Settled => {}
+        }
+    }
+
     pub(crate) fn open_help(&mut self) {
         let extra = self.host.config.clients.panel_command();
         let listed = COMMANDS

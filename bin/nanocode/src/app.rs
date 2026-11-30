@@ -280,6 +280,7 @@ pub struct Launch {
     pub reload: Option<reload::State>,
     pub reload_path: Option<PathBuf>,
     pub runner_events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
+    pub last_session: crate::slash::LastSession,
 }
 
 pub struct App {

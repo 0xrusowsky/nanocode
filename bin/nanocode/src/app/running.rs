@@ -108,6 +108,7 @@ pub(super) fn run(
         if let Some(link) = &app.host.config.tab {
             app.notice(NoticeLevel::Info, crate::host::tab_notice(link));
         }
+        app.show_last_session(launch.last_session);
         forward_runners(launch.runner_events, app.tx.clone());
         if let Some(notices) = app.host.config.clients.notifying() {
             forward_notices(notices, app.tx.clone());
