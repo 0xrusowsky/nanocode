@@ -568,6 +568,10 @@ pub trait StoreHandles: Send + Sync {
 
 pub trait MemoryBudgeted: Send + Sync {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget);
+
+    fn loaded(&self) -> StoreFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 pub trait StateStore: MaybeSend {

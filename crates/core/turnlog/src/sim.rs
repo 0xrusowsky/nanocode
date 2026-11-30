@@ -70,6 +70,7 @@ pub enum Mutation {
     SectionLeavesUnread,
     RangesTextOrder,
     PlainsUnkept,
+    PlainsKeptAfterLoad,
     OptInIgnored,
     CheckpointPlainInsert,
     HostUntyped,
@@ -86,6 +87,7 @@ thread_local! {
     static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static KEPT_PLAIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
@@ -230,6 +232,15 @@ pub fn linked_decodes() -> (u64, u64) {
 
 pub(crate) fn decoded_linked(seq: u64) {
     LINKED_DECODES.with_borrow_mut(|decodes| *decodes.entry(seq).or_default() += 1);
+}
+
+#[must_use]
+pub fn kept_plain_bytes() -> usize {
+    KEPT_PLAIN_BYTES.get()
+}
+
+pub(crate) fn kept_plains(from: usize, to: usize) {
+    KEPT_PLAIN_BYTES.set(KEPT_PLAIN_BYTES.get() + to - from);
 }
 
 #[must_use]

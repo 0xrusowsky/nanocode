@@ -1131,7 +1131,9 @@ mod store {
         }
 
         pub async fn load(&self, id: &str) -> Result<StoredSession> {
-            loading::load(self, id).await
+            let loaded = loading::load(self, id).await;
+            self.store.loaded().await;
+            loaded
         }
 
         pub async fn advance(
@@ -1143,11 +1145,15 @@ mod store {
         }
 
         pub async fn load_resumable(&self, id: &str) -> Result<ResumableSession> {
-            loading::load_resumable(self, id, false).await
+            let loaded = loading::load_resumable(self, id, false).await;
+            self.store.loaded().await;
+            loaded
         }
 
         pub async fn load_resumable_deferred(&self, id: &str) -> Result<ResumableSession> {
-            loading::load_resumable(self, id, true).await
+            let loaded = loading::load_resumable(self, id, true).await;
+            self.store.loaded().await;
+            loaded
         }
 
         pub async fn turns(&self, id: &str) -> Result<Vec<StoredTurn>> {

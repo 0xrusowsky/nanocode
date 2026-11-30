@@ -2518,6 +2518,10 @@ impl crate::durability::MemoryBudgeted for OneLog {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget) {
         self.log.set_memory_budget(budget);
     }
+
+    fn loaded(&self) -> crate::durability::StoreFuture<'_, ()> {
+        Box::pin(self.log.release_reads())
+    }
 }
 
 impl StateStore for ParentStore {

@@ -469,6 +469,7 @@ pub struct Reopen {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fetched {
+    pub kept: usize,
     pub fetches: u64,
     pub calls: u64,
     pub decodes: u64,
@@ -479,6 +480,8 @@ pub struct Fetched {
     pub micros: u64,
 }
 
+const IDLE_WRITERS: usize = 3;
+
 async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
     let log = opened(host, shape).await?;
     let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
@@ -487,6 +490,7 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
         host.meter.range_calls.load(Ordering::Relaxed),
     );
     let _ = nanocode_turnlog::sim::linked_decodes();
+    let kept = nanocode_turnlog::sim::kept_plain_bytes();
     let before = host.meter.cost();
     let started = std::time::Instant::now();
     sessions
@@ -496,7 +500,20 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let read = host.meter.cost().since(before, 0);
     let (decodes, decoded) = nanocode_turnlog::sim::linked_decodes();
+    let mut idle = vec![(log, sessions)];
+    while idle.len() < IDLE_WRITERS {
+        let log = opened(host, shape).await?;
+        let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
+        sessions
+            .load(memory::SESSION)
+            .await
+            .map_err(|error| format!("the session does not load: {error}"))?;
+        idle.push((log, sessions));
+    }
+    let kept = nanocode_turnlog::sim::kept_plain_bytes().saturating_sub(kept);
+    drop(idle);
     Ok(Fetched {
+        kept,
         fetches: nanocode_turnlog::sim::fetches() - fetches,
         calls: host.meter.range_calls.load(Ordering::Relaxed) - calls,
         decodes,
@@ -990,6 +1007,13 @@ fn agent_fetched(rng: &mut Rng, world: &World, shape: Shape) {
                 wide.turns, wide.snapshot_rows, reopen.load.calls, reopen.load.fetches
             ),
         ),
+        Ok((reopen, _)) if reopen.load.kept > 0 => flag(
+            &world.wrong,
+            format!(
+                "warm: {IDLE_WRITERS} idle writers keep {} bytes of decoded rows after their session loads after {} turns, none",
+                reopen.load.kept, wide.turns
+            ),
+        ),
         Ok((reopen, _)) if reopen.load.decodes > reopen.load.decoded => flag(
             &world.wrong,
             format!(
@@ -1261,22 +1285,22 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                     );
                 }
                 println!(
-                "WARM turns={turns} mode={mode:?} root={root} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
-                open.calls,
-                open.rows,
-                open.bytes,
-                open.resident,
-                restore.calls,
-                restore.rows,
-                restore.bytes,
-                restore.resident,
-                first.calls,
-                first.rows,
-                first.bytes,
-                first.resident,
-                conversation.keys,
-                conversation.bytes
-            );
+                    "WARM turns={turns} mode={mode:?} root={root} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
+                    open.calls,
+                    open.rows,
+                    open.bytes,
+                    open.resident,
+                    restore.calls,
+                    restore.rows,
+                    restore.bytes,
+                    restore.resident,
+                    first.calls,
+                    first.rows,
+                    first.bytes,
+                    first.resident,
+                    conversation.keys,
+                    conversation.bytes
+                );
             }
             Err(error) => {
                 println!("WARM turns={turns} mode={mode:?} failed: {error}");

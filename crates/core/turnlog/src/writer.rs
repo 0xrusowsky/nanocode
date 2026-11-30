@@ -865,10 +865,7 @@ impl Chains {
 
     fn budgeted(&mut self, budget: Budget) {
         self.release();
-        self.plains = Plains {
-            budget,
-            ..Plains::default()
-        };
+        self.plains.budget = budget;
     }
 }
 
@@ -903,6 +900,7 @@ impl Plains {
     }
 
     fn clear(&mut self) {
+        crate::sim::kept_plains(self.bytes, 0);
         self.bytes = 0;
         self.held = None;
         self.kept.clear();
@@ -925,6 +923,7 @@ impl Plains {
         if !self.reserve(plain.len()) {
             return;
         }
+        crate::sim::kept_plains(self.bytes, self.bytes + plain.len());
         self.bytes += plain.len();
         self.kept.push_back(seq);
         self.rows.insert(seq, (keyframe, plain.to_owned()));
@@ -960,12 +959,19 @@ impl Plains {
             return false;
         };
         if let Some((_, dropped)) = self.rows.remove(&oldest) {
+            crate::sim::kept_plains(self.bytes, self.bytes - dropped.len());
             self.bytes -= dropped.len();
         }
         if let Some(held) = &mut self.held {
             held.shrink(self.bytes as u64);
         }
         true
+    }
+}
+
+impl Drop for Plains {
+    fn drop(&mut self) {
+        crate::sim::kept_plains(self.bytes, 0);
     }
 }
 
@@ -3145,6 +3151,17 @@ impl TurnLog {
 
     pub fn set_memory_budget(&self, budget: Budget) {
         self.configure(move |writing| writing.writer.chains.budgeted(budget));
+    }
+
+    pub async fn release_reads(&self) {
+        if crate::sim::mutated(crate::sim::Mutation::PlainsKeptAfterLoad) {
+            return;
+        }
+        let posted = self.post(Kind::Read, true, |writing| {
+            writing.writer.chains.release();
+            Box::pin(std::future::ready(()))
+        });
+        answered(self.served(posted.replied).await);
     }
 
     #[must_use]

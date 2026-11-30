@@ -272,6 +272,12 @@ impl SharedStore {
         })
     }
 
+    pub(crate) async fn loaded(&self) {
+        if let Some(budgeted) = &self.budgeted {
+            budgeted.loaded().await;
+        }
+    }
+
     pub(crate) fn set_memory_budget(&mut self, budget: nanocode_sync::Budget) {
         if let Some(budgeted) = &self.budgeted {
             budgeted.set_memory_budget(budget.clone());
