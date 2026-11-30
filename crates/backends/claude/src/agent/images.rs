@@ -64,6 +64,10 @@ fn reference(source: &Value) -> String {
     }
 }
 
+pub(super) fn message_images(message: &crate::Message) -> usize {
+    image_sources(message).count()
+}
+
 fn image_total(message: &HistoryMessage) -> usize {
     if !message.mentions("image") {
         return 0;

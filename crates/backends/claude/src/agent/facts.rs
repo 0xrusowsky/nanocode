@@ -114,10 +114,15 @@ impl State {
             .zip(&wires)
             .take_while(|(synced, wire)| synced == wire)
             .count();
+        let loaded = match messages[known..].iter().any(HistoryMessage::is_unloaded) {
+            true => self.load_stored(&messages[known..]).await?,
+            false => Vec::new(),
+        };
         let live = messages[known..]
             .iter()
             .map(|message| message.clone().into_message())
             .collect::<Vec<_>>();
+        Self::unload_stored(loaded);
         self.splice_facts(facts, known, live).await?;
         facts.put_synced(wires).await
     }
@@ -126,12 +131,15 @@ impl State {
         let (unrendered, at) = facts
             .read(|fold| (fold.unrendered(), fold.messages().len()))
             .await?;
-        let Some(results) = messages
-            .get(at)
-            .map(|message| message.clone().into_message())
-        else {
+        let Some(message) = messages.get(at) else {
             return Ok(());
         };
+        let loaded = match message.is_unloaded() {
+            true => self.load_stored(std::slice::from_ref(message)).await?,
+            false => Vec::new(),
+        };
+        let results = message.clone().into_message();
+        Self::unload_stored(loaded);
         for id in unrendered {
             if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
                 facts

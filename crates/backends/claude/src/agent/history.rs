@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     ops::{Deref, DerefMut},
     sync::{
-        Arc, OnceLock,
+        Arc, LazyLock, OnceLock, Weak,
         atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -38,24 +38,97 @@ enum Content {
         original: Arc<str>,
         cleared: EncodedPayload,
     },
+    Stored(Box<Stored>),
+}
+
+const WORDS: [&str; 14] = [
+    super::DEVELOPER_NOTICE_OPEN,
+    "image",
+    "document",
+    "thinking",
+    "compaction",
+    "tool_",
+    "tool_use",
+    "server_tool_use",
+    "tool_search_tool_result",
+    "mcp_tool_",
+    "_tool_result",
+    "ToolSearch",
+    "tool_reference",
+    super::COMPACT_CONTINUED,
+];
+
+fn words(json: &str) -> u16 {
+    WORDS
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| json.contains(*word))
+        .fold(0, |words, (at, _)| words | 1 << at)
+}
+
+#[derive(Clone)]
+struct Stored {
+    key: Arc<str>,
+    length: u32,
+    digests: MessageDigests,
+    layout: MessageLayout,
+    words: u16,
+    turn_start: bool,
+    compacted: bool,
+    splices: Arc<[Splice]>,
+    cleared: Option<MessageDigests>,
+    paged: Option<Arc<str>>,
+    loaded: Option<Arc<str>>,
+}
+
+static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::from("")));
+
+impl Stored {
+    fn mentions(&self, text: &str) -> bool {
+        WORDS
+            .iter()
+            .position(|word| *word == text)
+            .is_none_or(|at| self.words & 1 << at != 0)
+    }
+
+    fn owner(&self) -> Arc<str> {
+        let owner = self
+            .loaded
+            .clone()
+            .expect("a stored message is read only while its record is loaded");
+        assert_eq!(
+            owner.len(),
+            self.length as usize,
+            "a loaded record has its indexed length"
+        );
+        owner
+    }
 }
 
 impl Content {
-    fn payload(&self) -> &EncodedPayload {
+    const fn payload(&self) -> Option<&EncodedPayload> {
         match self {
-            Self::Full(record) => record,
-            Self::Paged { cleared, .. } => cleared,
+            Self::Full(record) => Some(record),
+            Self::Paged { cleared, .. } => Some(cleared),
+            Self::Stored(_) => None,
         }
     }
 
     fn json(&self) -> Option<&str> {
-        self.payload().json().ok()
+        self.payload()?.json().ok()
     }
 
-    fn original(&self) -> Option<&Arc<str>> {
+    const fn original(&self) -> Option<&Arc<str>> {
         match self {
-            Self::Full(_) => None,
+            Self::Full(_) | Self::Stored(_) => None,
             Self::Paged { original, .. } => Some(original),
+        }
+    }
+
+    const fn stored(&self) -> Option<&Stored> {
+        match self {
+            Self::Stored(stored) => Some(stored),
+            Self::Full(_) | Self::Paged { .. } => None,
         }
     }
 }
@@ -147,8 +220,18 @@ impl Entry {
         let content = self
             .content()
             .expect("a message keeps its typed form or its bytes");
+        if let Some(stored) = content.stored() {
+            return Arc::new(
+                serde_json::from_str(&stored.owner()).expect("a stored message parses"),
+            );
+        }
         let json = content.json().expect("a message's bytes are resolved");
         Arc::new(serde_json::from_str(json).expect("a recorded message parses"))
+    }
+
+    fn stored<R>(&self, read: impl FnOnce(&Stored) -> R) -> Option<R> {
+        let content = self.content()?;
+        content.stored().map(read)
     }
 
     fn original(&self) -> Option<Arc<str>> {
@@ -171,6 +254,17 @@ impl Entry {
         let Some(content) = self.content() else {
             return;
         };
+        if let Some(stored) = content.stored() {
+            if let Some(cleared) = &stored.paged {
+                let paged = Content::Paged {
+                    original: Arc::clone(&stored.key),
+                    cleared: EncodedPayload::from_json(Arc::clone(cleared)),
+                };
+                self.content
+                    .compare_and_swap(&content, Some(Arc::new(paged)));
+            }
+            return;
+        }
         let Content::Full(record) = &*content else {
             return;
         };
@@ -337,6 +431,9 @@ impl HistoryMessage {
     }
 
     pub(super) fn mentions(&self, text: &str) -> bool {
+        if let Some(mentions) = self.0.stored(|stored| stored.mentions(text)) {
+            return mentions;
+        }
         if self.is_cleared() || self.0.typed.load().is_some() {
             return true;
         }
@@ -503,6 +600,7 @@ impl HistoryMessage {
         match held.as_deref() {
             Some(Content::Full(record)) => return Ok(record.clone()),
             Some(Content::Paged { original, .. }) => return Ok(EncodedPayload::from_key(original)),
+            Some(Content::Stored(stored)) => return Ok(EncodedPayload::from_key(&stored.key)),
             None => {}
         }
         let record = EncodedPayload::from_json(serde_json::to_string(&*self.0.typed())?.into());
@@ -532,6 +630,9 @@ impl HistoryMessage {
             return Ok(read(&serde_json::to_string(&*self.typed())?));
         }
         let content = self.json()?;
+        if let Some(stored) = content.stored() {
+            return Ok(read(&stored.owner()));
+        }
         Ok(read(
             content.json().expect("a message's bytes are resolved"),
         ))
@@ -546,6 +647,141 @@ impl HistoryMessage {
         if flags & WIRE_CLEARED != 0 {
             self.0.page();
         }
+    }
+
+    pub(super) fn index_only(&self) {
+        if self.has_cleared_bit() || crate::sim::mutated(crate::sim::Mutation::IndexHoldsPayload) {
+            return;
+        }
+        let Some(content) = self.0.content() else {
+            return;
+        };
+        let Content::Full(record) = &*content else {
+            return;
+        };
+        let Ok(owner) = record.shared_json() else {
+            return;
+        };
+        if owner.contains(super::DEVELOPER_NOTICE_OPEN) {
+            return;
+        }
+        let Some(stored) = self.indexed(record) else {
+            return;
+        };
+        assert_eq!(
+            owner.len(),
+            stored.length as usize,
+            "an index has its record's length"
+        );
+        assert!(
+            EncodedPayload::is_key(&stored.key),
+            "an index names its record by key"
+        );
+        self.0.cleared.store(None);
+        self.0
+            .content
+            .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(stored)))));
+    }
+
+    fn indexed(&self, record: &EncodedPayload) -> Option<Stored> {
+        let owner = record.shared_json().ok()?;
+        let length = u32::try_from(owner.len()).ok()?;
+        let typed = self.0.typed();
+        self.0.flag(COMPANIONS_KNOWN, COMPANIONS, || {
+            super::has_result_companions(&typed)
+        });
+        let results = self.0.results.get_or_init(|| {
+            typed
+                .content
+                .iter()
+                .enumerate()
+                .filter_map(|(block, content)| {
+                    super::clearing::result_tokens(content).map(|tokens| (block, tokens))
+                })
+                .collect()
+        });
+        let splices = result_splices(&owner, results)?;
+        assert_eq!(
+            splices.len(),
+            results.len(),
+            "an index splices every tool result"
+        );
+        if self.0.images.load(Ordering::Acquire) == IMAGES_UNKNOWN
+            && let Ok(images) = u32::try_from(super::images::message_images(&typed))
+            && images != IMAGES_UNKNOWN
+        {
+            self.0.images.store(images, Ordering::Release);
+        }
+        let (cleared, paged) = match results.is_empty() {
+            true => (None, None),
+            false => {
+                let written = crate::spliced(&owner, &splices);
+                let pages = typed.role == Role::User
+                    && results.len() == typed.content.len()
+                    && typed
+                        .content
+                        .iter()
+                        .all(|block| matches!(block, ContentBlock::ToolResult { .. }));
+                (
+                    Some(MessageDigests::of(&written)),
+                    pages.then(|| Arc::from(written)),
+                )
+            }
+        };
+        Some(Stored {
+            key: Arc::from(record.key()),
+            length,
+            digests: MessageDigests::of(&owner),
+            layout: <Message as WireMessage>::layout(&typed),
+            words: words(&owner),
+            turn_start: crate::is_user_turn_start(&typed),
+            compacted: <Message as WireMessage>::compacted(&typed),
+            splices,
+            cleared,
+            paged,
+            loaded: None,
+        })
+    }
+
+    pub(super) fn is_unloaded(&self) -> bool {
+        self.0
+            .stored(|stored| stored.loaded.is_none())
+            .unwrap_or(false)
+    }
+
+    pub(super) fn unloaded(&self) -> Option<Arc<str>> {
+        self.0
+            .stored(|stored| stored.loaded.is_none().then(|| Arc::clone(&stored.key)))
+            .flatten()
+    }
+
+    pub(super) fn load(&self, owner: Option<Arc<str>>) {
+        let Some(content) = self.0.content() else {
+            return;
+        };
+        let Some(stored) = content.stored() else {
+            return;
+        };
+        if let Some(owner) = &owner {
+            assert_eq!(
+                owner.len(),
+                stored.length as usize,
+                "a loaded record has its indexed length"
+            );
+        }
+        let loaded = Stored {
+            loaded: owner,
+            ..stored.clone()
+        };
+        self.0
+            .content
+            .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(loaded)))));
+    }
+
+    pub(super) fn user_turn_start(&self) -> bool {
+        self.0
+            .stored(|stored| stored.turn_start)
+            .unwrap_or_else(|| crate::is_user_turn_start(&self.view()))
     }
 
     fn durable_key(&self) -> Option<Arc<str>> {
@@ -585,6 +821,11 @@ impl PartialEq for HistoryMessage {
         if self.ptr_eq(other) {
             return true;
         }
+        if self.0.stored(|_| ()).is_some() || other.0.stored(|_| ()).is_some() {
+            return self.has_cleared_bit() == other.has_cleared_bit()
+                && self.durable_key().is_some()
+                && self.durable_key() == other.durable_key();
+        }
         if self.is_cleared() || other.is_cleared() {
             return *self.typed() == *other.typed();
         }
@@ -609,6 +850,11 @@ impl Serialize for HistoryMessage {
             return self.typed().serialize(serializer);
         };
         match &*content {
+            Content::Stored(stored) => {
+                serde_json::from_str::<&serde_json::value::RawValue>(&stored.owner())
+                    .map_err(serde::ser::Error::custom)?
+                    .serialize(serializer)
+            }
             Content::Full(record) => match record.json() {
                 Ok(json) => serde_json::from_str::<&serde_json::value::RawValue>(json)
                     .map_err(serde::ser::Error::custom)?
@@ -646,6 +892,9 @@ impl WireMessage for HistoryMessage {
     }
 
     fn layout(&self) -> MessageLayout {
+        if let Some(layout) = self.0.stored(|stored| stored.layout) {
+            return layout;
+        }
         <Message as WireMessage>::layout(&self.typed())
     }
 
@@ -653,13 +902,42 @@ impl WireMessage for HistoryMessage {
         &self,
         encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
     ) -> Result<MessageDigests, ClaudeError> {
+        let cleared = self.is_cleared();
+        if let Some(digests) = self.0.stored(|stored| match cleared {
+            true => stored
+                .cleared
+                .expect("a cleared stored message indexes its cleared digests"),
+            false => stored.digests,
+        }) {
+            return Ok(digests);
+        }
         if let Some(form) = self.cleared_form() {
             return Ok(form.digests);
         }
         Ok(MessageDigests::of(&self.encoded(false, encode)?))
     }
 
+    fn compacted(&self) -> bool {
+        self.0
+            .stored(|stored| stored.compacted)
+            .unwrap_or_else(|| <Message as WireMessage>::compacted(&self.typed()))
+    }
+
     fn planned(&self) -> Option<PlannedMessage> {
+        let cleared = self.is_cleared();
+        if let Some(planned) = self.0.stored(|stored| {
+            let key = Arc::clone(&stored.key);
+            let splices = match cleared {
+                true => Arc::clone(&stored.splices),
+                false => Arc::from([]),
+            };
+            match &stored.loaded {
+                Some(owner) => PlannedMessage::held(key, Arc::clone(owner), stored.length, splices),
+                None => PlannedMessage::cached(key, Weak::clone(&UNLOADED), stored.length, splices),
+            }
+        }) {
+            return Some(planned);
+        }
         let form = self.cleared_form()?;
         let original = u32::try_from(form.owner.len()).ok()?;
         Some(PlannedMessage::held(
@@ -690,7 +968,15 @@ impl WireMessage for HistoryMessage {
             };
         }
         let content = self.json()?;
-        let payload = content.payload();
+        if let Some(stored) = content.stored() {
+            if !subscription {
+                return Ok(Encoded::Shared(stored.owner()));
+            }
+            return encode(&self.0.typed()).map(Encoded::Owned);
+        }
+        let payload = content
+            .payload()
+            .expect("a resident message holds its payload");
         let shared = || {
             payload
                 .shared_json()

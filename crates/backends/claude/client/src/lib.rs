@@ -1145,6 +1145,13 @@ pub trait WireMessage {
     fn planned(&self) -> Option<PlannedMessage> {
         None
     }
+
+    fn compacted(&self) -> bool {
+        self.message()
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Compaction { .. }))
+    }
 }
 
 #[doc(hidden)]
@@ -1216,6 +1223,10 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
 
     fn planned(&self) -> Option<PlannedMessage> {
         (**self).planned()
+    }
+
+    fn compacted(&self) -> bool {
+        (**self).compacted()
     }
 }
 
@@ -2598,13 +2609,7 @@ impl ClaudeClient {
                 .is_some_and(|thinking| thinking.get("block_binding").is_some()),
             context_management: head.context_management.is_some(),
             compaction: head.compaction.is_some()
-                || messages.first().is_some_and(|message| {
-                    message
-                        .message()
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::Compaction { .. }))
-                }),
+                || messages.first().is_some_and(WireMessage::compacted),
             tool_changes: layout.tool_changes,
             speed: head.speed.is_some(),
             effort_updates: head.effort_updates,

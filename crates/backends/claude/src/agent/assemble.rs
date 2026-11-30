@@ -507,6 +507,11 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                     || builder.claude.model.starts_with("claude-sonnet-"))
                 && builder.late_finish_check.is_none()
                 && builder.finish_check_min_requests.is_none()));
+    let memory_budget = builder
+        .policy
+        .as_deref()
+        .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
+        .filter(nanocode_sync::Budget::is_bounded);
     let state = Arc::new(State {
         session_events,
         subagent_type: builder.subagent_type,
@@ -536,13 +541,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         steer_preempts_model: builder.steer_preempts_model,
         wire_cache: {
             let cache = crate::WireCache::default();
-            let budgeted = builder
-                .policy
-                .as_deref()
-                .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
-                .is_some_and(|budget| budget.is_bounded());
-            if builder.plan_request_bodies || budgeted {
-                cache.plan_bodies(None);
+            match (&builder.policy, &memory_budget) {
+                (Some(policy), Some(budget)) => cache.plan_bodies(Some(Arc::new(
+                    super::durable::StoredRecords::new(Arc::clone(policy), budget.clone()),
+                ))),
+                _ if builder.plan_request_bodies => cache.plan_bodies(None),
+                _ => {}
             }
             cache
         },
@@ -617,6 +621,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
         paging: Slot::default(),
+        memory_budget,
         conversation: Desk::spawn(restored.conversation)?,
         round_boundary: Atom::new(round_boundary),
         side_view: Atom::default(),

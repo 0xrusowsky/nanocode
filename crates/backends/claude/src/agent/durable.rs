@@ -408,6 +408,49 @@ pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
         })
 }
 impl State {
+    pub(super) async fn load_stored(
+        &self,
+        messages: &[HistoryMessage],
+    ) -> Result<Vec<HistoryMessage>> {
+        let unloaded = messages
+            .iter()
+            .filter_map(|message| message.unloaded().map(|key| (message, key)))
+            .collect::<Vec<_>>();
+        if unloaded.is_empty() {
+            return Ok(Vec::new());
+        }
+        let policy = self
+            .policy
+            .as_deref()
+            .ok_or_else(|| provider_error("stored Claude messages load through their policy"))?;
+        let records = policy
+            .load_records(
+                unloaded
+                    .iter()
+                    .map(|(_, key)| EncodedPayload::from_key(key))
+                    .collect(),
+            )
+            .await?;
+        if records.len() != unloaded.len() {
+            return Err(recovery_error(format!(
+                "loading {} stored messages returned {}",
+                unloaded.len(),
+                records.len()
+            )));
+        }
+        for ((message, _), record) in unloaded.iter().zip(&records) {
+            message.load(Some(record.shared_json().map_err(provider_error)?));
+        }
+        Ok(unloaded
+            .into_iter()
+            .map(|(message, _)| message.clone())
+            .collect())
+    }
+
+    pub(super) fn unload_stored(loaded: Vec<HistoryMessage>) {
+        loaded.iter().for_each(|message| message.load(None));
+    }
+
     pub(super) async fn lend_conversation(&self) -> Result<owner::Lent<Conversation>> {
         let mut conversation = self.conversation.lend().await?;
         self.restore_deferred(&mut conversation).await?;
@@ -871,7 +914,7 @@ impl State {
     }
     fn committed(&self) {
         if let Some(mut paging) = self.paging.take() {
-            paging.committed();
+            paging.committed(self.memory_budget.is_some());
             self.paging.put(paging);
         }
     }
@@ -1868,6 +1911,76 @@ struct TemplatePrompt<'a> {
     tools: &'a [ClaudeToolSpec],
 }
 
+const BODY_READS_IN_BUDGET: u64 = 4;
+
+pub(super) struct StoredRecords {
+    policy: Arc<dyn ClaudeExecutionPolicy>,
+    budget: nanocode_sync::Budget,
+}
+
+impl StoredRecords {
+    pub(super) fn new(
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        budget: nanocode_sync::Budget,
+    ) -> Self {
+        assert!(
+            budget.is_bounded(),
+            "stored records read under a bounded budget"
+        );
+        Self { policy, budget }
+    }
+}
+
+impl crate::RecordSource for StoredRecords {
+    fn batch_bytes(&self) -> u64 {
+        self.budget
+            .bytes_max()
+            .expect("stored records read under a bounded budget")
+            / BODY_READS_IN_BUDGET
+    }
+
+    fn read(
+        &self,
+        keys: Vec<Arc<str>>,
+        bytes: u64,
+    ) -> crate::transport::layer::BoxFuture<
+        '_,
+        std::result::Result<crate::RecordBatch, crate::ClaudeError>,
+    > {
+        Box::pin(async move {
+            let wanted = keys.len();
+            let loaded = self
+                .policy
+                .load_records(
+                    keys.iter()
+                        .map(|key| EncodedPayload::from_key(key))
+                        .collect(),
+                )
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            let records = loaded
+                .iter()
+                .map(EncodedPayload::shared_json)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            assert_eq!(
+                records.len(),
+                wanted,
+                "a record read returns every key it was given"
+            );
+            let hold = self
+                .budget
+                .reserve(bytes)
+                .await
+                .map_err(|too_large| crate::ClaudeError::Protocol(too_large.to_string()))?;
+            Ok(crate::RecordBatch {
+                records,
+                hold: Box::new(hold),
+            })
+        })
+    }
+}
+
 pub(super) trait Paged: Clone {
     fn same(&self, other: &Self) -> bool;
     fn record(&self) -> serde_json::Result<EncodedPayload>;
@@ -1935,14 +2048,9 @@ impl Paged for PagedGroup {
     fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
             || (self.0.entries.len() == other.0.entries.len()
-                && self
-                    .0
-                    .entries
-                    .iter()
-                    .zip(&other.0.entries)
-                    .all(|((at, message), (other_at, other))| {
-                        at == other_at && message.ptr_eq(other)
-                    }))
+                && self.0.entries.iter().zip(&other.0.entries).all(
+                    |((at, message), (other_at, other))| at == other_at && message.ptr_eq(other),
+                ))
     }
 
     fn record(&self) -> serde_json::Result<EncodedPayload> {
@@ -1957,7 +2065,11 @@ impl Paged for PagedGroup {
                 let (results, cleared) = message
                     .paged_parts()
                     .expect("a paged group holds paged messages");
-                Ok((*at, results, serde_json::from_str::<&RawValue>(&cleared)?.to_owned()))
+                Ok((
+                    *at,
+                    results,
+                    serde_json::from_str::<&RawValue>(&cleared)?.to_owned(),
+                ))
             })
             .collect::<serde_json::Result<Vec<_>>>()?;
         let json = serde_json::to_string(&PagedRecord {
@@ -2037,10 +2149,12 @@ impl<T: Paged> Pages<T> {
         Ok(self.log.sequence())
     }
 
-    fn committed(&mut self) {
-        self.items[self.released..].iter().for_each(T::committed);
+    fn committed(&mut self) -> std::ops::Range<usize> {
+        let committed = self.released..self.items.len();
+        self.items[committed.clone()].iter().for_each(T::committed);
         self.released = self.items.len();
         self.log.release();
+        committed
     }
 }
 
@@ -2210,13 +2324,19 @@ impl Paging {
         }
     }
 
-    fn committed(&mut self) {
+    fn committed(&mut self, index_only: bool) {
         self.stored = None;
-        self.messages.committed();
+        let messages = self.messages.committed();
         self.code_calls.committed();
         self.compacted.committed();
-        self.pending.committed();
+        let pending = self.pending.committed();
         self.paged.committed();
+        if index_only {
+            self.messages.items[messages]
+                .iter()
+                .chain(&self.pending.items[pending])
+                .for_each(HistoryMessage::index_only);
+        }
     }
 }
 
@@ -2907,7 +3027,7 @@ mod compacted_tests {
                     .push(compacted_message(turn, index));
             }
             encode_snapshot(&mut snapshot, true, &mut paging).unwrap();
-            paging.committed();
+            paging.committed(false);
             let held = held_compacted_bytes(&snapshot, &paging);
             assert!(
                 held <= 64 * 1024,
@@ -2939,7 +3059,7 @@ mod compacted_tests {
             }
             staged.extend(records.into_iter().map(|record| record.key));
             last = Some(encoded.json);
-            paging.committed();
+            paging.committed(false);
         }
         let sequence = snapshot.conversation.compacted_pages.clone().unwrap();
         assert!(snapshot.conversation.compacted.is_empty());
@@ -2995,7 +3115,7 @@ mod compacted_tests {
                 snapshot.conversation.compacted.push(message);
             }
             encode_snapshot(snapshot, paged, paging).unwrap();
-            paging.committed();
+            paging.committed(false);
         }
         added
     }

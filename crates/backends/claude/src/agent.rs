@@ -3211,7 +3211,7 @@ fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     Some(
         messages[..first]
             .iter()
-            .rposition(|message| crate::is_user_turn_start(&message.view()))
+            .rposition(HistoryMessage::user_turn_start)
             .map_or(0, |index| index + 1),
     )
 }
@@ -3219,7 +3219,7 @@ fn unfinished_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
 fn current_server_turn_start(messages: &[HistoryMessage]) -> Option<usize> {
     let start = messages
         .iter()
-        .rposition(|message| crate::is_user_turn_start(&message.view()))
+        .rposition(HistoryMessage::user_turn_start)
         .map_or(0, |index| index + 1);
     messages[start..]
         .iter()
@@ -3273,22 +3273,24 @@ fn wire_messages(
     sent
 }
 
+fn has_result_companions(message: &Message) -> bool {
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Blocks(blocks),
+                is_error,
+                ..
+            } if blocks.iter().any(|block| {
+                block["type"] == "tool_reference" || (*is_error == Some(true) && block["type"] != "text")
+            })
+        )
+    })
+}
+
 fn separated_result_companions(message: &HistoryMessage) -> HistoryMessage {
     let mut message = message.clone();
-    if message.has_companions(|message| {
-        message.content.iter().any(|block| {
-            matches!(
-                block,
-                ContentBlock::ToolResult {
-                    content: ToolResultContent::Blocks(blocks),
-                    is_error,
-                    ..
-                } if blocks.iter().any(|block| {
-                    block["type"] == "tool_reference" || (*is_error == Some(true) && block["type"] != "text")
-                })
-            )
-        })
-    }) {
+    if message.has_companions(has_result_companions) {
         separate_result_companions(std::slice::from_mut(&mut *message.make_mut()));
     }
     message
@@ -3757,6 +3759,7 @@ struct State {
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
+    memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
 
