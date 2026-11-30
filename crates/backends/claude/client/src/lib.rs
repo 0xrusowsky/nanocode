@@ -4058,6 +4058,96 @@ impl BlockAccumulator {
         }
     }
 
+    fn sealed(self) -> Self {
+        match self {
+            Self::Text { mut text, extra } => {
+                text.shrink_to_fit();
+                Self::Text { text, extra }
+            }
+            Self::Thinking {
+                mut thinking,
+                mut signature,
+                extra,
+            } => {
+                thinking.shrink_to_fit();
+                signature.shrink_to_fit();
+                Self::Thinking {
+                    thinking,
+                    signature,
+                    extra,
+                }
+            }
+            Self::ToolUse { .. } | Self::ServerToolUse { .. } | Self::McpToolUse { .. } => {
+                self.shrunk().parsed()
+            }
+            Self::Other(block) => Self::Other(block),
+        }
+    }
+
+    fn shrunk(mut self) -> Self {
+        if let Self::ToolUse { fragments, .. }
+        | Self::ServerToolUse { fragments, .. }
+        | Self::McpToolUse { fragments, .. } = &mut self
+        {
+            fragments.shrink_to_fit();
+            assert_eq!(
+                fragments.capacity(),
+                fragments.len(),
+                "a sealed input holds no slack"
+            );
+        }
+        self
+    }
+
+    fn parsed(self) -> Self {
+        let input = match &self {
+            Self::ToolUse { fragments, .. }
+            | Self::ServerToolUse { fragments, .. }
+            | Self::McpToolUse { fragments, .. }
+                if !fragments.is_empty() =>
+            {
+                match serde_json::from_str::<Value>(fragments) {
+                    Ok(input) if input.is_object() => input,
+                    _ => return self,
+                }
+            }
+            _ => return self,
+        };
+        assert!(input.is_object(), "a parsed tool input is an object");
+        Self::Other(match self {
+            Self::ToolUse {
+                id, name, extra, ..
+            } => ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                extra,
+            },
+            Self::ServerToolUse {
+                id, name, extra, ..
+            } => ContentBlock::ServerToolUse {
+                id,
+                name,
+                input,
+                extra,
+            },
+            Self::McpToolUse {
+                id,
+                name,
+                server_name,
+                extra,
+                ..
+            } => ContentBlock::McpToolUse {
+                id,
+                name,
+                server_name,
+                input,
+                extra,
+            },
+            other => return other,
+        })
+    }
+
     fn finish(self) -> Result<ContentBlock, ClaudeError> {
         let block = match self {
             Self::Text { text, extra } => ContentBlock::Text { text, extra },
@@ -4316,7 +4406,7 @@ impl MessageAccumulator {
                 let block = self.active.remove(&index).ok_or_else(|| {
                     ClaudeError::Protocol(format!("unknown content block {index}"))
                 })?;
-                self.completed.insert(index, block);
+                self.completed.insert(index, block.sealed());
             }
             StreamEvent::MessageDelta { delta, usage } => {
                 if let Some(container) = delta.container {
