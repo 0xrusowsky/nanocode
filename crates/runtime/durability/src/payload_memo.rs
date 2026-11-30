@@ -77,6 +77,16 @@ impl PayloadMemo {
         })
     }
 
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.0.read(|kept| match kept {
+            Kept::Keeping(map) => map
+                .iter()
+                .map(|(key, held)| key.len() + held.payload.json().map_or(0, str::len))
+                .sum(),
+            Kept::Forgotten => 0,
+        })
+    }
+
     fn kept(&self, payloads: &[EncodedPayload]) -> Vec<Option<EncodedPayload>> {
         self.0.read(|kept| match kept {
             Kept::Keeping(map) => payloads

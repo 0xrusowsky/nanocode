@@ -563,6 +563,12 @@ pub(crate) struct Live {
     commands: mpsc::WeakSender<CommandRequest>,
 }
 
+impl Live {
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.state_id.len()
+    }
+}
+
 pub(crate) type Sessions = nanocode_sync::AtomMap<Arc<str>, Live>;
 
 pub(crate) async fn pending_turn(store: &SharedStore, state_id: &str) -> Result<PendingTurn> {

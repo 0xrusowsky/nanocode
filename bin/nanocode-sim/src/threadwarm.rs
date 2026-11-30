@@ -1276,6 +1276,30 @@ fn report(seed: u64, mode: Mode, turns: u64, loaded: bool) -> Result<Reopen, Str
     })
 }
 
+fn held_report(turns: u64) -> Result<(), String> {
+    let shape = Shape {
+        turns,
+        snapshot_rows: REPORT_SNAPSHOT_ROWS,
+        page: REPORT_PAGE_MESSAGES,
+        compact: REPORT_COMPACT_TURNS,
+    };
+    let clock = Clock::new();
+    let (_, _, idle) = crate::host::entered(1, &clock, || {
+        executed(1, &clock, cells::reopen_idle(1, shape))
+    })?;
+    let reported = idle.journals + idle.store;
+    println!(
+        "HELD turns={turns} mode=Cells opened_held={} opened_heap={} journals_held={} store_held={} reported_held={reported} idle_heap={} reported_per_heap={:.4}",
+        idle.opened,
+        idle.opened_heap,
+        idle.journals,
+        idle.store,
+        idle.heap,
+        reported as f64 / idle.heap as f64
+    );
+    Ok(())
+}
+
 fn live_report(args: &[String]) -> std::process::ExitCode {
     let marks = args
         .iter()
@@ -1403,6 +1427,12 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 println!("WARM turns={turns} mode={mode:?} failed: {error}");
                 return std::process::ExitCode::FAILURE;
             }
+        }
+        if matches!(mode, Mode::Cells)
+            && let Err(error) = held_report(turns)
+        {
+            println!("HELD turns={turns} mode={mode:?} failed: {error}");
+            return std::process::ExitCode::FAILURE;
         }
     }
     std::process::ExitCode::SUCCESS

@@ -748,6 +748,11 @@ mod store {
             self.formats.register(format)
         }
 
+        #[must_use]
+        pub fn held_bytes(&self) -> usize {
+            self.store.held_bytes()
+        }
+
         pub async fn flush(&self) -> Result<()> {
             self.store.clone().flush().await?;
             Ok(())

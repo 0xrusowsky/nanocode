@@ -305,6 +305,25 @@ impl SharedStore {
         Ok(())
     }
 
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let sessions = self.sessions.update(|sessions| {
+            sessions
+                .iter()
+                .map(|(state_id, live)| state_id.len() + live.held_bytes())
+                .sum::<usize>()
+        });
+        let memo = self
+            .payload_memo
+            .as_deref()
+            .map_or(0, crate::payload_memo::PayloadMemo::held_bytes);
+        let kept = self
+            .kept_checkpoints
+            .as_deref()
+            .map_or(0, crate::kept_checkpoints::KeptCheckpoints::held_bytes);
+        sessions + memo + kept
+    }
+
     pub fn adopt(&self, state_id: &str, root: &str) {
         self.pools.adopt(state_id, root);
     }

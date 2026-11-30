@@ -15,7 +15,7 @@ use nanocode::{
     session_host::{Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, TurnInbox, TurnState},
     turnlog::OneLog,
 };
-use nanocode_code_mode::code_mode::LocalCells;
+use nanocode_code_mode::code_mode::{CellJournals, LocalCells};
 use nanocode_durability_core::StateStore;
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
@@ -148,15 +148,17 @@ impl nanocode::FunctionHandler for Lookup {
     }
 }
 
+async fn journals(log: &Arc<OneLog>) -> Result<CellJournals, String> {
+    log.journals()
+        .await
+        .map_err(|error| format!("the cell journals do not open: {error}"))
+}
+
 async fn runtime(
-    log: &Arc<OneLog>,
     wire: &Arc<Wire>,
     store: SessionStore,
+    journals: CellJournals,
 ) -> Result<Nanocode, String> {
-    let journals = log
-        .journals()
-        .await
-        .map_err(|error| format!("the cell journals do not open: {error}"))?;
     let executors = CodeModeExecutors::new();
     executors.insert(EXECUTOR, Arc::new(LocalCells::new().journals(journals)));
     executors.set_default(Some(Arc::from(EXECUTOR)));
@@ -224,7 +226,7 @@ async fn cell_turn(
 
 async fn written(host: &Host, rng: &mut Rng, shape: Shape, wire: &Arc<Wire>) -> Result<(), String> {
     let log = opened(host, shape).await?;
-    let runtime = runtime(&log, wire, session_store(&log)?).await?;
+    let runtime = runtime(wire, session_store(&log)?, journals(&log).await?).await?;
     let agent = memory::claude_spawn(&runtime, true).await?;
     for at in 0..shape.turns {
         cell_turn(&log, &agent, wire, rng, at).await?;
@@ -238,7 +240,21 @@ async fn written(host: &Host, rng: &mut Rng, shape: Shape, wire: &Arc<Wire>) -> 
         .map_err(|error| format!("the log does not flush: {error}"))
 }
 
+pub(super) struct Idle {
+    pub(super) opened: usize,
+    pub(super) opened_heap: usize,
+    pub(super) journals: usize,
+    pub(super) store: usize,
+    pub(super) heap: usize,
+}
+
 pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), String> {
+    reopen_idle(seed, shape)
+        .await
+        .map(|(reopen, rows, _)| (reopen, rows))
+}
+
+pub(super) async fn reopen_idle(seed: u64, shape: Shape) -> Result<(Reopen, u64, Idle), String> {
     let host = Host::new();
     let mut rng = Rng::derive(seed, "warm-cells");
     let wire = Arc::new(Wire {
@@ -252,6 +268,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         round: AtomicU64::new(0),
     });
     written(&host, &mut rng, shape, &wire).await?;
+    let baseline = memory::Heap::count().live;
     let before = host.meter.cost();
     let log = opened(&host, shape).await?;
     let open = host
@@ -260,7 +277,8 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         .since(before, log.read(Fold::resident_bytes).await);
     let before = host.meter.cost();
     let store = session_store(&log)?;
-    let runtime = runtime(&log, &wire, store.clone()).await?;
+    let journals = journals(&log).await?;
+    let runtime = runtime(&wire, store.clone(), journals.clone()).await?;
     let record = SessionRecord::root(
         memory::SESSION,
         ModelSelection::new(HarnessFamily::Claude, memory::CLAUDE_MODEL),
@@ -280,6 +298,8 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
+    let opened = journals.held_bytes() + store.held_bytes();
+    let opened_heap = memory::Heap::count().live.saturating_sub(baseline);
     let request = queued(&log, &mut rng, shape.turns).await?;
     wire.begin(shape.turns);
     let before = host.meter.cost();
@@ -301,6 +321,13 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
     if !matches!(driven, Driven::Finished(_)) || wire.round.load(Ordering::Acquire) < 2 {
         return Err(format!("the first turn after the reopen ran as {driven:?}"));
     }
+    let idle = Idle {
+        opened,
+        opened_heap,
+        journals: journals.held_bytes(),
+        store: store.held_bytes(),
+        heap: memory::Heap::count().live.saturating_sub(baseline),
+    };
     drop(inbox);
     drop(pump);
     drop(runtime.shutdown().await);
@@ -317,7 +344,7 @@ pub(super) async fn reopen(seed: u64, shape: Shape) -> Result<(Reopen, u64), Str
         past_ends,
         load: super::Fetched::default(),
     };
-    Ok((reopen, row_bytes_max(&host).await?))
+    Ok((reopen, row_bytes_max(&host).await?, idle))
 }
 
 pub(super) struct Turned {
@@ -341,7 +368,8 @@ pub(super) async fn live(seed: u64, shape: Shape) -> Result<(Vec<Turned>, u64), 
     });
     let log = opened(&host, shape).await?;
     let store = session_store(&log)?;
-    let runtime = runtime(&log, &wire, store.clone()).await?;
+    let journals = journals(&log).await?;
+    let runtime = runtime(&wire, store.clone(), journals.clone()).await?;
     let record = SessionRecord::root(
         memory::SESSION,
         ModelSelection::new(HarnessFamily::Claude, memory::CLAUDE_MODEL),

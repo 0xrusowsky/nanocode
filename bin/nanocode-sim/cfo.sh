@@ -432,6 +432,7 @@ default_table='
 1 canary_cell_calls_finished_keeps_cell canary:8 --scenario cell_calls --mutation finished_keeps_cell
 1 canary_cell_calls_turn_keeps_catalog canary:8 --scenario cell_calls --mutation turn_keeps_catalog
 1 canary_cell_calls_turn_keeps_metadata canary:8 --scenario cell_calls --mutation turn_keeps_metadata
+1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written

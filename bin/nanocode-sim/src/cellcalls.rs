@@ -11,7 +11,10 @@ use std::{
 
 use nanocode_code_mode::{
     CodeModeToolset, ToolContext, ToolOutput, ToolOutputBody,
-    code_mode::{CellJournalSink, CellJournalUpdate, CellJournals, CodeModeRuntime},
+    code_mode::{
+        CELL_JOURNAL_VERSION, CellJournal, CellJournalSink, CellJournalUpdate, CellJournals,
+        CodeModeRuntime,
+    },
     embedded::{HostFuture, NestedToolCall, OwnedToolContext},
     sim::{Mutation as CodeModeMutation, mutate as mutate_code_mode, nested_overlap},
 };
@@ -55,10 +58,11 @@ pub enum CellCallsMutation {
     FinishedKeepsCell,
     TurnKeepsCatalog,
     TurnKeepsMetadata,
+    HeldSkipsTools,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -71,6 +75,7 @@ impl CellCallsMutation {
         Self::FinishedKeepsCell,
         Self::TurnKeepsCatalog,
         Self::TurnKeepsMetadata,
+        Self::HeldSkipsTools,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -93,6 +98,7 @@ impl CellCallsMutation {
             Self::FinishedKeepsCell => "finished_keeps_cell",
             Self::TurnKeepsCatalog => "turn_keeps_catalog",
             Self::TurnKeepsMetadata => "turn_keeps_metadata",
+            Self::HeldSkipsTools => "held_skips_tools",
         }
     }
 
@@ -293,6 +299,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::NestedStartsFirst => CodeModeMutation::NestedStartsFirst,
         CellCallsMutation::FinishedKeepsCell => CodeModeMutation::FinishedKeepsCell,
         CellCallsMutation::TurnKeepsCatalog => CodeModeMutation::TurnKeepsCatalog,
+        CellCallsMutation::HeldSkipsTools => CodeModeMutation::HeldSkipsTools,
         _ => CodeModeMutation::None,
     }
 }
@@ -542,6 +549,65 @@ fn idle_catalog(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result
     Ok(())
 }
 
+fn held_journal(rng: &mut Rng, seed: u64, index: u64, session: &str) -> CellJournal {
+    CellJournal {
+        version: CELL_JOURNAL_VERSION,
+        cell_id: index,
+        session_id: session.to_owned(),
+        origin_call_id: format!("{session}-exec"),
+        observer_call_id: None,
+        observer_yield_ms: None,
+        observer_since_ms: None,
+        script: "text('held')".to_owned(),
+        tools: catalog(rng, seed, index),
+        stored: std::collections::BTreeMap::new(),
+        started_at_ms: None,
+        prelude: false,
+        yield_time_ms: OBSERVER_YIELD_MS,
+        max_output_tokens: None,
+        content_returned: 0,
+        entries: Vec::new(),
+        calls: Vec::new(),
+        finished: true,
+        unloaded: false,
+    }
+}
+
+fn held_journals(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
+    mutate_code_mode(code_mode_mutation(mutation));
+    let mut rng = Rng::derive(seed, "cell_calls_held_journals");
+    let journals = CellJournals::new();
+    let empty = journals.held_bytes();
+    if empty != 0 {
+        return Err(format!(
+            "held_journals: an empty journal set reports {empty} held bytes"
+        ));
+    }
+    let sessions = rng.range(IDLE_SESSIONS.start, IDLE_SESSIONS.end);
+    let mut restored = Vec::new();
+    let mut kept = 0;
+    let mut tools = 0;
+    for index in 0..sessions {
+        let session = format!("cell-held-{seed}-{index}");
+        let journal = held_journal(&mut rng, seed, index, &session);
+        let whole = serde_json::to_vec(&journal)
+            .map_err(|error| format!("held_journals: a journal does not serialize: {error}"))?;
+        let catalog = serde_json::to_vec(&journal.tools)
+            .map_err(|error| format!("held_journals: a catalog does not serialize: {error}"))?;
+        kept += session.len() + whole.len();
+        tools += catalog.len();
+        restored.push((session, vec![journal]));
+    }
+    journals.restore_sessions(restored);
+    let held = journals.held_bytes();
+    if held != kept {
+        return Err(format!(
+            "held_journals: {sessions} restored journals of {kept} bytes ({tools} of them tool catalogs) report {held} held bytes"
+        ));
+    }
+    Ok(())
+}
+
 struct Uncalled;
 
 impl nanocode_tool_runtime::FunctionHandler for Uncalled {
@@ -764,6 +830,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| idle)
         .and_then(|()| registry)
         .and_then(|()| root_recovery(seed, mutation))
+        .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| {
             host.start_cell(
                 1,

@@ -246,6 +246,19 @@ impl CellJournal {
         Some(journal)
     }
 
+    fn held_bytes(&self) -> usize {
+        let whole = json_bytes(self);
+        if !crate::sim::mutated(crate::sim::Mutation::HeldSkipsTools) {
+            return whole;
+        }
+        let tools = json_bytes(&self.tools);
+        assert!(
+            tools <= whole,
+            "a journal's tools are part of its serialized form"
+        );
+        whole - tools
+    }
+
     pub fn unknown_calls(&self) -> impl Iterator<Item = &JournaledCall> {
         self.calls
             .iter()
@@ -516,10 +529,86 @@ pub(super) struct Restored {
     pub(super) outcomes: HashMap<String, (Value, bool)>,
 }
 
+impl Restored {
+    fn held_bytes(&self) -> usize {
+        let cells = self
+            .cells
+            .iter()
+            .map(CellJournal::held_bytes)
+            .sum::<usize>();
+        let fallback = self.fallback.as_ref().map_or(0, String::len);
+        let outcomes = self
+            .outcomes
+            .iter()
+            .map(|(call_id, (outcome, _))| call_id.len() + json_bytes(outcome))
+            .sum::<usize>();
+        cells + fallback + outcomes
+    }
+}
+
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_bytes(value: &impl Serialize) -> usize {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value).expect("a held journal serializes");
+    counted.0
+}
+
 impl CellJournals {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let mut counted = HashSet::new();
+        let restored = self.0.restored.read(|restored| {
+            restored
+                .iter()
+                .map(|(session_id, restored)| {
+                    counted.insert(Arc::as_ptr(restored));
+                    session_id.len() + restored.held_bytes()
+                })
+                .sum::<usize>()
+        });
+        let dormant = self.0.dormant.read(|dormant| {
+            dormant
+                .iter()
+                .map(|(journal, restored)| {
+                    let shared = if counted.insert(Arc::as_ptr(restored)) {
+                        restored.held_bytes()
+                    } else {
+                        0
+                    };
+                    journal.held_bytes() + shared
+                })
+                .sum::<usize>()
+        });
+        let stored = self.0.stored.read(|stored| {
+            stored
+                .iter()
+                .map(|(session_id, values)| {
+                    session_id.len()
+                        + values
+                            .iter()
+                            .map(|(key, value)| key.len() + value.get().len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+        });
+        restored + dormant + stored
     }
 
     #[must_use]

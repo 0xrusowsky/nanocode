@@ -21,6 +21,13 @@ pub(crate) struct KeptCheckpoint {
 }
 
 impl KeptCheckpoint {
+    fn held_bytes(&self) -> usize {
+        self.key.len()
+            + json_bytes(self.checkpoint.head())
+            + self.payload.json().map_or(0, str::len)
+            + self.records.iter().map(String::len).sum::<usize>()
+    }
+
     pub(crate) fn into_previous(self) -> Previous {
         Previous {
             checkpoint: self.checkpoint,
@@ -79,6 +86,16 @@ impl KeptCheckpoints {
     pub(crate) fn len(&self) -> usize {
         self.kept.read(|kept| match kept {
             Kept::Keeping(map) => map.len(),
+            Kept::Forgotten => 0,
+        })
+    }
+
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.kept.read(|kept| match kept {
+            Kept::Keeping(map) => map
+                .iter()
+                .map(|(id, kept)| id.len() + kept.held_bytes())
+                .sum(),
             Kept::Forgotten => 0,
         })
     }
@@ -144,4 +161,23 @@ pub(crate) fn value_bytes(value: &Value) -> usize {
             .map(|(key, value)| key.len() + value_bytes(value))
             .sum(),
     }
+}
+
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn json_bytes(value: &Value) -> usize {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value).expect("a JSON value serializes");
+    counted.0
 }
