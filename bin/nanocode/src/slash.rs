@@ -218,7 +218,7 @@ impl App {
 
     pub(crate) fn help_picked(&mut self, entry: &HelpEntry) {
         match entry {
-            HelpEntry::Keys => self.overlay = Some(Overlay::Help),
+            HelpEntry::Keys => self.overlay = Some(Overlay::Help(0)),
             HelpEntry::Command(command, true) => self.command(&command[1..]),
             HelpEntry::Command(command, false) => self.composer.set_text(format!("{command} ")),
         }

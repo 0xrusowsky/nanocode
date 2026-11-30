@@ -16,6 +16,7 @@ mod events;
 mod exec;
 mod extras;
 mod focus;
+mod help;
 mod history;
 mod host;
 mod interactive;
