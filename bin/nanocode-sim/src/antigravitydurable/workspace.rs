@@ -68,7 +68,7 @@ impl nanocode_http::layer::Sender for ProbeModel {
     > {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::AcqRel);
-            let body: Value = serde_json::from_slice(&request.body)
+            let body: Value = serde_json::from_slice(&request.body.collect().await?)
                 .map_err(|error| nanocode_http::layer::Error::new(error.to_string()))?;
             let last = body["contents"].as_array().and_then(|parts| parts.last());
             let last = last.ok_or_else(|| nanocode_http::layer::Error::new("no content"))?;

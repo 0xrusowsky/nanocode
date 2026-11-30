@@ -10,6 +10,7 @@ publish.workspace = true
 description = "Typed Anthropic Messages protocol, authentication and streaming transport"
 
 [dependencies]
+nanocode-bytes.workspace = true
 nanocode-sync.workspace = true
 nanocode-digest.workspace = true
 memchr.workspace = true
@@ -25,7 +26,6 @@ nanocode-trace.workspace = true
 nanocode-types-core.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-nanocode-bytes.workspace = true
 nanocode-io.workspace = true
 nanocode-executor.workspace = true
 nanocode-tls.workspace = true

@@ -26,7 +26,8 @@ impl DefaultSender {
             ));
         }
         let body: Value =
-            serde_json::from_slice(&request.body).map_err(|error| error.to_string())?;
+            serde_json::from_slice(request.body.as_bytes().ok_or("a streamed request body")?)
+                .map_err(|error| error.to_string())?;
         let parts = match wire.calls.fetch_add(1, Ordering::AcqRel) {
             0 => {
                 if declared(&body) != ["exec", "wait"] {

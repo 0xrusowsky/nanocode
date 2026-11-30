@@ -281,7 +281,7 @@ impl ResponsesHttp {
             headers: request.headers().clone(),
             body: request
                 .body()
-                .and_then(nanocode_http::Body::bytes)
+                .and_then(nanocode_http::Body::request_body)
                 .unwrap_or_default(),
         };
         let sender = nanocode_http::ClientSender::new(&self.client);

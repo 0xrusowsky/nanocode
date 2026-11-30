@@ -3,8 +3,11 @@ use std::{fmt, future::Future, pin::Pin};
 use crate::types::{HeaderMap, Method, StatusCode};
 use nanocode_sync::Stream;
 
+mod body;
 pub mod origin;
 pub mod retry;
+
+pub use body::{BodyChunks, BodySource, RequestBody};
 
 #[cfg(not(target_family = "wasm"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -49,7 +52,7 @@ pub struct Request {
     pub method: Method,
     pub url: String,
     pub headers: HeaderMap,
-    pub body: nanocode_bytes::Bytes,
+    pub body: RequestBody,
 }
 
 pub struct Response {

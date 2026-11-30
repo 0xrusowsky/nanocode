@@ -435,7 +435,7 @@ impl nanocode_http::layer::Sender for Sender {
             if let Err(error) = check_origin(SESSION, Some(TURN)) {
                 wire.wrong.update(|wrong| wrong.push(error.clone()));
             }
-            let body = String::from_utf8_lossy(&request.body).into_owned();
+            let body = String::from_utf8_lossy(&request.body.collect().await?).into_owned();
             for error in [text_after_response(&body), direct_declarations(&body)]
                 .into_iter()
                 .flatten()
@@ -487,9 +487,10 @@ impl nanocode_http::layer::Sender for LevelSender {
         Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
     > {
         Box::pin(async move {
+            let body = request.body.collect().await?;
             self.0
                 .bodies
-                .update(|bodies| bodies.push(String::from_utf8_lossy(&request.body).into_owned()));
+                .update(|bodies| bodies.push(String::from_utf8_lossy(&body).into_owned()));
             Ok(model_response(vec![json!({"text": DONE})], true))
         })
     }

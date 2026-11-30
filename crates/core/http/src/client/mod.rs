@@ -673,7 +673,7 @@ enum Encoding {
 }
 
 struct Payload {
-    body: std::result::Result<Bytes, (ChunkStream, Option<u64>)>,
+    body: body::Parts,
     encoding: Encoding,
     declared: Option<u64>,
     sent: bool,
@@ -687,33 +687,31 @@ impl Payload {
             .and_then(|value| value.to_str().ok())
             .and_then(crate::wire::decimal);
         let chunked = headers.contains_key(TRANSFER_ENCODING);
-        let encoding = match &body {
-            Ok(bytes) if bytes.is_empty() => {
+        let length = match &body {
+            body::Parts::Bytes(bytes) => Some(bytes.len() as u64),
+            body::Parts::Source(source) => Some(source.length()),
+            body::Parts::Stream(_, length) => *length,
+        };
+        let encoding = match (&body, length) {
+            (body::Parts::Bytes(_) | body::Parts::Source(_), Some(0)) => {
                 headers.remove(TRANSFER_ENCODING);
                 Encoding::Skip
             }
             _ if chunked => Encoding::Chunked,
             _ if declared.is_some() => Encoding::Length,
-            Ok(bytes) => {
-                headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+            (_, Some(length)) => {
+                headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
                 Encoding::Length
             }
-            Err((_, Some(length))) => {
-                headers.insert(CONTENT_LENGTH, HeaderValue::from(*length));
-                Encoding::Length
-            }
-            Err(_) if matches!(*method, Method::GET | Method::HEAD | Method::CONNECT) => {
-                Encoding::Skip
-            }
-            Err(_) => {
+            _ if matches!(*method, Method::GET | Method::HEAD | Method::CONNECT) => Encoding::Skip,
+            _ => {
                 headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
                 Encoding::Chunked
             }
         };
-        let declared = match (&encoding, &body) {
-            (Encoding::Length, Ok(bytes)) => Some(declared.unwrap_or(bytes.len() as u64)),
-            (Encoding::Length, Err((_, length))) => declared.or(*length),
-            _ => None,
+        let declared = match encoding {
+            Encoding::Length => declared.or(length),
+            Encoding::Chunked | Encoding::Skip => None,
         };
         Ok(Self {
             body,
@@ -724,7 +722,7 @@ impl Payload {
     }
 
     const fn replayable(&self) -> bool {
-        self.body.is_ok()
+        matches!(self.body, body::Parts::Bytes(_) | body::Parts::Source(_))
     }
 
     async fn write(&mut self, connection: &mut Connection, head: &[u8]) -> Result<()> {
@@ -732,7 +730,7 @@ impl Payload {
         self.sent = true;
         let written = match (&mut self.body, &self.encoding) {
             (_, Encoding::Skip) => connection.write_all(head).await,
-            (Ok(bytes), Encoding::Length) => {
+            (body::Parts::Bytes(bytes), Encoding::Length) => {
                 if self.declared != Some(bytes.len() as u64) {
                     return Err(Error::body("body length differs from content-length"));
                 }
@@ -743,42 +741,77 @@ impl Payload {
                     ])
                     .await
             }
-            (Ok(bytes), Encoding::Chunked) => {
+            (body::Parts::Bytes(bytes), Encoding::Chunked) => {
                 let mut message = head.to_vec();
                 message.extend_from_slice(&wire::chunk(bytes));
                 message.extend_from_slice(wire::LAST_CHUNK);
                 connection.write_all(&message).await
             }
-            (Err((stream, _)), encoding) => {
-                connection.write_all(head).await.map_err(Error::request)?;
+            (body::Parts::Source(source), encoding) => {
                 let chunked = matches!(encoding, Encoding::Chunked);
-                let mut total = 0u64;
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(Error::body)?;
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    total += chunk.len() as u64;
-                    if chunked {
-                        connection.write_all(&wire::chunk(&chunk)).await
-                    } else {
-                        connection.write_all(&chunk).await
-                    }
-                    .map_err(Error::request)?;
-                }
-                if !chunked && self.declared != Some(total) {
-                    return Err(Error::body("body length differs from content-length"));
-                }
-                if chunked {
-                    connection.write_all(wire::LAST_CHUNK).await
-                } else {
-                    Ok(())
-                }
+                let chunks = source.open().map(|chunk| chunk.map_err(Error::body));
+                return write_chunks(connection, head, chunks, chunked, self.declared).await;
+            }
+            (body::Parts::Stream(stream, _), encoding) => {
+                let chunked = matches!(encoding, Encoding::Chunked);
+                let chunks = stream.map(|chunk| chunk.map_err(Error::body));
+                return write_chunks(connection, head, chunks, chunked, self.declared).await;
             }
         };
         written.map_err(Error::request)?;
         connection.flush().await.map_err(Error::request)
     }
+}
+
+async fn write_chunks(
+    connection: &mut Connection,
+    head: &[u8],
+    chunks: impl nanocode_sync::Stream<Item = Result<Bytes>>,
+    chunked: bool,
+    declared: Option<u64>,
+) -> Result<()> {
+    assert!(chunked || declared.is_some());
+    assert!(!chunked || declared.is_none());
+    let mut chunks = std::pin::pin!(chunks);
+    let mut head = Some(head);
+    let mut total = 0u64;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        if chunk.is_empty() {
+            continue;
+        }
+        total += chunk.len() as u64;
+        if declared.is_some_and(|declared| total > declared) {
+            return Err(Error::body("body length differs from content-length"));
+        }
+        let framed = if chunked {
+            wire::chunk(&chunk)
+        } else {
+            Vec::new()
+        };
+        let payload = if chunked { &framed[..] } else { &chunk[..] };
+        let pending = head.take().unwrap_or_default();
+        connection
+            .write_all_vectored(&mut [
+                std::io::IoSlice::new(pending),
+                std::io::IoSlice::new(payload),
+            ])
+            .await
+            .map_err(Error::request)?;
+    }
+    if let Some(head) = head {
+        connection.write_all(head).await.map_err(Error::request)?;
+    }
+    if !chunked && declared != Some(total) {
+        return Err(Error::body("body length differs from content-length"));
+    }
+    if chunked {
+        connection
+            .write_all(wire::LAST_CHUNK)
+            .await
+            .map_err(Error::request)?;
+    }
+    connection.flush().await.map_err(Error::request)
 }
 
 fn origin_form(url: &Url) -> String {

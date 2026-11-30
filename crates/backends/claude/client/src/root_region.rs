@@ -38,7 +38,7 @@ impl std::fmt::Display for RegionError {
 
 impl std::error::Error for RegionError {}
 
-pub(crate) fn encode(endpoint: &str, headers: &HeaderMap, body: &str) -> Vec<u8> {
+pub(crate) fn encode(endpoint: &str, headers: &HeaderMap, body: &[u8]) -> Vec<u8> {
     let mut meta = Vec::new();
     push(&mut meta, endpoint.as_bytes());
     for (name, value) in headers {
@@ -52,7 +52,7 @@ pub(crate) fn encode(endpoint: &str, headers: &HeaderMap, body: &str) -> Vec<u8>
     region.extend_from_slice(&(body.len() as u64).to_le_bytes());
     region.extend_from_slice(&[0; size_of::<u64>()]);
     region.extend_from_slice(&meta);
-    region.extend_from_slice(body.as_bytes());
+    region.extend_from_slice(body);
     let checksum = nanocode_digest::xxh64(&region[FIELDS..], 0);
     region[FIELDS - size_of::<u64>()..FIELDS].copy_from_slice(&checksum.to_le_bytes());
     region

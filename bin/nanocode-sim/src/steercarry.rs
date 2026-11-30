@@ -298,7 +298,8 @@ impl nanocode::http::Layer for CodexWire {
     ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
     {
         Box::pin(async move {
-            let Some(tool) = self.0.reply(&request.body).await else {
+            let body = request.body.collect().await?;
+            let Some(tool) = self.0.reply(&body).await else {
                 return Ok(nanocode::http::Response::new(
                     nanocode_http::types::StatusCode::BAD_REQUEST,
                     json_headers(),

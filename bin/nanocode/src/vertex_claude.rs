@@ -101,12 +101,13 @@ impl VertexClaude {
             .await
     }
 
-    fn rewrite(&self, request: &mut Request, project: &str) -> Result<(), Error> {
+    async fn rewrite(&self, request: &mut Request, project: &str) -> Result<(), Error> {
         if request.method != Method::POST || !request.url.ends_with("/messages") {
             return Ok(());
         }
-        let mut body: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&request.body).map_err(|error| {
+        let sent = request.body.collect().await?;
+        let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&sent)
+            .map_err(|error| {
                 Error::new(format!(
                     "Claude on Vertex AI: the Messages request is not a JSON object: {error}"
                 ))
@@ -174,7 +175,7 @@ impl Layer for VertexClaude {
     ) -> BoxFuture<'a, Result<Response, Error>> {
         Box::pin(async move {
             let resolved = self.resolve().await.map_err(Error::new)?;
-            self.rewrite(&mut request, &resolved.project)?;
+            self.rewrite(&mut request, &resolved.project).await?;
             let retry = Request {
                 method: request.method.clone(),
                 url: request.url.clone(),

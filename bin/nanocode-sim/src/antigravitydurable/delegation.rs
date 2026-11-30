@@ -26,7 +26,8 @@ impl DelegationSender {
         request: nanocode_http::layer::Request,
     ) -> Result<nanocode_http::layer::Response, String> {
         let body: Value =
-            serde_json::from_slice(&request.body).map_err(|error| error.to_string())?;
+            serde_json::from_slice(request.body.as_bytes().ok_or("a streamed request body")?)
+                .map_err(|error| error.to_string())?;
         let streaming = !request.url.contains(":generateContent");
         let wire = &self.0;
         let parts = if wire.compacting.load(Ordering::Acquire) {

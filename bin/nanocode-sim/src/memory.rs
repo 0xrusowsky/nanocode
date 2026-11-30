@@ -1179,7 +1179,7 @@ impl nanocode::http::Layer for CodexWire {
     ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
     {
         Box::pin(async move {
-            let reply = self.0.reply(&request.body);
+            let reply = self.0.reply(&request.body.collect().await?);
             drop(request);
             let number = self.0.requests.load(Ordering::Acquire);
             let id = format!("resp_mem{number}");

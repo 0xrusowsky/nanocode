@@ -71,20 +71,24 @@ impl ModelRoute {
         &self.models
     }
 
-    fn reroute(&self, request: &mut Request) {
-        let model = named(&request.body).map(str::to_owned).or_else(|| {
-            serde_json::from_slice::<Body>(&request.body)
-                .ok()
-                .and_then(|body| body.model)
-        });
+    async fn reroute(&self, request: &mut Request) -> Result<(), Error> {
+        let model = match request.body.as_bytes() {
+            Some(body) => named(body).map(str::to_owned).or_else(|| {
+                serde_json::from_slice::<Body>(body)
+                    .ok()
+                    .and_then(|body| body.model)
+            }),
+            None => named(&request.body.head(NAMED_WITHIN as u64).await?).map(str::to_owned),
+        };
         if !model.is_some_and(|model| self.models.contains(&model)) {
-            return;
+            return Ok(());
         }
         let tail = request.url.rsplit_once('/').map_or("", |(_, tail)| tail);
         request.url = format!("{}/{tail}", self.url.trim_end_matches('/'));
         request
             .headers
             .insert(AUTHORIZATION, self.authorization.clone());
+        Ok(())
     }
 }
 
@@ -94,7 +98,9 @@ impl Layer for ModelRoute {
         mut request: Request,
         next: Next<'a>,
     ) -> BoxFuture<'a, Result<Response, Error>> {
-        self.reroute(&mut request);
-        next.send(request)
+        Box::pin(async move {
+            self.reroute(&mut request).await?;
+            next.send(request).await
+        })
     }
 }

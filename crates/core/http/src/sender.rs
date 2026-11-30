@@ -127,10 +127,12 @@ pub async fn execute(
         method: request.method().clone(),
         url: url.to_string(),
         headers: request.headers().clone(),
-        body: request
-            .body()
-            .and_then(crate::Body::bytes)
-            .unwrap_or_default(),
+        body: match request.body() {
+            None => layer::RequestBody::new(),
+            Some(body) => body.request_body().ok_or_else(|| {
+                Error::new("a one-shot body stream cannot pass an HTTP layer").unsent(true)
+            })?,
+        },
     };
     let (status, headers, body, _) = layer
         .send(sent, Next::new(&ClientSender::new(client)))

@@ -2330,10 +2330,18 @@ impl ClaudeClient {
         }))
     }
 
-    async fn adopt_root_region(&self, body: &str) -> Option<Result<HttpResponse, HttpError>> {
+    async fn adopt_root_region(
+        &self,
+        body: &transport::layer::RequestBody,
+    ) -> Option<Result<HttpResponse, HttpError>> {
         let root = self.root.as_ref()?;
         let prefetch = root.prefetch.take()?;
-        let fresh = prefetch.body == nanocode_digest::xxh64(body.as_bytes(), 0);
+        let Some(bytes) = body.as_bytes() else {
+            root.sink.adopted(false);
+            nanocode_trace::warn!("mapped root request skipped for a streamed body");
+            return None;
+        };
+        let fresh = prefetch.body == nanocode_digest::xxh64(bytes, 0);
         root.sink.adopted(fresh);
         if !fresh {
             nanocode_trace::warn!("mapped root request stale");
@@ -2914,7 +2922,7 @@ impl ClaudeClient {
                     }
                 }
             }
-            let body = wire.sent_shared();
+            let body = wire.request_body();
             let adopted = if hedge || retried || !wire.streaming {
                 None
             } else {
@@ -2924,6 +2932,7 @@ impl ClaudeClient {
                 .root
                 .as_ref()
                 .filter(|_| wire.agent && wire.streaming && !hedge && adopted.is_none())
+                && let Some(bytes) = body.as_bytes()
             {
                 let mut kept = headers.clone();
                 for name in [
@@ -2941,9 +2950,11 @@ impl ClaudeClient {
                     kept.remove(name);
                 }
                 root.sink
-                    .store(Some(root_region::encode(&self.endpoint, &kept, &body)));
+                    .store(Some(root_region::encode(&self.endpoint, &kept, bytes)));
             }
-            let gzip = self.gzip_request_body(body.len());
+            let gzip = body
+                .as_bytes()
+                .is_some_and(|bytes| self.gzip_request_body(bytes.len()));
             let layer = self.http_layer.as_deref();
             let response = match adopted {
                 Some(response) => response?,
@@ -2956,7 +2967,7 @@ impl ClaudeClient {
                             transport.as_ref(),
                             &self.endpoint,
                             headers,
-                            body.to_string(),
+                            body,
                             layer,
                         )
                         .await?
@@ -3187,7 +3198,7 @@ impl ArmedRoot {
                         http,
                         &region.endpoint,
                         headers,
-                        Arc::new(region.body),
+                        region.body.into(),
                         false,
                         layer,
                     )
@@ -3198,7 +3209,7 @@ impl ArmedRoot {
                         transport.as_ref(),
                         &region.endpoint,
                         headers,
-                        region.body,
+                        region.body.into(),
                         layer,
                     )
                     .await
@@ -3273,6 +3284,14 @@ pub struct PreparedWire {
     structured_outputs: bool,
 }
 
+struct SharedBody(Arc<String>);
+
+impl AsRef<[u8]> for SharedBody {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 impl PreparedWire {
     pub fn body(&self) -> &str {
         &self.body
@@ -3282,8 +3301,10 @@ impl PreparedWire {
         self.thread.as_deref().unwrap_or(&self.body)
     }
 
-    fn sent_shared(&self) -> Arc<String> {
-        Arc::clone(self.thread.as_ref().unwrap_or(&self.body))
+    #[must_use]
+    pub fn request_body(&self) -> transport::layer::RequestBody {
+        let body = Arc::clone(self.thread.as_ref().unwrap_or(&self.body));
+        nanocode_bytes::Bytes::from_owner(SharedBody(body)).into()
     }
 
     pub fn durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {

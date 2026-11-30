@@ -144,7 +144,8 @@ impl Layer for Mpp {
         next: Next<'a>,
     ) -> BoxFuture<'a, std::result::Result<layer::Response, layer::Error>> {
         Box::pin(async move {
-            self.preconnect(&request.body).await;
+            self.preconnect(request.body.as_bytes().map_or(&[], |bytes| bytes))
+                .await;
             let url = nanocode_http::Url::parse(&request.url)
                 .map_err(|error| layer::Error::new(error.to_string()).unsent(true))?;
             let mut paid = nanocode_http::Request::new(request.method, url);
@@ -235,7 +236,7 @@ impl Exchange for NextExchange<'_> {
             headers: request.headers().clone(),
             body: request
                 .body()
-                .and_then(nanocode_http::Body::bytes)
+                .and_then(nanocode_http::Body::request_body)
                 .unwrap_or_default(),
         };
         let (status, headers, body, _) = self.next.send(sent).await?.into_parts();

@@ -120,7 +120,7 @@ impl nanocode_http::layer::Sender for NoticeSender {
         Box::pin(async move {
             let wire = &self.0;
             wire.calls.fetch_add(1, Ordering::AcqRel);
-            let body = String::from_utf8_lossy(&request.body).into_owned();
+            let body = String::from_utf8_lossy(&request.body.collect().await?).into_owned();
             wire.bodies.update(|bodies| bodies.push(body.clone()));
             let last = serde_json::from_str::<Value>(&body)
                 .ok()

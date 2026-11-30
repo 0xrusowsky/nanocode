@@ -12,12 +12,12 @@ autobenches = false
 
 [dependencies]
 nanocode-bytes.workspace = true
+nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-io.workspace = true
 nanocode-compression.workspace = true
-nanocode-platform.workspace = true
 nanocode-sys.workspace = true
 nanocode-tls.workspace = true
 nanocode-zstd.workspace = true
