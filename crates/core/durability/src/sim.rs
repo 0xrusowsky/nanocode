@@ -13,6 +13,7 @@ pub enum Mutation {
     PurgeFinishesEarly,
     FoldStopsAtOwnFact,
     StateFormatUnreleasedDefault,
+    PayloadMissingUntyped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

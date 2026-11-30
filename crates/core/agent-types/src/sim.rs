@@ -6,6 +6,7 @@ pub enum Mutation {
     None,
     Gemini4OffersNone,
     Gemini4DefaultsHigh,
+    WrappedSourceSkipped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -136,6 +136,12 @@ pub enum Error {
     },
 
     InvalidPayload(serde_json::Error),
+
+    MissingPayload {
+        part: PayloadPart,
+        key: String,
+        of: Option<String>,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -235,7 +241,51 @@ impl std::fmt::Display for Error {
             Self::InvalidPayload(value) => {
                 write!(formatter, "durability payload is invalid JSON: {value}")
             }
+            Self::MissingPayload { part, key, of } => {
+                write!(formatter, "invalid durability state: missing payload {part} {key}")?;
+                match of {
+                    Some(of) => write!(formatter, " of {of}"),
+                    None => Ok(()),
+                }
+            }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayloadPart {
+    Record,
+    Chunk,
+    Manifest,
+}
+
+impl std::fmt::Display for PayloadPart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Record => "record",
+            Self::Chunk => "chunk",
+            Self::Manifest => "manifest",
+        })
+    }
+}
+
+impl Error {
+    #[must_use]
+    pub fn missing_payload(part: PayloadPart, key: impl Into<String>, of: Option<String>) -> Self {
+        let missing = Self::MissingPayload {
+            part,
+            key: key.into(),
+            of,
+        };
+        if sim::mutated(sim::Mutation::PayloadMissingUntyped) {
+            return Self::InvalidState(
+                missing
+                    .to_string()
+                    .trim_start_matches("invalid durability state: ")
+                    .to_owned(),
+            );
+        }
+        missing
     }
 }
 

@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::{Error, Result};
+use crate::{Error, PayloadPart, Result};
 
 pub(crate) const INLINE_BYTES: usize = 16 * 1024;
 
@@ -641,7 +641,7 @@ impl EncodedPayload {
             .await?
             .pop()
             .flatten()
-            .ok_or_else(|| Error::InvalidState(format!("missing payload record {}", self.key())))?;
+            .ok_or_else(|| Error::missing_payload(PayloadPart::Record, self.key(), None))?;
         read.insert(self.key().to_owned());
         self.load_record(&mut Noting { store, read }, state_id, record)
             .await
@@ -656,7 +656,7 @@ impl EncodedPayload {
             .await?
             .pop()
             .flatten()
-            .ok_or_else(|| Error::InvalidState(format!("missing payload record {}", self.key())))?;
+            .ok_or_else(|| Error::missing_payload(PayloadPart::Record, self.key(), None))?;
         self.load_record(reader, state_id, record).await
     }
 
@@ -696,9 +696,7 @@ impl EncodedPayload {
             .iter()
             .zip(records)
             .map(|(value, record)| {
-                record.ok_or_else(|| {
-                    Error::InvalidState(format!("missing payload record {}", value.key()))
-                })
+                record.ok_or_else(|| Error::missing_payload(PayloadPart::Record, value.key(), None))
             })
             .collect::<Result<Vec<_>>>()?;
         Self::load_records(values, reader, state_id, records).await
@@ -750,9 +748,7 @@ impl EncodedPayload {
             .iter()
             .zip(records)
             .map(|(value, record)| {
-                record.ok_or_else(|| {
-                    Error::InvalidState(format!("missing payload record {}", value.key()))
-                })
+                record.ok_or_else(|| Error::missing_payload(PayloadPart::Record, value.key(), None))
             })
             .collect::<Result<Vec<_>>>()?;
         Self::load_records(values, &mut source, state_id, records).await
@@ -819,8 +815,9 @@ impl EncodedPayload {
                 .into_iter()
                 .zip(&keys)
                 .map(|(record, key)| {
-                    record
-                        .ok_or_else(|| Error::InvalidState(format!("missing payload record {key}")))
+                    record.ok_or_else(|| {
+                        Error::missing_payload(PayloadPart::Record, key.as_str(), None)
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let loaded = Self::load_records(&level, &mut source, state_id, records).await?;
@@ -922,7 +919,11 @@ impl EncodedPayload {
                 .pop()
                 .flatten()
                 .ok_or_else(|| {
-                    Error::InvalidState(format!("missing payload chunk {}/{index}", self.key()))
+                    Error::missing_payload(
+                        PayloadPart::Chunk,
+                        format!("{}/{index}", self.key()),
+                        None,
+                    )
                 })?;
             content.push_str(&chunk);
         }
@@ -971,10 +972,11 @@ impl EncodedPayload {
             }
             for ((key, child), (index, hash)) in keys.iter().zip(children).zip(owners) {
                 let child = child.ok_or_else(|| {
-                    Error::InvalidState(format!(
-                        "missing payload manifest {key} of {}",
-                        values[index].key()
-                    ))
+                    Error::missing_payload(
+                        PayloadPart::Manifest,
+                        key.as_str(),
+                        Some(values[index].key().to_owned()),
+                    )
                 })?;
                 if content_hash(&child) != hash {
                     return Err(Error::InvalidState(format!(
@@ -1024,10 +1026,11 @@ impl EncodedPayload {
                 current = Some(index);
             }
             let chunk = chunk.ok_or_else(|| {
-                Error::InvalidState(format!(
-                    "missing payload chunk {key} of {}",
-                    values[index].key()
-                ))
+                Error::missing_payload(
+                    PayloadPart::Chunk,
+                    key.as_str(),
+                    Some(values[index].key().to_owned()),
+                )
             })?;
             if let Assembly::Leaves(hashes, true) = &pending[index]
                 && content_hash(&chunk) != hashes[position * HASH_HEX..(position + 1) * HASH_HEX]

@@ -8,6 +8,7 @@ use nanocode_durability_core::Lease;
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
+mod chains;
 mod purge;
 
 const STATES: usize = 3;
@@ -48,10 +49,12 @@ pub enum DurableMutation {
     PurgeUnbatched,
     PurgeSkipsDeadline,
     PurgeFinishesEarly,
+    PayloadMissingUntyped,
+    WrappedSourceSkipped,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -62,6 +65,8 @@ impl DurableMutation {
         Self::PurgeUnbatched,
         Self::PurgeSkipsDeadline,
         Self::PurgeFinishesEarly,
+        Self::PayloadMissingUntyped,
+        Self::WrappedSourceSkipped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -82,6 +87,8 @@ impl DurableMutation {
             Self::PurgeUnbatched => "purge_unbatched",
             Self::PurgeSkipsDeadline => "purge_skips_deadline",
             Self::PurgeFinishesEarly => "purge_finishes_early",
+            Self::PayloadMissingUntyped => "payload_missing_untyped",
+            Self::WrappedSourceSkipped => "wrapped_source_skipped",
         }
     }
 
@@ -1103,6 +1110,11 @@ fn run_seed(seed: u64, mutation: DurableMutation) -> Outcome {
     }
     if world.wrong.is_none()
         && let Err(wrong) = purge::run(seed, mutation, &mut world.stats)
+    {
+        world.wrong = Some(wrong);
+    }
+    if world.wrong.is_none()
+        && let Err(wrong) = chains::run(seed, mutation)
     {
         world.wrong = Some(wrong);
     }

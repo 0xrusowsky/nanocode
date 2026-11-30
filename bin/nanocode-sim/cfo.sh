@@ -802,6 +802,8 @@ default_table='
 1 canary_durable_collect_fences_owner canary:16 --scenario durable --mutation collect_fences_owner
 1 canary_durable_purge_unbatched canary:16 --scenario durable --mutation purge_unbatched
 1 canary_durable_purge_skips_deadline canary:64 --scenario durable --mutation purge_skips_deadline
+1 canary_durable_payload_missing_untyped canary:4 --scenario durable --mutation payload_missing_untyped
+1 canary_durable_wrapped_source_skipped canary:4 --scenario durable --mutation wrapped_source_skipped
 1 canary_durable_purge_finishes_early canary:16 --scenario durable --mutation purge_finishes_early
 4 scale pass --scenario scale
 1 scale_twice pass --scenario scale --twice

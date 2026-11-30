@@ -265,12 +265,16 @@ impl std::error::Error for NanocodeError {
             Self::ResolveWorkspace { source, .. } => Some(source),
             Self::SerializePromptPrefix(value) => Some(value),
             Self::Shutdown(value) => std::error::Error::source(value),
-            Self::ExecutionPolicy { source, .. } => match source.downcast_ref::<Self>() {
-                Some(agent) => std::error::Error::source(agent),
-                None => Some(source),
-            },
+            Self::ExecutionPolicy { source, .. } => {
+                if crate::sim::mutated(crate::sim::Mutation::WrappedSourceSkipped)
+                    && let Some(agent) = source.downcast_ref::<Self>()
+                {
+                    return std::error::Error::source(agent);
+                }
+                Some(&**source)
+            }
             Self::ExecutionPayload(value) => Some(value),
-            Self::Backend { source, .. } => Some(source),
+            Self::Backend { source, .. } => Some(&**source),
             Self::Event(value) => std::error::Error::source(value),
             Self::Response(value) => std::error::Error::source(value),
             Self::Tools(value) => Some(value),

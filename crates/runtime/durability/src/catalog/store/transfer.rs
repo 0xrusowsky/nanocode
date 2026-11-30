@@ -281,9 +281,11 @@ impl Closure {
             }
         }
         if self.absent.contains(root) {
-            return Err(Error::InvalidState(format!(
-                "missing payload record {root}"
-            )));
+            return Err(Error::missing_payload(
+                nanocode_durability_core::PayloadPart::Record,
+                root,
+                None,
+            ));
         }
         Ok(())
     }
@@ -464,7 +466,11 @@ impl SessionStore {
                                 value: value.into(),
                             })
                             .ok_or_else(|| {
-                                Error::InvalidState(format!("missing payload record {key}"))
+                                Error::missing_payload(
+                                    nanocode_durability_core::PayloadPart::Record,
+                                    key.as_str(),
+                                    None,
+                                )
                             })
                     })
                     .collect::<Result<Vec<_>>>()?
