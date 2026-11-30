@@ -619,8 +619,12 @@ impl<B: Backend> Engine<B> {
 
 #[cfg(target_os = "macos")]
 impl<B: Backend> Engine<B> {
+    pub(crate) fn ready(&mut self) -> Result<(), String> {
+        self.backend.ready(&self.host)
+    }
+
     pub(crate) fn running(&mut self, pid: i64) -> Result<App, String> {
-        self.backend.ready(&self.host)?;
+        self.ready()?;
         let app = self
             .backend
             .apps()

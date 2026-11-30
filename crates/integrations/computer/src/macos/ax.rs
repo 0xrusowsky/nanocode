@@ -21,7 +21,7 @@ pub const AX_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
 pub const AX_ACTION_UNSUPPORTED: AXError = -25206;
 pub const AX_NOT_IMPLEMENTED: AXError = -25208;
 pub const AX_API_DISABLED: AXError = -25211;
-const AX_NO_VALUE: AXError = -25212;
+pub const AX_NO_VALUE: AXError = -25212;
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
 const AX_RANGE: u32 = 4;
@@ -261,6 +261,11 @@ impl Element {
 
     pub fn flag(&self, attribute: &str) -> Option<bool> {
         flag_of(&self.copy(attribute).ok()?)
+    }
+
+    pub fn status(&self, attribute: &str) -> AXError {
+        self.copy(attribute)
+            .map_or_else(|error| error, |_| AX_SUCCESS)
     }
 
     pub fn element(&self, attribute: &str) -> Option<Self> {

@@ -14,9 +14,9 @@ pub(super) fn cua(args: CuaArgs) -> nanocode_sync::future::LocalBoxFuture<'stati
                     #[cfg(target_os = "macos")]
                     {
                         let driver = embedded_driver()?;
+                        run(Command::new(&driver).arg("install-app").arg(&driver))?;
                         println!(
-                            "cua-driver is built into nanocode ({}), so macOS asks for Accessibility and Screen & System Audio Recording for the app that runs it",
-                            driver.display()
+                            "macOS grants Accessibility (System & App Protection Override on macOS 27 and later) and Screen & System Audio Recording to this app, not to the app that runs nanocode"
                         );
                         run(Command::new(driver).arg("request-permissions"))?;
                     }

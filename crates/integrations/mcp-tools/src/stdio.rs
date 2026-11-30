@@ -1,7 +1,7 @@
 use std::{io, process::Stdio, time::Duration};
 
-use nanocode_executor::process::{ChildStderr, ChildStdout, Command};
-use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use nanocode_executor::process::{ChildStderr, Command};
+use nanocode_io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use nanocode_mcp::{Inbound, Message, Outgoing, RpcError, jsonrpc::PARSE_ERROR};
 use nanocode_sync::StreamExt;
 use serde_json::Value;
@@ -67,17 +67,36 @@ pub fn spawn(
     Ok(stderr)
 }
 
-async fn write_message(
-    stdin: &mut nanocode_executor::process::ChildStdin,
-    message: &Message,
-) -> io::Result<()> {
+pub fn connect(
+    reader: impl AsyncRead + Unpin + Send + 'static,
+    mut writer: impl AsyncWrite + Unpin + Send + 'static,
+    outgoing: Outgoing,
+    inbound: Inbound,
+) {
+    drop(nanocode_platform::spawn_task(read_messages(
+        reader,
+        inbound.clone(),
+    )));
+    drop(nanocode_platform::spawn_task(async move {
+        let mut outgoing = outgoing;
+        while let Some(message) = outgoing.next().await {
+            if let Err(error) = write_message(&mut writer, &message).await {
+                nanocode_trace::error!("error writing MCP stream message: {error}");
+                inbound.close();
+                break;
+            }
+        }
+    }));
+}
+
+async fn write_message(stdin: &mut (impl AsyncWrite + Unpin), message: &Message) -> io::Result<()> {
     let mut line = message.to_vec().map_err(io::Error::other)?;
     line.push(b'\n');
     stdin.write_all(&line).await?;
     stdin.flush().await
 }
 
-async fn read_messages(stdout: ChildStdout, inbound: Inbound) {
+async fn read_messages(stdout: impl AsyncRead + Unpin, inbound: Inbound) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
@@ -123,7 +142,10 @@ fn ignorable_notification(content: &[u8]) -> bool {
     })
 }
 
-async fn read_line(reader: &mut BufReader<ChildStdout>, line: &mut Vec<u8>) -> io::Result<bool> {
+async fn read_line(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    line: &mut Vec<u8>,
+) -> io::Result<bool> {
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {

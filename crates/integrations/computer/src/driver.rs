@@ -84,6 +84,18 @@ impl McpClient {
                 let _ = nanocode_io::copy(&mut stderr, &mut nanocode_io::sink()).await;
             }));
         }
+        Self::initialize(session, name, version).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn app(app: &Path, name: &str, version: &str) -> Result<Self, String> {
+        let (reader, writer) = crate::bundle::launch(app).await?.into_split();
+        let (session, outgoing, inbound) = Session::new();
+        nanocode_mcp_tools::stdio::connect(reader, writer, outgoing, inbound);
+        Self::initialize(session, name, version).await
+    }
+
+    async fn initialize(session: Session, name: &str, version: &str) -> Result<Self, String> {
         session
             .request_value(
                 "initialize",
@@ -431,11 +443,21 @@ impl Driver {
                 (Connection::Mcp(client), tools)
             }
             #[cfg(target_os = "macos")]
-            None => {
-                let server = crate::embedded::Server::start(&self.client.0).await?;
-                let tools = server.tools().clone();
-                (Connection::Embedded(server), tools)
-            }
+            None => match crate::bundle::installed().await? {
+                Some(app) => {
+                    let client = McpClient::app(&app, &self.client.0, &self.client.1).await?;
+                    let tools = client
+                        .request("tools/list", json!({}))
+                        .await
+                        .unwrap_or_default();
+                    (Connection::Mcp(client), tools)
+                }
+                None => {
+                    let server = crate::embedded::Server::start(&self.client.0).await?;
+                    let tools = server.tools().clone();
+                    (Connection::Embedded(server), tools)
+                }
+            },
             #[cfg(not(target_os = "macos"))]
             None => return Err("cua-driver is not built into this platform's nanocode".into()),
         };
