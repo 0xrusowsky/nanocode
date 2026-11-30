@@ -96,6 +96,8 @@ pub struct ModelConfig {
 
     pub websocket_message_bytes_max: Option<u64>,
 
+    pub memory_budget: nanocode_sync::Budget,
+
     pub raw_api_events: bool,
 
     pub tool_input_deltas: bool,
@@ -452,6 +454,7 @@ impl ModelConfig {
             responses_transport: ResponsesTransport::default(),
             websocket_warmup: false,
             websocket_message_bytes_max: None,
+            memory_budget: nanocode_sync::Budget::unbounded(),
             raw_api_events: false,
             tool_input_deltas: false,
             hedging: None,

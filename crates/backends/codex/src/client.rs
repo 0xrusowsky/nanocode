@@ -138,6 +138,12 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
+    pub fn memory_budget(mut self, budget: nanocode_sync::Budget) -> Self {
+        self.config.memory_budget = budget;
+        self
+    }
+
+    #[must_use]
     pub const fn raw_api_events(mut self, enabled: bool) -> Self {
         self.config.raw_api_events = enabled;
         self

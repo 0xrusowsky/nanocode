@@ -8,6 +8,11 @@ use super::ResponsesError;
 pub struct EncodedRequest {
     json: Arc<String>,
     responses_lite: bool,
+    #[expect(
+        dead_code,
+        reason = "a WebSocket message holds its budget reservation until it is sent"
+    )]
+    reservation: Option<nanocode_sync::Reservation>,
 }
 
 struct Shared(Arc<String>);
@@ -24,6 +29,7 @@ impl EncodedRequest {
             .map(|json| Self {
                 json: Arc::new(json),
                 responses_lite: false,
+                reservation: None,
             })
             .map_err(ResponsesError::EncodeRequest)
     }
@@ -36,44 +42,9 @@ impl EncodedRequest {
             .map(|json| Self {
                 json: Arc::new(json),
                 responses_lite: request.responses_lite(),
+                reservation: None,
             })
             .map_err(ResponsesError::EncodeRequest)
-    }
-
-    pub(crate) fn bounded(
-        request: &crate::client::responses::ResponseCreate<'_>,
-        limit: Option<u64>,
-    ) -> Result<Self, ResponsesError> {
-        let Some(limit) = limit else {
-            return Self::create(request);
-        };
-        let plan = request.plan().map_err(ResponsesError::EncodeRequest)?;
-        if let Some(plan) = &plan
-            && plan.length() > limit
-        {
-            return Err(ResponsesError::MessageTooLarge {
-                detail: format!(
-                    "{} bytes over the configured {limit}-byte WebSocket message limit",
-                    plan.length()
-                ),
-            });
-        }
-        let encoded = match plan {
-            Some(plan) => plan.materialize().map_err(ResponsesError::EncodeRequest)?,
-            None => request.encode().map_err(ResponsesError::EncodeRequest)?,
-        };
-        if encoded.len() as u64 > limit {
-            return Err(ResponsesError::MessageTooLarge {
-                detail: format!(
-                    "{} bytes over the configured {limit}-byte WebSocket message limit",
-                    encoded.len()
-                ),
-            });
-        }
-        Ok(Self {
-            json: Arc::new(encoded),
-            responses_lite: request.responses_lite(),
-        })
     }
 
     #[must_use]
@@ -115,6 +86,27 @@ impl OutgoingRequest {
             }),
             None => EncodedRequest::create(request).map(Self::Text),
         }
+    }
+
+    pub(crate) fn into_encoded(
+        self,
+        reservation: nanocode_sync::Reservation,
+    ) -> Result<EncodedRequest, ResponsesError> {
+        let (json, responses_lite) = match self {
+            Self::Text(encoded) => (encoded.json, encoded.responses_lite),
+            Self::Plan {
+                plan,
+                responses_lite,
+            } => (
+                Arc::new(plan.materialize().map_err(ResponsesError::EncodeRequest)?),
+                responses_lite,
+            ),
+        };
+        Ok(EncodedRequest {
+            json,
+            responses_lite,
+            reservation: Some(reservation),
+        })
     }
 
     pub(crate) fn bytes(&self) -> u64 {

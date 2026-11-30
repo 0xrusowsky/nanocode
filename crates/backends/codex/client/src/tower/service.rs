@@ -582,13 +582,9 @@ impl ResponsesService {
                 })??;
                 let mut replay = request.clone();
                 replay.force_full_replay();
-                let encoded = self.encode_request(
-                    None,
-                    generation + 1,
-                    &replay,
-                    ResponsesTransport::WebSocket,
-                    true,
-                )?;
+                let encoded = self
+                    .encode_websocket(None, generation + 1, &replay, true)
+                    .await?;
                 replay.trace_encoded_input(encoded.json());
                 let outcome = established.socket.send(encoded).await.map_err(|error| {
                     ResponsesServiceError::responses(error, FailurePhase::Send, generation + 1)
@@ -661,13 +657,14 @@ impl ResponsesService {
             }
             let generation = connection.generation;
             let encode_started_at = Instant::now();
-            let encoded = self.encode_request(
-                connection.turn_state.as_deref(),
-                connection.generation,
-                request.as_ref(),
-                ResponsesTransport::WebSocket,
-                false,
-            )?;
+            let encoded = self
+                .encode_websocket(
+                    connection.turn_state.as_deref(),
+                    connection.generation,
+                    request.as_ref(),
+                    false,
+                )
+                .await?;
             let encode_duration_ns = elapsed_ns(encode_started_at);
             let request_bytes = encoded.json().len();
             let span = nanocode_trace::Span::current();
@@ -747,24 +744,41 @@ impl ResponsesService {
         }
     }
 
-    fn encode_request(
+    async fn encode_websocket(
         &self,
         turn_state: Option<&str>,
         generation: u32,
         request: &ResponsesAttempt,
-        transport: ResponsesTransport,
         hedge: bool,
     ) -> Result<EncodedRequest, ResponsesServiceError> {
         let target = Target {
             turn_state,
             generation,
-            transport,
+            transport: ResponsesTransport::WebSocket,
             hedge,
         };
-        let limit = self.config.websocket_message_bytes_max;
-        self.build_request(request, target, |create| {
-            EncodedRequest::bounded(create, limit)
-        })
+        let outgoing = self.build_request(request, target, OutgoingRequest::planned)?;
+        let encode_failed =
+            |error| ResponsesServiceError::responses(error, FailurePhase::Encode, generation);
+        let bytes = outgoing.bytes();
+        if let Some(limit) = self.config.websocket_message_bytes_max
+            && bytes > limit
+        {
+            return Err(encode_failed(ResponsesError::MessageTooLarge {
+                detail: format!("{bytes} bytes over the configured {limit}-byte message limit"),
+            }));
+        }
+        let reservation = self
+            .config
+            .memory_budget
+            .reserve(bytes)
+            .await
+            .map_err(|error| {
+                encode_failed(ResponsesError::MessageTooLarge {
+                    detail: error.to_string(),
+                })
+            })?;
+        outgoing.into_encoded(reservation).map_err(encode_failed)
     }
 
     pub(crate) fn plan_request(
