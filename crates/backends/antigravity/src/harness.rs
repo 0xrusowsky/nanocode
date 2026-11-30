@@ -244,6 +244,11 @@ impl AntigravityHarness {
                     nanocode_platform::system_time()
                 ))
             });
+        let recipe_workspace = Arc::clone(&workspace);
+        let workspace = spec
+            .spawn_factory
+            .working_directory(&session)?
+            .map_or(workspace, Arc::from);
         let mut fresh = false;
         let connection = self
             .connection
@@ -351,7 +356,7 @@ impl AntigravityHarness {
                 harness: self.clone(),
                 settings: recipe_settings,
                 defaults: recipe_defaults,
-                workspace: Arc::clone(&workspace),
+                workspace: recipe_workspace,
                 subagents: recipe_subagents,
                 services: Arc::clone(&services),
                 routed: spec.spawn_factory.clone(),

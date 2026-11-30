@@ -190,6 +190,8 @@ impl RuntimeBackend for CodexHarness {
                     "the Codex harness requires a Codex model".into(),
                 ));
             };
+            #[cfg(not(target_family = "wasm"))]
+            let placement = Arc::clone(&spec.spawn_factory);
             let mut builder = crate::Agent::builder(client)
                 .model(model)
                 .thinking(spec.thinking)
@@ -233,6 +235,10 @@ impl RuntimeBackend for CodexHarness {
                     .as_ref()
                     .map(|state| state.shared_store());
                 builder = builder.tools_factory(move |handle| {
+                    #[cfg(not(target_family = "wasm"))]
+                    let workspace = placement.working_directory(handle.session_id())
+                        .map_err(|error| nanocode_tool_host::ToolsBuildError::HostInitialization(error.to_string()))?
+                        .map_or_else(|| Arc::clone(&workspace), Arc::from);
                     let mut selected = tools.materialize(handle.clone())?;
                     selected = services.prepare_tools(&handle, selected, process_store.clone())?;
                     #[cfg(not(target_family = "wasm"))]

@@ -34,17 +34,35 @@ impl ContextSourceConfig {
         ContextSource {
             global_instructions: load_global_instructions(self.nanocode_home()),
             execution_environment: self.execution_environment.clone(),
+            working_directory: None,
         }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct ContextSource {
+    working_directory: Option<Arc<str>>,
     global_instructions: Option<Arc<str>>,
     execution_environment: Option<super::ExecutionEnvironment>,
 }
 
 impl ContextSource {
+    pub(crate) fn place(&mut self, directory: Arc<str>) {
+        let environment = self.execution_environment.take().unwrap_or_else(|| {
+            let environment = crate::model::context::detected_execution_environment();
+            match load_instructions(Path::new(directory.as_ref()), None) {
+                Some(instructions) => environment.project_instructions(instructions),
+                None => environment,
+            }
+        });
+        self.execution_environment = Some(environment.working_directory(Arc::clone(&directory)));
+        self.working_directory = Some(directory);
+    }
+
+    pub(crate) fn working_directory(&self) -> Option<&str> {
+        self.working_directory.as_deref()
+    }
+
     pub(crate) fn resolve_workspace(&self, requested: Option<&str>) -> Result<String> {
         if self.execution_environment.is_some() {
             return Ok(requested.unwrap_or(".").to_owned());

@@ -579,7 +579,13 @@ impl ModelRun {
         }
         self.prepared = None;
         let catalog = self.tools.catalog_revision();
-        let tools = tool_runtime(&workspace, &self.config, &self.tools);
+        let tools = tool_runtime(
+            self.context_source
+                .working_directory()
+                .unwrap_or(&workspace),
+            &self.config,
+            &self.tools,
+        );
         let Ok(factory) = self.attempt_factory(&tools) else {
             return;
         };
@@ -609,7 +615,11 @@ impl ModelRun {
             factory.set_events(self.events.clone());
             return Ok((tools, factory));
         }
-        let tools = tool_runtime(workspace, &self.config, &self.tools);
+        let tools = tool_runtime(
+            self.context_source.working_directory().unwrap_or(workspace),
+            &self.config,
+            &self.tools,
+        );
         let factory = self.attempt_factory(&tools)?;
         Ok((tools, factory))
     }
@@ -653,7 +663,13 @@ impl ModelRun {
             .context_source
             .project_instructions(&workspace)
             .map(Arc::<str>::from);
-        let tools = tool_runtime(&workspace, &self.config, &self.tools);
+        let tools = tool_runtime(
+            self.context_source
+                .working_directory()
+                .unwrap_or(&workspace),
+            &self.config,
+            &self.tools,
+        );
         let factory = self.attempt_factory(&tools)?;
         let context = ContextState::new(selected_agents_md, ContextBaseline::Missing);
         let canonical_context = context
@@ -735,7 +751,13 @@ pub(crate) fn prepare_checkpoint(
     tools: &Tools,
     context_source: ContextSource,
 ) -> PreparedCheckpoint {
-    let runtime = tool_runtime(checkpoint.workspace(), config, tools);
+    let runtime = tool_runtime(
+        context_source
+            .working_directory()
+            .unwrap_or_else(|| checkpoint.workspace()),
+        config,
+        tools,
+    );
     let selected_agents_md = context_source
         .project_instructions(checkpoint.workspace())
         .map(Arc::from);
@@ -765,7 +787,13 @@ pub(crate) fn prepare_resumed_checkpoint(
     checkpoint.global_instructions = context_source
         .global_instructions()
         .or(checkpoint.global_instructions);
-    let runtime = tool_runtime(checkpoint.workspace(), config, tools);
+    let runtime = tool_runtime(
+        context_source
+            .working_directory()
+            .unwrap_or_else(|| checkpoint.workspace()),
+        config,
+        tools,
+    );
     let tool_specs = model_tools(&runtime, config, config.model, session_id);
     checkpoint.request_prefix = request_profile(
         session_id,
@@ -809,7 +837,11 @@ pub(crate) fn prepare_history_checkpoint(
     let selected_agents_md = context_source
         .project_instructions(&workspace)
         .map(Arc::from);
-    let runtime = tool_runtime(&workspace, config, tools);
+    let runtime = tool_runtime(
+        context_source.working_directory().unwrap_or(&workspace),
+        config,
+        tools,
+    );
     let tool_specs = model_tools(&runtime, config, config.model, session_id);
     let request_prefix = request_profile(
         session_id,

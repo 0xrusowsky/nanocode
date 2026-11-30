@@ -33,6 +33,8 @@ pub mod sim {
         MUTATION.load(Ordering::Relaxed) == mutation as u8
     }
 }
+pub(crate) type WorkingDirectoryResolver =
+    Arc<dyn Fn(&str) -> nanocode_agent_core::Result<Option<std::path::PathBuf>> + Send + Sync>;
 type Recipe = Arc<dyn Fn(HarnessRequest) -> BackendFuture<AgentResult> + Send + Sync>;
 
 #[derive(Clone)]
@@ -50,11 +52,20 @@ pub struct HarnessBuilder<D = NoFormats> {
 
     recovery_store: Option<crate::durability::SessionStore>,
     remote: Option<Arc<dyn AgentFactory>>,
+    working_directory: Option<WorkingDirectoryResolver>,
 }
 
 impl<D: CheckpointFormats> HarnessBuilder<D> {
     pub(crate) fn remote_children(mut self, remote: Arc<dyn AgentFactory>) -> Self {
         self.remote = Some(remote);
+        self
+    }
+
+    pub(crate) fn working_directory_resolver(
+        mut self,
+        resolver: Option<WorkingDirectoryResolver>,
+    ) -> Self {
+        self.working_directory = resolver;
         self
     }
 
@@ -97,6 +108,7 @@ impl<D: CheckpointFormats> HarnessBuilder<D> {
 
                 recovery_store: self.recovery_store,
                 remote: self.remote,
+                working_directory: self.working_directory,
                 children: None,
             }),
         }
@@ -115,6 +127,7 @@ impl<D: CheckpointFormats> HarnessBuilder<D> {
 
                 recovery_store: self.recovery_store,
                 remote: self.remote,
+                working_directory: self.working_directory,
                 children: Some(children),
             }),
         }
@@ -244,6 +257,7 @@ struct Router {
 
     recovery_store: Option<crate::durability::SessionStore>,
     remote: Option<Arc<dyn AgentFactory>>,
+    working_directory: Option<WorkingDirectoryResolver>,
 
     children: Option<std::sync::Weak<crate::runtime::Ownership>>,
 }
@@ -370,6 +384,32 @@ struct RoutedFactory {
     inner: Arc<Router>,
 }
 impl AgentFactory for RoutedFactory {
+    fn working_directory(
+        &self,
+        session_id: &str,
+    ) -> nanocode_agent_core::Result<Option<std::path::PathBuf>> {
+        let directory = self
+            .inner
+            .working_directory
+            .as_ref()
+            .map(|resolve| resolve(session_id))
+            .transpose()?
+            .flatten();
+        if let Some(directory) = &directory {
+            if !directory.is_absolute() {
+                return Err(NanocodeError::InvalidRequest(
+                    "a placed working directory must be absolute".into(),
+                ));
+            }
+            if directory.to_str().is_none() {
+                return Err(NanocodeError::WorkspaceNotUtf8 {
+                    path: directory.clone(),
+                });
+            }
+        }
+        Ok(directory)
+    }
+
     fn ensure_available(
         &self,
         parent: AgentHandle,

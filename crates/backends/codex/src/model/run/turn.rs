@@ -166,7 +166,7 @@ impl ModelRun {
                 transport: self.config.responses_transport.as_str(),
                 orchestration: ModelConfig::orchestration(),
                 websocket_url: display_endpoint(self.responses_endpoint()),
-                workspace,
+                workspace: self.context_source.working_directory().or(workspace),
                 instruction_bytes: task.text_bytes(),
             },
         )?;
@@ -222,7 +222,7 @@ impl ModelRun {
                 transport: self.config.responses_transport.as_str(),
                 orchestration: ModelConfig::orchestration(),
                 websocket_url: display_endpoint(self.responses_endpoint()),
-                workspace,
+                workspace: self.context_source.working_directory().or(workspace),
                 instruction_bytes: task.text_bytes(),
             },
         )?;
@@ -265,7 +265,10 @@ impl ModelRun {
                 transport: self.config.responses_transport.as_str(),
                 orchestration: ModelConfig::orchestration(),
                 websocket_url: display_endpoint(self.responses_endpoint()),
-                workspace: workspace.as_deref(),
+                workspace: self
+                    .context_source
+                    .working_directory()
+                    .or(workspace.as_deref()),
                 instruction_bytes: task.text_bytes(),
             },
         )?;

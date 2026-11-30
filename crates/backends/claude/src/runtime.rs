@@ -191,6 +191,7 @@ impl RuntimeBackend for ClaudeHarness {
                     "the Claude harness requires a Claude model".into(),
                 ));
             }
+            let placement = Arc::clone(&spec.spawn_factory);
             let mut builder = nanocode_agent_core::Agent::builder(crate::Claude::new(
                 client,
                 spec.model.as_str(),
@@ -248,6 +249,9 @@ impl RuntimeBackend for ClaudeHarness {
                 .as_ref()
                 .map(|state| state.shared_store());
             builder = builder.tools_factory(move |handle| {
+                let root = placement
+                    .working_directory(handle.session_id())?
+                    .unwrap_or_else(|| root.clone());
                 let selected = tools
                     .as_ref()
                     .map(|tools| tools.materialize(handle.clone()))

@@ -19,16 +19,31 @@ impl ContextSourceConfig {
     pub(crate) fn build(&self) -> ContextSource {
         ContextSource {
             execution_environment: self.execution_environment.clone(),
+            working_directory: None,
         }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct ContextSource {
+    working_directory: Option<Arc<str>>,
     execution_environment: Option<super::ExecutionEnvironment>,
 }
 
 impl ContextSource {
+    pub(crate) fn place(&mut self, directory: Arc<str>) {
+        let environment = self
+            .execution_environment
+            .take()
+            .unwrap_or_else(crate::model::context::detected_execution_environment);
+        self.execution_environment = Some(environment.working_directory(Arc::clone(&directory)));
+        self.working_directory = Some(directory);
+    }
+
+    pub(crate) fn working_directory(&self) -> Option<&str> {
+        self.working_directory.as_deref()
+    }
+
     pub(crate) fn resolve_workspace(&self, requested: Option<&str>) -> Result<String> {
         Ok(requested.unwrap_or(".").to_owned())
     }

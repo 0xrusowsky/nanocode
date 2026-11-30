@@ -103,6 +103,20 @@ impl Default for Snapshot {
     }
 }
 impl Snapshot {
+    pub(super) fn same_persisted(&self, other: &Self) -> bool {
+        let mut configured = self.clone();
+        let mut stored = other.clone();
+        for snapshot in [&mut configured, &mut stored] {
+            snapshot.conversation.deferred = None;
+            if let Some(context) = &mut snapshot.context {
+                context.text = None;
+                context.template = None;
+                context.prefix = None;
+            }
+        }
+        configured == stored
+    }
+
     pub(super) fn decode_paged(head: Value, pages: ContinuationPages) -> Result<Self> {
         let mut snapshot = serde_json::from_value::<Self>(head).map_err(provider_error)?;
         apply_pages(&mut snapshot.conversation, pages)?;

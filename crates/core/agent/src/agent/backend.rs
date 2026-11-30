@@ -295,6 +295,10 @@ impl std::fmt::Debug for ChildJournal {
 }
 
 pub trait AgentFactory: Send + Sync + 'static {
+    fn working_directory(&self, _session_id: &str) -> Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
     fn spawn(
         &self,
         parent: AgentHandle,

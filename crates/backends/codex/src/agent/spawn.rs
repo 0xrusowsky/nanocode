@@ -132,7 +132,7 @@ pub(super) fn build_agent(
 }
 
 pub(super) fn spawn_agent_driver(
-    spawner: BranchSpawner,
+    mut spawner: BranchSpawner,
     session_id: SessionId,
     workspace: Option<Arc<str>>,
     service: ResponsesClientBox,
@@ -140,6 +140,16 @@ pub(super) fn spawn_agent_driver(
     start: crate::session::SessionStart,
 ) -> Result<(Agent, AgentEvents)> {
     let session_id_text = session_id.to_string();
+    if let Some(factory) = &spawner.spawn_factory
+        && let Some(directory) = factory.working_directory(&session_id_text)?
+    {
+        let directory = directory.into_os_string().into_string().map_err(|path| {
+            NanocodeError::WorkspaceNotUtf8 {
+                path: PathBuf::from(path),
+            }
+        })?;
+        spawner.context_source.place(Arc::from(directory));
+    }
     let origin = AgentOrigin {
         start,
         lineage: spawner.lineage.clone(),
