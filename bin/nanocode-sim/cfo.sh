@@ -815,6 +815,7 @@ default_table='
 1 canary_durable_purge_finishes_early canary:16 --scenario durable --mutation purge_finishes_early
 1 canary_durable_copy_drops_legacy canary:16 --scenario durable --mutation copy_drops_legacy
 1 canary_durable_drop_skips_copy_check canary:16 --scenario durable --mutation drop_skips_copy_check
+1 canary_durable_copy_state_unnamed canary:16 --scenario durable --mutation copy_state_unnamed
 4 scale pass --scenario scale
 1 scale_twice pass --scenario scale --twice
 1 canary_scale_global_lock canary:16 --scenario scale --mutation global_lock

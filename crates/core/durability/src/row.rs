@@ -72,6 +72,19 @@ const COPY: [&[&str]; 2] = [
     ],
 ];
 
+const COPY_STATE: [&[&str]; 2] = [
+    &[
+        "DELETE FROM state_pages WHERE id = ?1 AND EXISTS (SELECT 1 FROM owners WHERE owners.id = ?1) AND NOT EXISTS (SELECT 1 FROM state_rows WHERE state_rows.id = ?1)",
+        "WITH picked AS (SELECT owners.id FROM owners WHERE owners.id = ?1 AND NOT EXISTS (SELECT 1 FROM state_rows WHERE state_rows.id = owners.id)), held AS (SELECT records.holder AS state, records.id AS id, records.key AS key, records.value AS value, length(CAST(records.value AS BLOB)) AS bytes FROM records JOIN picked ON picked.id = records.holder UNION ALL SELECT state_records.state_id, records.id, records.key, records.value, length(CAST(records.value AS BLOB)) FROM picked JOIN state_records ON state_records.state_id = picked.id JOIN records ON records.id = state_records.record WHERE records.holder IS NOT state_records.state_id), paged AS (SELECT state, key, value, bytes, (SUM(bytes) OVER (PARTITION BY state ORDER BY id ROWS UNBOUNDED PRECEDING) - bytes) / 16384 AS page FROM held) INSERT INTO state_pages (id, page, keys, body) SELECT state, page, json_group_array(key), group_concat(key || ' ' || bytes || char(10) || value, '') FROM paged WHERE true GROUP BY state, page ON CONFLICT DO NOTHING",
+        "INSERT INTO state_rows (id, owner, fence, revision, payload, tail, pages) SELECT owners.id, owners.owner, CAST(owners.fence AS INTEGER), CAST(COALESCE(states.revision, '0') AS INTEGER), states.payload, '', COALESCE((SELECT MAX(state_pages.page) + 1 FROM state_pages WHERE state_pages.id = owners.id), 0) FROM owners LEFT JOIN states ON states.id = owners.id WHERE owners.id = ?1 ON CONFLICT DO NOTHING RETURNING id",
+    ],
+    &[
+        "DELETE FROM state_pages WHERE id = $1::text AND EXISTS (SELECT 1 FROM owners WHERE owners.id = $1::text) AND NOT EXISTS (SELECT 1 FROM state_rows WHERE state_rows.id = $1::text)",
+        "WITH picked AS (SELECT owners.id FROM owners WHERE owners.id = $1::text AND NOT EXISTS (SELECT 1 FROM state_rows WHERE state_rows.id = owners.id)), held AS (SELECT records.holder AS state, records.id AS id, records.key AS key, records.value AS value, octet_length(records.value) AS bytes FROM records JOIN picked ON picked.id = records.holder UNION ALL SELECT state_records.state_id, records.id, records.key, records.value, octet_length(records.value) FROM picked JOIN state_records ON state_records.state_id = picked.id JOIN records ON records.id = state_records.record WHERE records.holder IS DISTINCT FROM state_records.state_id), paged AS (SELECT state, key, value, bytes, (SUM(bytes) OVER (PARTITION BY state ORDER BY id ROWS UNBOUNDED PRECEDING) - bytes) / 16384 AS page FROM held) INSERT INTO state_pages (id, page, keys, body) SELECT state, page, CAST(json_agg(key) AS TEXT), convert_to(string_agg(key || ' ' || bytes || chr(10) || value, ''), 'UTF8') FROM paged GROUP BY state, page ON CONFLICT DO NOTHING",
+        "INSERT INTO state_rows (id, owner, fence, revision, payload, tail, pages) SELECT owners.id, owners.owner, CAST(owners.fence AS BIGINT), CAST(COALESCE(states.revision, '0') AS BIGINT), states.payload, '', COALESCE((SELECT MAX(state_pages.page) + 1 FROM state_pages WHERE state_pages.id = owners.id), 0) FROM owners LEFT JOIN states ON states.id = owners.id WHERE owners.id = $1::text ON CONFLICT DO NOTHING RETURNING id",
+    ],
+];
+
 const DROP_LEGACY: [&[&str]; 2] = [
     &[
         "DROP TABLE state_records",
@@ -210,6 +223,7 @@ struct Format {
     component: &'static str,
     migrations: [Migration; 4],
     copy: [&'static [&'static str]; 2],
+    copy_state: [&'static [&'static str]; 2],
     drop: [&'static [&'static str]; 2],
 }
 
@@ -236,6 +250,7 @@ static PLAIN: Format = Format {
     component: "rows",
     migrations: MIGRATIONS,
     copy: COPY,
+    copy_state: COPY_STATE,
     drop: DROP_LEGACY,
 };
 
@@ -288,6 +303,7 @@ fn format_in(schema: &str) -> &'static Format {
             },
         ],
         copy: each(COPY),
+        copy_state: each(COPY_STATE),
         drop: each(DROP_LEGACY),
     }));
     FORMATS.update(|formats| *formats.entry(schema.to_owned()).or_insert(format))
@@ -820,6 +836,32 @@ impl<H: Sql + ?Sized> RowStore<H> {
         }
         let copied = self.run(SqlAccess::Write, "rows_copy", statements).await?;
         Ok(copied[COPY[0].len() - 1].len())
+    }
+
+    pub async fn copy_legacy_state(&mut self, state_id: &str) -> Result<bool, StoreError> {
+        if !self.legacy().await? {
+            return Ok(false);
+        }
+        if crate::sim::mutated(crate::sim::Mutation::RowsCopyStateUnnamed) {
+            return Ok(self.copy_legacy(1).await? > 0);
+        }
+        let statements: Vec<_> = self.format().copy_state[self.host.dialect() as usize]
+            .iter()
+            .map(|sql| SqlStatement {
+                sql,
+                params: vec![state_id],
+            })
+            .collect();
+        let copied = self
+            .run(SqlAccess::Write, "rows_copy_state", statements)
+            .await?;
+        let copied = copied
+            .last()
+            .is_some_and(|rows| rows.iter().any(|row| !row.is_empty()));
+        if copied && !self.lent {
+            self.load(state_id).await?;
+        }
+        Ok(copied)
     }
 
     pub async fn drop_legacy(&mut self) -> Result<(), StoreError> {

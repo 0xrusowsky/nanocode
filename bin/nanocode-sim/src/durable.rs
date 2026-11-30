@@ -54,10 +54,11 @@ pub enum DurableMutation {
     WrappedSourceSkipped,
     CopyDropsLegacy,
     DropSkipsCopyCheck,
+    CopyStateUnnamed,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -72,6 +73,7 @@ impl DurableMutation {
         Self::WrappedSourceSkipped,
         Self::CopyDropsLegacy,
         Self::DropSkipsCopyCheck,
+        Self::CopyStateUnnamed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -96,6 +98,7 @@ impl DurableMutation {
             Self::WrappedSourceSkipped => "wrapped_source_skipped",
             Self::CopyDropsLegacy => "copy_drops_legacy",
             Self::DropSkipsCopyCheck => "drop_skips_copy_check",
+            Self::CopyStateUnnamed => "copy_state_unnamed",
         }
     }
 
