@@ -73,6 +73,7 @@ pub enum Mutation {
     PlainsUnkept,
     PlainsKeptAfterLoad,
     DecodedKeptIdle,
+    CachesUncounted,
     OptInIgnored,
     CheckpointPlainInsert,
     HostUntyped,

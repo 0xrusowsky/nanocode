@@ -369,7 +369,7 @@ impl OneLog {
         Ok(self.child(state).await?.unwrap_or_else(|| Arc::clone(self)))
     }
 
-    fn opened_children(&self) -> Vec<Arc<OneLog>> {
+    pub(super) fn opened_children(&self) -> Vec<Arc<OneLog>> {
         let mut opened = self.children.spawned.update(|spawned| {
             spawned
                 .iter()

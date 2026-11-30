@@ -266,6 +266,37 @@ pub(crate) struct Entry {
     pub(crate) written: u64,
 }
 
+impl Owner {
+    fn held_bytes(&self) -> usize {
+        match self {
+            Self::Cold { entry, pending } => entry.held_bytes() + pending_bytes(pending),
+            Self::Waiting { pending } => pending_bytes(pending),
+            Self::Warm { delta, entry } => entry.held_bytes() + delta.held_bytes(),
+        }
+    }
+}
+
+impl Entry {
+    const fn held_bytes(&self) -> usize {
+        self.sections.len() * size_of::<Section>()
+    }
+}
+
+fn pending_bytes(pending: &Vec<Record>) -> usize {
+    let mut out = Vec::new();
+    let records = pending.capacity() * size_of::<Record>();
+    records
+        + pending
+            .iter()
+            .map(|record| {
+                out.clear();
+                crate::record::write(record, &mut out)
+                    .expect("a pending record encodes as it did when it was folded");
+                out.len()
+            })
+            .sum::<usize>()
+}
+
 #[derive(Clone, Debug, Default)]
 struct Delta {
     cells: BTreeMap<u64, bool>,
@@ -274,6 +305,11 @@ struct Delta {
 }
 
 impl Delta {
+    fn held_bytes(&self) -> usize {
+        let keys = self.keys.iter().map(String::len).sum::<usize>();
+        keys + self.cells.len() * size_of::<(u64, bool)>()
+    }
+
     fn note(&mut self, record: &Record) {
         match record {
             Record::Cell { cell, .. } => {
@@ -2821,6 +2857,25 @@ impl Fold {
     #[must_use]
     pub const fn hot_bytes(&self) -> usize {
         self.hot_bytes
+    }
+
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        let owners = self
+            .owners
+            .iter()
+            .map(|(key, owner)| key.len() + size_of::<Owner>() + owner.held_bytes())
+            .sum::<usize>();
+        let pages = self
+            .pages
+            .keys()
+            .map(|key| key.len() + size_of::<Page>())
+            .sum::<usize>();
+        let chains = self.chains.len() * size_of::<(u64, u64)>();
+        let groups = self.groups.len() * size_of::<(u64, (u64, u64))>();
+        let retired = self.retired.len() * size_of::<(u128, Retired)>();
+        let facts = self.facts.capacity() * size_of::<StoredFact>();
+        self.resident_bytes() + owners + pages + chains + groups + retired + facts
     }
 
     #[must_use]

@@ -470,6 +470,9 @@ pub struct Reopen {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fetched {
     pub kept: u64,
+    pub held: usize,
+    pub folded: usize,
+    pub cached_rows: usize,
     pub idle_rows: usize,
     pub idle_bytes: usize,
     pub loaded_heap: usize,
@@ -547,10 +550,19 @@ async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetche
         idle_rows += rows;
         idle_bytes += bytes;
     }
+    let (mut held, mut folded, mut cached_rows) = (0, 0, 0);
+    for (log, _) in &idle {
+        cached_rows += nanocode::turnlog::thread_scope_sim::cached_rows_bytes(log).await;
+        folded += nanocode::turnlog::thread_scope_sim::folded_bytes(log).await;
+        held += log.held_bytes().await;
+    }
     let idle_heap = memory::Heap::count().live.saturating_sub(live);
     drop(idle);
     Ok(Fetched {
         kept,
+        held,
+        folded,
+        cached_rows,
         idle_rows,
         idle_bytes,
         loaded_heap,
@@ -1063,6 +1075,15 @@ fn agent_fetched(rng: &mut Rng, world: &World, shape: Shape) {
                 reopen.load.idle_rows, reopen.load.idle_bytes, wide.turns
             ),
         ),
+        Ok((reopen, _)) if reopen.load.held < reopen.load.folded + reopen.load.cached_rows => {
+            flag(
+                &world.wrong,
+                format!(
+                    "warm: {IDLE_WRITERS} idle writers report {} held bytes after {} turns, under their folds' {} bytes and cached rows' {} bytes",
+                    reopen.load.held, wide.turns, reopen.load.folded, reopen.load.cached_rows
+                ),
+            );
+        }
         Ok((reopen, _)) if reopen.load.decodes > reopen.load.decoded => flag(
             &world.wrong,
             format!(
@@ -1341,7 +1362,7 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
             }) => {
                 if loaded {
                     println!(
-                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={} writers={} kept_after_load={} idle_rows={} idle_bytes={} loaded_heap_per_writer={} idle_heap_per_writer={}",
+                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={} writers={} kept_after_load={} idle_rows={} idle_bytes={} loaded_heap_per_writer={} idle_heap_per_writer={} folded_per_writer={} cached_rows_per_writer={} held_per_writer={} held_of_idle_heap={:.2}",
                         load.micros as f64 / 1000.0,
                         load.statements,
                         load.rows,
@@ -1353,7 +1374,11 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                         load.idle_rows,
                         load.idle_bytes,
                         load.loaded_heap / load.writers,
-                        load.idle_heap / load.writers
+                        load.idle_heap / load.writers,
+                        load.folded / load.writers,
+                        load.cached_rows / load.writers,
+                        load.held / load.writers,
+                        load.held as f64 / load.idle_heap as f64
                     );
                 }
                 println!(

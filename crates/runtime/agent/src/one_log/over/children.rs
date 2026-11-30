@@ -42,7 +42,7 @@ impl Kids {
         })
     }
 
-    fn children(&self) -> Vec<Arc<OneLogOver>> {
+    pub(super) fn children(&self) -> Vec<Arc<OneLogOver>> {
         let mut children = self.opened.update(|opened| {
             opened
                 .iter()

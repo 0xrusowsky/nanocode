@@ -820,6 +820,22 @@ impl OneLog {
         self.log.kept_plain_bytes()
     }
 
+    pub async fn held_bytes(&self) -> usize {
+        let mut held = self.folded_bytes().await + self.log.cached_bytes();
+        for child in self.opened_children() {
+            held += Box::pin(child.held_bytes()).await;
+        }
+        held
+    }
+
+    pub(crate) async fn folded_bytes(&self) -> usize {
+        self.log.read(nanocode_turnlog::Fold::held_bytes).await + self.remembered_bytes()
+    }
+
+    pub(crate) async fn cached_rows_bytes(&self) -> usize {
+        self.log.cached_rows_bytes().await
+    }
+
     pub(crate) async fn kept_rows(&self) -> (usize, usize) {
         self.log.kept_rows().await
     }

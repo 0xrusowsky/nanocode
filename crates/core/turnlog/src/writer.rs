@@ -5,7 +5,7 @@ use std::{
     ops::{Bound, Range},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -876,6 +876,20 @@ impl Chains {
     fn kept(&self) -> (usize, usize) {
         (self.held.len() + self.plains.rows.len(), self.plains.bytes)
     }
+
+    fn held_bytes(&self) -> usize {
+        self.plains.bytes + self.reads.held_bytes()
+    }
+
+    fn walked_bytes(&self) -> usize {
+        let plains = self
+            .plains
+            .rows
+            .values()
+            .map(|(_, plain)| plain.len())
+            .sum::<usize>();
+        plains + self.reads.rows.values().map(String::len).sum::<usize>()
+    }
 }
 
 const SECTIONS_PER_CALL: usize = 64;
@@ -985,12 +999,18 @@ impl Plains {
 
 #[derive(Default)]
 struct Reads {
+    bytes: usize,
     covered: BTreeMap<u64, u64>,
     links: BTreeMap<u64, Vec<Range<u64>>>,
     rows: BTreeMap<u64, String>,
 }
 
 impl Reads {
+    fn held_bytes(&self) -> usize {
+        let links = self.links.values().map(Vec::len).sum::<usize>();
+        self.bytes + links * std::mem::size_of::<Range<u64>>()
+    }
+
     fn chain(&self, row: u64, from: u64) -> Option<Vec<(u64, String)>> {
         let links = self.links.get(&row)?;
         assert!(
@@ -1110,7 +1130,11 @@ impl Reads {
                             range.start, range.end
                         )));
                     }
-                    self.rows.insert(seq, body);
+                    let added = body.capacity() + size_of::<(u64, String)>();
+                    if let Some(replaced) = self.rows.insert(seq, body) {
+                        self.bytes -= replaced.capacity() + size_of::<(u64, String)>();
+                    }
+                    self.bytes += added;
                 }
                 self.cover(range);
             }
@@ -2718,9 +2742,11 @@ impl Follower {
         let queue_depth_max = Arc::new(AtomicU32::new(0));
         let finished = Arc::new(AtomicU64::new(0));
         let kept_plain_bytes = Arc::clone(&writer.chains.plains.counted);
+        let cached_bytes = Arc::new(AtomicUsize::new(writer.cached_bytes()));
         let host = crate::bound::counted(&raw, within, &finished);
         let loads = Arc::new(AtomicU32::new(0));
         let writing = Writing {
+            cached: Arc::clone(&cached_bytes),
             deferred: false,
             loads: Arc::clone(&loads),
             grouped: false,
@@ -2745,6 +2771,7 @@ impl Follower {
         #[cfg(target_family = "wasm")]
         nanocode_platform::spawn_local(serving);
         Ok(TurnLog {
+            cached_bytes,
             fenced,
             kept_plain_bytes,
             letters,
@@ -2811,6 +2838,25 @@ fn inline_bytes(buffer: &[Record]) -> Result<usize, StoreError> {
 }
 
 impl Writer {
+    fn cached_bytes(&self) -> usize {
+        let bases = self
+            .bases
+            .iter()
+            .map(|(key, base)| key.len() + base.as_ref().map_or(0, |base| base.payload.len()))
+            .sum::<usize>();
+        self.chains.held_bytes() + self.previous_bytes() + bases
+    }
+
+    fn walked_bytes(&self) -> usize {
+        self.chains.walked_bytes() + self.previous_bytes()
+    }
+
+    fn previous_bytes(&self) -> usize {
+        self.previous
+            .as_ref()
+            .map_or(0, |previous| previous.suffix.len())
+    }
+
     fn estimate(
         &mut self,
         basis: Measured,
@@ -3001,6 +3047,7 @@ fn refused<T, E: From<StoreError>>(
 async fn serve(mut writing: Writing, mut letters: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = next_job(&mut writing, &mut letters).await {
         job(&mut writing).await;
+        writing.count_cached();
     }
 }
 
@@ -3016,15 +3063,20 @@ async fn next_job(
         let pressed = std::pin::pin!(budget.pressure());
         if budget.is_pressed() {
             writing.writer.chains.release();
+            writing.count_cached();
         }
         match select(std::pin::pin!(letters.recv()), pressed).await {
             Either::Left((job, _)) => return job,
-            Either::Right(((), _)) => writing.writer.chains.release(),
+            Either::Right(((), _)) => {
+                writing.writer.chains.release();
+                writing.count_cached();
+            }
         }
     }
 }
 
 pub struct TurnLog {
+    cached_bytes: Arc<AtomicUsize>,
     fenced: Arc<AtomicBool>,
     kept_plain_bytes: Arc<AtomicU64>,
     letters: mpsc::UnboundedSender<Job>,
@@ -3044,6 +3096,7 @@ pub struct TurnLog {
 }
 
 pub struct Writing {
+    cached: Arc<AtomicUsize>,
     deferred: bool,
     loads: Arc<AtomicU32>,
     grouped: bool,
@@ -3278,6 +3331,18 @@ impl TurnLog {
     #[must_use]
     pub fn kept_plain_bytes(&self) -> u64 {
         self.kept_plain_bytes.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes.load(Ordering::Acquire)
+    }
+
+    pub async fn cached_rows_bytes(&self) -> usize {
+        let posted = self.post(Kind::Read, true, |writing| {
+            Box::pin(std::future::ready(writing.writer.walked_bytes()))
+        });
+        answered(self.served(posted.replied).await)
     }
 
     #[must_use]
@@ -4774,6 +4839,15 @@ impl Writing {
             );
             owing.closes -= 1;
         }
+    }
+
+    fn count_cached(&self) {
+        let cached = if crate::sim::mutated(crate::sim::Mutation::CachesUncounted) {
+            0
+        } else {
+            self.writer.cached_bytes()
+        };
+        self.cached.store(cached, Ordering::Release);
     }
 
     fn idled(&mut self) {

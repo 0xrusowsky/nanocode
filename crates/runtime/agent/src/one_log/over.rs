@@ -16,7 +16,7 @@ use nanocode_tool_host::{
     hold::{HoldCall, HoldLedger, LedgerError, Running},
 };
 use nanocode_turnlog::{
-    Answer, ArmedWake, EffectClass, Effects, Fold, Point, Resumption, SCAN_END, Wake, WakeRider,
+    Answer, ArmedWake, EffectClass, Effects, Point, Resumption, SCAN_END, Wake, WakeRider,
     adopt::{self, Reading},
 };
 use serde_json::{Map, Value, value::RawValue};
@@ -837,12 +837,14 @@ impl OneLogOver {
     }
 
     pub async fn held_bytes(&self) -> usize {
-        match self.current() {
+        let mut held = match self.current() {
             Serving::Resident(_) => self.remembered_bytes(),
-            Serving::Legacy(old) => {
-                old.log.read(Fold::resident_bytes).await + old.log.remembered_bytes()
-            }
+            Serving::Legacy(old) => old.log.held_bytes().await,
+        };
+        for child in self.kids.children() {
+            held += Box::pin(child.held_bytes()).await;
         }
+        held
     }
 
     pub async fn sink(&self) -> Result<Arc<dyn CellJournalSink>, StoreError> {

@@ -219,6 +219,14 @@ pub async fn kept_rows(log: &crate::one_log::OneLog) -> (usize, usize) {
     log.kept_rows().await
 }
 
+pub async fn folded_bytes(log: &crate::one_log::OneLog) -> usize {
+    log.folded_bytes().await
+}
+
+pub async fn cached_rows_bytes(log: &crate::one_log::OneLog) -> usize {
+    log.cached_rows_bytes().await
+}
+
 #[must_use]
 pub fn reads_released(log: &crate::one_log::OneLog) -> u64 {
     log.reads_released()
