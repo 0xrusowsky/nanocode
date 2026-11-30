@@ -544,7 +544,7 @@ impl<S: PartStore + ?Sized> PartedLog<S> {
         {
             Ok(Some((epoch, cursor))) => ClaimAnswer::Claimed { epoch, cursor },
             Ok(None) => ClaimAnswer::Refused,
-            Err(StoreError::Backend(_)) => ClaimAnswer::Unknown,
+            Err(StoreError::Backend(_) | StoreError::Unanswered { .. }) => ClaimAnswer::Unknown,
             Err(error) => return Err(error),
         };
         let owned = match claiming.answered(answer, policy) {
@@ -670,7 +670,7 @@ impl<S: PartStore + ?Sized> PartedLog<S> {
                 },
                 0,
             ),
-            Err(StoreError::Backend(_)) => {
+            Err(StoreError::Backend(_) | StoreError::Unanswered { .. }) => {
                 let row = self.store.fence(part).await?;
                 draining.read_back(&row, &node)
             }
@@ -892,7 +892,9 @@ impl<S: PartStore + ?Sized> PartedLog<S> {
             Err(error) => (Err(error.clone()), vec![Ok(()); sent.len()]),
         };
         let answer = match answer {
-            Err(StoreError::Backend(_)) if sim::mutated(sim::Mutation::LostAckRejected) => {
+            Err(StoreError::Backend(_) | StoreError::Unanswered { .. })
+                if sim::mutated(sim::Mutation::LostAckRejected) =>
+            {
                 Ok(vec![Verdict::Conflict; sent.len()])
             }
             answer => answer,

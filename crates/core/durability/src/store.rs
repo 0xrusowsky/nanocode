@@ -110,6 +110,12 @@ pub enum StoreError {
         after: u64,
         floor: u64,
     },
+
+    Unanswered {
+        call: &'static str,
+        scope: String,
+        within_ms: u64,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -159,6 +165,14 @@ impl std::fmt::Display for StoreError {
             Self::Compacted { after, floor } => write!(
                 formatter,
                 "the read starts after {after}, but retention discarded everything through {floor}"
+            ),
+            Self::Unanswered {
+                call,
+                scope,
+                within_ms,
+            } => write!(
+                formatter,
+                "durability store failed: turn log host {call} of {scope} did not answer within {within_ms} ms, so its outcome is unknown"
             ),
         }
     }

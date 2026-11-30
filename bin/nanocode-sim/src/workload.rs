@@ -844,7 +844,10 @@ fn acknowledge_staged(model: &mut Model, attempt: usize, ctx: &Ctx, what: &str) 
 }
 
 const fn uncertain(error: &StoreError) -> bool {
-    matches!(error, StoreError::Backend(_))
+    matches!(
+        error,
+        StoreError::Backend(_) | StoreError::Unanswered { .. }
+    )
 }
 
 fn judge_commit_to_failed(

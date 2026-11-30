@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -308,14 +308,35 @@ fn held(scope: &str, stored: &[(u64, String)], seq: u64, clock: &Arc<Clock>) {
     }
 }
 
+fn unanswered(scope: &str, failed: &[StoreError]) {
+    let within_ms = u64::try_from(STALL_BOUND.as_millis()).expect("the stall bound fits in u64");
+    let typed = failed.iter().any(|error| {
+        matches!(
+            error,
+            StoreError::Unanswered { scope: named, within_ms: bound, .. }
+                if named == scope && *bound == within_ms
+        )
+    });
+    assert!(
+        typed,
+        "{scope} writers behind an unanswering host failed with {failed:?}, none as Unanswered by {scope} within {within_ms} ms"
+    );
+}
+
 fn probe(scope: &str, stored: &[(u64, String)], seq: u64, stall: Stall, clock: &Arc<Clock>) {
     let (host, log) = opened(scope, stored);
     host.stall.store(stall as u8, Ordering::SeqCst);
     let ended: Rc<Vec<Cell<Option<(u64, bool)>>>> =
         Rc::new((0..WRITERS).map(|_| Cell::new(None)).collect());
+    let failed: Rc<RefCell<Vec<StoreError>>> = Rc::default();
     let tasks = (0..WRITERS)
         .map(|writer| {
-            let (log, clock, ended) = (&log, Arc::clone(clock), Rc::clone(&ended));
+            let (log, clock, ended, failed) = (
+                &log,
+                Arc::clone(clock),
+                Rc::clone(&ended),
+                Rc::clone(&failed),
+            );
             Box::pin(async move {
                 let committed = log
                     .write_within(move |writing| {
@@ -327,6 +348,9 @@ fn probe(scope: &str, stored: &[(u64, String)], seq: u64, stall: Stall, clock: &
                     .await;
                 let slot = usize::try_from(writer).expect("a writer index fits in usize");
                 ended[slot].set(Some((clock.now_ns(), committed.is_ok())));
+                if let Err(error) = committed {
+                    failed.borrow_mut().push(error);
+                }
             }) as Task<'_>
         })
         .collect::<Vec<_>>();
@@ -336,6 +360,9 @@ fn probe(scope: &str, stored: &[(u64, String)], seq: u64, stall: Stall, clock: &
         run == Ended::Finished,
         "{scope} writers wait on a {stall:?} host past every bound after commit {seq}: {run:?}"
     );
+    if stall == Stall::Unanswered {
+        unanswered(scope, &failed.borrow());
+    }
     host.stall.store(Stall::Answering as u8, Ordering::SeqCst);
     drop(log);
     let reopened: Arc<dyn LogHost> = host.clone();

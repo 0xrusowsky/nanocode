@@ -75,6 +75,7 @@ pub enum TurnMutation {
     FencedServesReads,
     HostUnbounded,
     HostBoundIgnored,
+    HostUntyped,
     ReadsUnbounded,
     AnswersUnbounded,
     ResidentUntilSnapshot,
@@ -100,7 +101,7 @@ pub enum TurnMutation {
 }
 
 impl TurnMutation {
-    const ALL: [Self; 43] = [
+    const ALL: [Self; 44] = [
         Self::None,
         Self::AckBufferedAdmission,
         Self::AckBufferedResult,
@@ -122,6 +123,7 @@ impl TurnMutation {
         Self::FencedServesReads,
         Self::HostUnbounded,
         Self::HostBoundIgnored,
+        Self::HostUntyped,
         Self::ReadsUnbounded,
         Self::AnswersUnbounded,
         Self::ResidentUntilSnapshot,
@@ -175,6 +177,7 @@ impl TurnMutation {
             Self::FencedServesReads => "fenced_serves_reads",
             Self::HostUnbounded => "host_unbounded",
             Self::HostBoundIgnored => "host_bound_ignored",
+            Self::HostUntyped => "host_untyped",
             Self::ReadsUnbounded => "reads_unbounded",
             Self::AnswersUnbounded => "answers_unbounded",
             Self::ResidentUntilSnapshot => "resident_until_snapshot",
@@ -1276,6 +1279,7 @@ impl Sim {
             TurnMutation::CellRootsSkipped => nanocode_turnlog::sim::Mutation::CellRootsSkipped,
             TurnMutation::HostUnbounded => nanocode_turnlog::sim::Mutation::HostUnbounded,
             TurnMutation::HostBoundIgnored => nanocode_turnlog::sim::Mutation::HostBoundIgnored,
+            TurnMutation::HostUntyped => nanocode_turnlog::sim::Mutation::HostUntyped,
             TurnMutation::ReadsUnbounded => nanocode_turnlog::sim::Mutation::ReadsUnbounded,
             TurnMutation::AnswersUnbounded => nanocode_turnlog::sim::Mutation::AnswersUnbounded,
             TurnMutation::ChainMemberDropped => nanocode_turnlog::sim::Mutation::ChainMemberDropped,

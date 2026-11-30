@@ -72,6 +72,7 @@ pub enum Mutation {
     PlainsUnkept,
     OptInUnreleased,
     CheckpointPlainInsert,
+    HostUntyped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

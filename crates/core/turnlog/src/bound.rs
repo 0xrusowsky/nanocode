@@ -57,11 +57,18 @@ impl Bounded {
     }
 }
 
-pub(crate) fn unanswered(call: &str, scope: &str, within: Duration) -> StoreError {
-    StoreError::Backend(format!(
-        "turn log host {call} of {scope} did not answer within {} ms, so its outcome is unknown",
-        within.as_millis()
-    ))
+pub(crate) fn unanswered(call: &'static str, scope: &str, within: Duration) -> StoreError {
+    let within_ms = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+    if crate::sim::mutated(crate::sim::Mutation::HostUntyped) {
+        return StoreError::Backend(format!(
+            "turn log host {call} of {scope} did not answer within {within_ms} ms, so its outcome is unknown"
+        ));
+    }
+    StoreError::Unanswered {
+        call,
+        scope: scope.to_owned(),
+        within_ms,
+    }
 }
 
 pub(crate) async fn within<T>(

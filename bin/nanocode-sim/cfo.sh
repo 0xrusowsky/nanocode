@@ -366,6 +366,7 @@ default_table='
 1 canary_fenced_serves_reads canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --state-bytes 131072 --takeover --mutation fenced_serves_reads
 1 canary_host_unbounded canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation host_unbounded
 1 canary_host_bound_ignored canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation host_bound_ignored
+1 canary_host_untyped canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation host_untyped
 1 canary_reads_unbounded canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation reads_unbounded
 1 canary_answers_unbounded canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation answers_unbounded
 1 canary_resident_until_snapshot canary:20 --scenario turns --policy turnlog --snapshot-rows 4 --mutation resident_until_snapshot

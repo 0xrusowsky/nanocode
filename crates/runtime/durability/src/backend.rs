@@ -78,7 +78,8 @@ pub fn agent_error(error: Error) -> NanocodeError {
             StoreError::Fenced
             | StoreError::Unadmitted { .. }
             | StoreError::Conflict { .. }
-            | StoreError::Backend(_),
+            | StoreError::Backend(_)
+            | StoreError::Unanswered { .. },
         )
         | Error::ModelOwnerFenced
         | Error::DriverStopped => ExecutionPolicyDisposition::Reopen,
