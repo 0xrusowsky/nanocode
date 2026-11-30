@@ -206,6 +206,7 @@ pub(super) fn request_response<'a>(
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
                     message: response,
+                    record: None,
                     upgrade: None,
                     replayed: true,
                 });
@@ -284,6 +285,7 @@ pub(super) fn request_response<'a>(
                 return Ok(ResponseOutcome {
                     hedge: HedgeOutcome::Unneeded,
                     message: response,
+                    record: None,
                     upgrade: Some(upgrade.clone()),
                     replayed: true,
                 });
@@ -651,9 +653,11 @@ pub(super) fn request_response<'a>(
                         .clone()
                         .for_session(&state.session_id)
                         .clear_root_region();
+                    let mut record = None;
                     if let Some(effect) = active_effect {
-                        let completion =
+                        let (completion, owner) =
                             effect.model_completion(&mut response, state.pages_messages())?;
+                        record = owner;
                         match journal.as_deref_mut() {
                             Some(journal) => journal.complete(completion),
                             None => state.policy_writes(effect, vec![completion]).await?,
@@ -684,6 +688,7 @@ pub(super) fn request_response<'a>(
                     return Ok(ResponseOutcome {
                         hedge,
                         message: response,
+                        record,
                         upgrade,
                         replayed: false,
                     });

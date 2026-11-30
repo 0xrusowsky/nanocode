@@ -326,7 +326,7 @@ impl Effect<'_> {
         &self,
         response: &mut MessageResponse,
         paged: bool,
-    ) -> Result<JournalWrite> {
+    ) -> Result<(JournalWrite, Option<EncodedPayload>)> {
         #[derive(Serialize)]
         struct Receipt<'a> {
             content_record: EncodedPayload,
@@ -334,7 +334,7 @@ impl Effect<'_> {
             response: &'a MessageResponse,
         }
         if !paged {
-            return self.completion(response);
+            return Ok((self.completion(response)?, None));
         }
         let message = Message {
             role: Role::Assistant,
@@ -352,11 +352,13 @@ impl Effect<'_> {
         });
         response.content = message.content;
         let record = record.map_err(provider_error)?;
-        Ok(JournalWrite::Complete {
+        let owner = record.clone();
+        let write = JournalWrite::Complete {
             step_id: self.step.clone(),
             output: output?,
             records: vec![record],
-        })
+        };
+        Ok((write, Some(owner)))
     }
 }
 

@@ -1358,20 +1358,29 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 }
                 return Ok(None);
             };
+            let BeginRequest {
+                step_id,
+                kind,
+                input,
+                wire,
+                recovery,
+            } = begin;
+            let payload = EncodedPayload::from_json(Arc::from(input.get()));
+            drop(input);
             let committed = self
                 .owner
                 .admit_step(
                     id.clone(),
                     fused,
-                    begin.step_id.clone(),
-                    begin.kind.clone(),
-                    EncodedPayload::from_json(Arc::from(begin.input.get())),
-                    begin.recovery,
+                    step_id.clone(),
+                    kind.clone(),
+                    payload,
+                    recovery,
                 )
                 .await;
             let begun = match committed {
                 Err(error @ nanocode_durability::Error::StepChanged { .. })
-                    if let Some(wire) = begin.wire =>
+                    if let Some(wire) = wire =>
                 {
                     if !writes.is_empty() {
                         self.owner
@@ -1382,22 +1391,21 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     let state = self.session.state().await.map_err(agent_error)?;
                     let Some(step) = state
                         .operation(&id)
-                        .and_then(|operation| operation.steps.get(&begin.step_id))
-                        .filter(|step| step.kind == begin.kind)
+                        .and_then(|operation| operation.steps.get(&step_id))
+                        .filter(|step| step.kind == kind)
                     else {
                         return Err(agent_error(error));
                     };
-                    let Some(earlier) = self.earlier_input(wire, &begin.step_id, step).await?
-                    else {
+                    let Some(earlier) = self.earlier_input(wire, &step_id, step).await? else {
                         return Err(agent_error(error));
                     };
                     self.owner
-                        .begin_step(id, begin.step_id, begin.kind.clone(), &*earlier)
+                        .begin_step(id, step_id, kind.clone(), &*earlier)
                         .await
                 }
                 begun => begun,
             };
-            self.admitted(begun, &begin.kind).await.map(Some)
+            self.admitted(begun, &kind).await.map(Some)
         })
     }
 

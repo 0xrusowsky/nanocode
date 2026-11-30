@@ -473,6 +473,20 @@ impl HistoryMessage {
     }
 }
 
+impl HistoryMessage {
+    pub(super) fn recorded(message: Message, record: EncodedPayload) -> Self {
+        assert!(
+            record.json().is_ok(),
+            "a recorded message keeps its owner bytes"
+        );
+        let typed = Arc::new(message);
+        Self(
+            Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), Some(record))),
+            wire_id(),
+        )
+    }
+}
+
 impl From<Message> for HistoryMessage {
     fn from(message: Message) -> Self {
         let typed = Arc::new(message);

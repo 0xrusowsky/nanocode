@@ -4749,6 +4749,7 @@ impl From<NanocodeError> for ResponseFailure {
 struct ResponseOutcome {
     hedge: HedgeOutcome,
     message: crate::MessageResponse,
+    record: Option<nanocode_durability::EncodedPayload>,
     upgrade: Option<durable::CodeOnlyUpgrade>,
 
     replayed: bool,
