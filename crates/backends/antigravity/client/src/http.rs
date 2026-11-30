@@ -281,6 +281,7 @@ fn subscription_hint(failure: Failure, model: Option<&str>) -> Option<String> {
 #[derive(Debug)]
 pub enum ClientError {
     Transport(String),
+    Interrupted(String),
     Status {
         status: u16,
         body: String,
@@ -302,7 +303,8 @@ impl ClientError {
                 classify(*status, body) != Failure::FreeTier
                     && matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
             }
-            Self::Decode(_)
+            Self::Interrupted(_)
+            | Self::Decode(_)
             | Self::InvalidRequest(_)
             | Self::Blocked(_)
             | Self::Auth(_)
@@ -320,6 +322,7 @@ impl ClientError {
                 Failure::Reauth
             }
             Self::Transport(_)
+            | Self::Interrupted(_)
             | Self::Decode(_)
             | Self::InvalidRequest(_)
             | Self::Blocked(_)
@@ -334,6 +337,9 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport(detail) => write!(formatter, "Gemini transport error: {detail}"),
+            Self::Interrupted(detail) => {
+                write!(formatter, "the host stopped the Gemini request: {detail}")
+            }
             Self::Status { status, body, hint } => {
                 write!(
                     formatter,
@@ -934,7 +940,10 @@ impl Client {
                 body: body.clone(),
             })
             .await
-            .map_err(|error| Attempt::Retry(ClientError::Transport(error.detail().to_owned())))?;
+            .map_err(|error| match error.is_interrupted() {
+                true => Attempt::Fatal(ClientError::Interrupted(error.detail().to_owned())),
+                false => Attempt::Retry(ClientError::Transport(error.detail().to_owned())),
+            })?;
         let status = response.status;
         if status.is_success() {
             return Ok(response);
@@ -1282,6 +1291,9 @@ impl Client {
         loop {
             let (events, done) = match body.next().await {
                 Some(Ok(bytes)) => (decoder.push(&bytes), false),
+                Some(Err(error)) if error.is_interrupted() => {
+                    return Err((false, ClientError::Interrupted(error.detail().to_owned())));
+                }
                 Some(Err(error)) => {
                     return Err((
                         !delivered,
@@ -1336,6 +1348,9 @@ async fn plan_events(
     loop {
         let (events, done) = match body.next().await {
             Some(Ok(bytes)) => (decoder.push(&bytes), false),
+            Some(Err(error)) if error.is_interrupted() => {
+                return Err((false, ClientError::Interrupted(error.detail().to_owned())));
+            }
             Some(Err(error)) => {
                 return Err((
                     chunks.is_empty(),

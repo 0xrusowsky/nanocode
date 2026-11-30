@@ -643,7 +643,7 @@ impl nanocode::process::FileHost for NoFiles {
 }
 
 #[derive(Clone, Copy)]
-struct Gemini;
+pub(crate) struct Gemini;
 
 impl nanocode::BackendKind for Gemini {
     type Model = &'static str;

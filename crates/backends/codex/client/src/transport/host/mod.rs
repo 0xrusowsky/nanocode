@@ -427,6 +427,10 @@ pub enum HostError {
         reconnectable: bool,
     },
 
+    Interrupted {
+        detail: String,
+    },
+
     HandshakeRejected {
         status: u16,
 
@@ -441,7 +445,9 @@ pub enum HostError {
 impl std::fmt::Display for HostError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport { detail, .. } => write!(formatter, "{detail}"),
+            Self::Transport { detail, .. } | Self::Interrupted { detail } => {
+                write!(formatter, "{detail}")
+            }
             Self::HandshakeRejected { status, body, .. } => write!(
                 formatter,
                 "WebSocket handshake was rejected with HTTP {status}: {body}"
@@ -492,14 +498,14 @@ impl HostError {
                 detail,
                 reconnectable,
             },
-            rejected @ Self::HandshakeRejected { .. } => rejected,
+            other @ (Self::Interrupted { .. } | Self::HandshakeRejected { .. }) => other,
         }
     }
 
     #[must_use]
     pub fn detail(&self) -> &str {
         match self {
-            Self::Transport { detail, .. } => detail,
+            Self::Transport { detail, .. } | Self::Interrupted { detail } => detail,
             Self::HandshakeRejected { body, .. } => body,
         }
     }
@@ -518,6 +524,11 @@ impl HostError {
 
 impl From<layer::Error> for HostError {
     fn from(error: layer::Error) -> Self {
+        if error.is_interrupted() {
+            return Self::Interrupted {
+                detail: error.detail().to_owned(),
+            };
+        }
         Self::new(error.detail()).with_reconnectable(error.is_retryable() || error.is_timeout())
     }
 }
