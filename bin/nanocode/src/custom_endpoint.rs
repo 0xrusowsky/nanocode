@@ -4,6 +4,9 @@ const ANTHROPIC_BASE_URL: &str = "NANOCODE_ANTHROPIC_BASE_URL";
 const BASE_URL: &str = "NANOCODE_OPENAI_BASE_URL";
 const MODELS_URL: &str = "NANOCODE_MODELS_URL";
 const SAVED_ANTHROPIC_API_KEY: &str = "anthropic-api-key";
+const SAVED_OPENAI_API_KEY: &str = "openai-api-key";
+const SAVED_OPENAI_BASE_URL: &str = "openai-base-url";
+const OPENAI_CREDENTIALS: [&str; 2] = ["NANOCODE_OPENAI_API_KEY", "OPENAI_API_KEY"];
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const ANTHROPIC_CREDENTIALS: [(&str, AnthropicCredential); 4] = [
     ("NANOCODE_ANTHROPIC_API_KEY", AnthropicCredential::ApiKey),
@@ -11,6 +14,12 @@ const ANTHROPIC_CREDENTIALS: [(&str, AnthropicCredential); 4] = [
     ("ANTHROPIC_API_KEY", AnthropicCredential::ApiKey),
     ("ANTHROPIC_AUTH_TOKEN", AnthropicCredential::Bearer),
 ];
+
+enum OpenAiEndpoint {
+    Unset,
+    Default(String),
+    Custom(String),
+}
 
 enum AnthropicCredential {
     ApiKey,
@@ -24,19 +33,17 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn apply(clients: ModelClients) -> Result<ModelClients, String> {
+pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, String> {
     let mut clients = anthropic(clients)?;
-    let base = env(BASE_URL)
-        .filter(|_| !clients.supplies_openai())
-        .map(|url| url.trim_end_matches('/').to_owned());
-    let models_url = env(MODELS_URL).or_else(|| base.as_ref().map(|base| format!("{base}/models")));
-    if base.is_none() && models_url.is_none() {
+    let (endpoint, key) = openai(&clients, gateway)?;
+    let models_url = env(MODELS_URL).or_else(|| match &endpoint {
+        OpenAiEndpoint::Custom(base) => Some(format!("{base}/models")),
+        OpenAiEndpoint::Unset | OpenAiEndpoint::Default(_) => None,
+    });
+    if matches!(endpoint, OpenAiEndpoint::Unset) && models_url.is_none() {
         return Ok(clients);
     }
     nanocode::codex::transport::install_default_rustls_crypto_provider();
-    let key = ["NANOCODE_OPENAI_API_KEY", "OPENAI_API_KEY"]
-        .into_iter()
-        .find_map(|name| env(name).map(|key| (name, key)));
     if let Some(url) = models_url {
         let listing = crate::host::Listing::default();
         let filled = std::sync::Arc::clone(&listing);
@@ -47,19 +54,80 @@ pub fn apply(clients: ModelClients) -> Result<ModelClients, String> {
             .map_err(|error| format!("failed to start listing models from {url}: {error}"))?;
         clients = clients.listing(url, listing);
     }
-    if let Some(base) = base {
-        clients = clients.unlisted_models(nanocode::HarnessFamily::Codex);
-        let auth = match key {
-            Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
-            None => nanocode::codex::OpenAiAuth::gateway_managed(),
-        };
-        clients = clients.openai(move || {
-            nanocode::OpenAi::builder(auth.clone())
-                .api_base_url(base.clone())
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
-        });
+    match endpoint {
+        OpenAiEndpoint::Unset => {}
+        OpenAiEndpoint::Default(key) => {
+            let auth = nanocode::codex::OpenAiAuth::api_key(key);
+            clients = clients.openai(move || nanocode::OpenAi::builder(auth.clone()));
+        }
+        OpenAiEndpoint::Custom(base) => {
+            clients = clients.unlisted_models(nanocode::HarnessFamily::Codex);
+            let auth = match key {
+                Some((_, key)) => nanocode::codex::OpenAiAuth::api_key(key),
+                None => nanocode::codex::OpenAiAuth::gateway_managed(),
+            };
+            clients = clients.openai(move || {
+                nanocode::OpenAi::builder(auth.clone())
+                    .api_base_url(base.clone())
+                    .transport(nanocode::codex::transport::ResponsesTransport::Https)
+            });
+        }
     }
     Ok(clients)
+}
+
+fn openai(
+    clients: &ModelClients,
+    gateway: bool,
+) -> Result<(OpenAiEndpoint, Option<(String, String)>), String> {
+    let key = OPENAI_CREDENTIALS
+        .into_iter()
+        .find_map(|name| env(name).map(|key| (name.to_owned(), key)));
+    if clients.supplies_openai() {
+        return Ok((OpenAiEndpoint::Unset, key));
+    }
+    let base = env(BASE_URL).map(|url| url.trim_end_matches('/').to_owned());
+    if gateway {
+        return Ok((
+            base.map_or(OpenAiEndpoint::Unset, OpenAiEndpoint::Custom),
+            key,
+        ));
+    }
+    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
+    let key_path = home.nanocode_home().join(SAVED_OPENAI_API_KEY);
+    let base_path = home.nanocode_home().join(SAVED_OPENAI_BASE_URL);
+    let (base, key) = match (base, key) {
+        (base, Some((name, value))) => {
+            nanocode_http::types::header::HeaderValue::from_str(&value)
+                .map_err(|error| format!("{name}: {error}"))?;
+            let remembered = remember(&key_path, &value).and_then(|()| match &base {
+                Some(base) => remember(&base_path, base),
+                None => forget(&base_path),
+            });
+            if let Err(error) = remembered {
+                eprintln!(
+                    "nanocode: could not save {name} to {}: {error}",
+                    home.nanocode_home().display()
+                );
+            }
+            (base, Some((name, value)))
+        }
+        (Some(base), None) => (Some(base), None),
+        (None, None) => match saved(&key_path)? {
+            Some(value) => (
+                saved(&base_path)?,
+                Some((key_path.display().to_string(), value)),
+            ),
+            None => (None, None),
+        },
+    };
+    Ok(match (base, key) {
+        (Some(base), key) => (OpenAiEndpoint::Custom(base), key),
+        (None, Some((name, value))) => {
+            (OpenAiEndpoint::Default(value.clone()), Some((name, value)))
+        }
+        (None, None) => (OpenAiEndpoint::Unset, None),
+    })
 }
 
 fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
@@ -164,12 +232,17 @@ pub(crate) fn saved(path: &std::path::Path) -> Result<Option<String>, String> {
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let key = key.trim();
     if key.is_empty() {
-        return Err(format!(
-            "{} is empty; delete it or set ANTHROPIC_API_KEY",
-            path.display()
-        ));
+        return Err(format!("{} is empty; delete it", path.display()));
     }
     Ok(Some(key.to_owned()))
+}
+
+fn forget(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 pub(crate) fn remember(path: &std::path::Path, key: &str) -> Result<(), String> {
@@ -182,7 +255,7 @@ pub(crate) fn remember(path: &std::path::Path, key: &str) -> Result<(), String> 
     nanocode_home::private::replace(path, key.as_bytes()).map_err(|error| error.to_string())
 }
 
-fn list(url: &str, key: Option<&(&str, String)>) -> Result<crate::host::Listed, String> {
+fn list(url: &str, key: Option<&(String, String)>) -> Result<crate::host::Listed, String> {
     let ids = fetch_models(url, key)?;
     if ids.is_empty() {
         return Err(format!("{url} listed no models"));
@@ -211,7 +284,7 @@ fn list(url: &str, key: Option<&(&str, String)>) -> Result<crate::host::Listed, 
 
 fn fetch_models(
     url: &str,
-    key: Option<&(&str, String)>,
+    key: Option<&(String, String)>,
 ) -> Result<Vec<(String, Option<u64>)>, String> {
     #[derive(serde::Deserialize)]
     struct List {

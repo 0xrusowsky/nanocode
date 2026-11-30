@@ -250,14 +250,16 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
         eprintln!("nanocode: {error}");
         return ExitCode::FAILURE;
     }
-    let clients = match custom_endpoint::apply(clients).and_then(opencode_go::apply) {
+    let gateway = session_gateway(&cli);
+    let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
+    let clients = match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
         Ok(clients) => clients,
         Err(error) => {
             eprintln!("nanocode: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let (clients, mut closing) = match session_gateway(&cli) {
+    let (clients, mut closing) = match gateway {
         Some(gateway) => match tempo::apply(
             clients,
             &gateway,
