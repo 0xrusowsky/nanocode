@@ -12,7 +12,7 @@ use nanocode_durability_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::{ArmedWake, EffectClass, Hold, Outcome, Record, Status, Wakes};
+use crate::{ArmedWake, EffectClass, Hold, Outcome, PartBlock, PartKind, Record, Status, Wakes};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Checkpoint {
@@ -608,6 +608,39 @@ pub struct Turn {
     pub recovered: Option<Recovered>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Response {
+    pub attempt: String,
+    pub blocks: Vec<PartBlock>,
+    pub first: u64,
+    pub last: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Streaming {
+    turn: String,
+    blocks: Vec<Streamed>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Streamed {
+    block: u32,
+    kind: PartKind,
+    bytes: u64,
+    parts: u32,
+    next: u32,
+    whole: bool,
+}
+
+struct PartRef<'a> {
+    attempt: &'a str,
+    block: u32,
+    kind: PartKind,
+    seq: u32,
+    bytes: u64,
+    turn: &'a str,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Fold {
     calls: BTreeMap<String, OpenCall>,
@@ -649,6 +682,8 @@ pub struct Fold {
     links: HashMap<String, Links>,
     marks: BTreeMap<String, Vec<String>>,
     models: BTreeMap<String, Vec<Box<RawValue>>>,
+    responses: BTreeMap<String, Vec<Response>>,
+    streaming: BTreeMap<String, Streaming>,
     owners: BTreeMap<String, Owner>,
     pages: BTreeMap<String, Page>,
     placed: BTreeMap<u64, (u64, u64)>,
@@ -3211,6 +3246,12 @@ impl Fold {
                     .values()
                     .map(|keyframe| *keyframe..*keyframe + 1),
             )
+            .chain(
+                self.responses
+                    .values()
+                    .flatten()
+                    .map(|response| response.first..response.last + 1),
+            )
             .collect::<Vec<_>>();
         rows.sort_by_key(|range| range.start);
         rows
@@ -3515,10 +3556,14 @@ impl Fold {
 
     fn drop_turns(&mut self, drop: impl Fn(&Turn) -> bool) {
         let models = &mut self.models;
+        let responses = &mut self.responses;
+        let streaming = &mut self.streaming;
         self.turns.retain(|turn| {
             let gone = drop(turn);
             if gone {
                 models.remove(&turn.id);
+                responses.remove(&turn.id);
+                streaming.retain(|_, open| open.turn != turn.id);
             }
             !gone
         });
@@ -3712,6 +3757,145 @@ impl Fold {
     #[must_use]
     pub fn models(&self, turn: &str) -> &[Box<RawValue>] {
         self.models.get(turn).map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn responses(&self, turn: &str) -> &[Response] {
+        self.responses.get(turn).map_or(&[], Vec::as_slice)
+    }
+
+    fn part(&mut self, part: &PartRef<'_>) -> Result<(), StoreError> {
+        if part.attempt.is_empty() {
+            return Err(invalid("a response part names no attempt"));
+        }
+        let Some(next) = part.seq.checked_add(1) else {
+            return Err(invalid(format!(
+                "response {} streams part {} past the last part a u32 counts",
+                part.attempt, part.seq
+            )));
+        };
+        if part.turn.is_empty() {
+            return Err(invalid(format!(
+                "response part {} names no turn",
+                part.attempt
+            )));
+        }
+        let open = self
+            .streaming
+            .entry(part.attempt.to_owned())
+            .or_insert_with(|| Streaming {
+                turn: part.turn.to_owned(),
+                blocks: Vec::new(),
+            });
+        if open.turn != part.turn {
+            return Err(invalid(format!(
+                "response {} streams into turns {} and {}",
+                part.attempt, open.turn, part.turn
+            )));
+        }
+        let known = open
+            .blocks
+            .iter_mut()
+            .find(|known| (known.block, known.kind) == (part.block, part.kind));
+        let Some(known) = known else {
+            open.blocks.push(Streamed {
+                block: part.block,
+                kind: part.kind,
+                bytes: part.bytes,
+                parts: 1,
+                next,
+                whole: part.seq == 0,
+            });
+            return Ok(());
+        };
+        if part.seq != known.next {
+            return Err(invalid(format!(
+                "response {} block {} {:?} streams part {} where part {} is next",
+                part.attempt, part.block, part.kind, part.seq, known.next
+            )));
+        }
+        known.bytes += part.bytes;
+        known.parts += 1;
+        known.next = next;
+        Ok(())
+    }
+
+    fn verify_seal(&mut self, turn: &str, response: &Response) -> Result<(), StoreError> {
+        let Some(open) = self.streaming.remove(&response.attempt) else {
+            return Ok(());
+        };
+        if open.turn != turn {
+            return Err(invalid(format!(
+                "response {} streamed into turn {} and was sealed in turn {turn}",
+                response.attempt, open.turn
+            )));
+        }
+        if crate::sim::mutated(crate::sim::Mutation::SealUnverified) {
+            return Ok(());
+        }
+        for streamed in open.blocks.iter().filter(|streamed| streamed.whole) {
+            let sealed = response
+                .blocks
+                .iter()
+                .find(|block| (block.block, block.kind) == (streamed.block, streamed.kind));
+            let Some(sealed) = sealed else {
+                return Err(invalid(format!(
+                    "response {} streamed block {} {:?} that its seal leaves out",
+                    response.attempt, streamed.block, streamed.kind
+                )));
+            };
+            if (sealed.bytes, sealed.parts) != (streamed.bytes, streamed.parts) {
+                return Err(invalid(format!(
+                    "response {} seals block {} {:?} as {} bytes in {} parts, not the {} bytes in {} parts it streamed",
+                    response.attempt,
+                    streamed.block,
+                    streamed.kind,
+                    sealed.bytes,
+                    sealed.parts,
+                    streamed.bytes,
+                    streamed.parts
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn responded(&mut self, turn: &str, response: Response) -> Result<(), StoreError> {
+        if response.attempt.is_empty() {
+            return Err(invalid(format!("turn {turn} responded without an attempt")));
+        }
+        if response.first > response.last {
+            return Err(invalid(format!(
+                "response {} names rows {} after {}",
+                response.attempt, response.first, response.last
+            )));
+        }
+        if response.first < self.floor.row {
+            return Err(invalid(format!(
+                "response {} names row {} below the floor row {}",
+                response.attempt, response.first, self.floor.row
+            )));
+        }
+        self.verify_seal(turn, &response)?;
+        let ordered = response
+            .blocks
+            .windows(2)
+            .all(|pair| (pair[0].block, pair[0].kind) < (pair[1].block, pair[1].kind));
+        if !ordered {
+            return Err(invalid(format!(
+                "response {} lists its blocks out of order",
+                response.attempt
+            )));
+        }
+        let held = self.responses.entry(turn.to_owned()).or_default();
+        if held.iter().any(|known| known.attempt == response.attempt) {
+            return Err(invalid(format!(
+                "response {} was sealed twice",
+                response.attempt
+            )));
+        }
+        held.push(response);
+        Ok(())
     }
 
     #[must_use]
@@ -4434,6 +4618,36 @@ impl Fold {
                     .or_default()
                     .push(response.clone());
             }
+            Record::Part {
+                attempt,
+                block,
+                kind,
+                seq,
+                text,
+                turn,
+            } => self.part(&PartRef {
+                attempt,
+                block: *block,
+                kind: *kind,
+                seq: *seq,
+                bytes: text.len() as u64,
+                turn,
+            })?,
+            Record::Responded {
+                attempt,
+                blocks,
+                first,
+                last,
+                turn,
+            } => self.responded(
+                turn,
+                Response {
+                    attempt: attempt.clone(),
+                    blocks: blocks.clone(),
+                    first: *first,
+                    last: *last,
+                },
+            )?,
             Record::Recovery {
                 at,
                 attempt,
@@ -4594,6 +4808,7 @@ impl Fold {
                 }
                 self.calls
                     .retain(|_, call| call.turn.as_deref() != Some(id));
+                self.streaming.retain(|_, open| open.turn != id);
             }
             Status::Interrupted { note: text } => {
                 if let Phase::Running { note, .. } = &mut turn.phase {
@@ -4863,6 +5078,18 @@ impl Fold {
             for response in self.models(&turn.id) {
                 take(Record::Model {
                     response: response.clone(),
+                    turn: turn.id.clone(),
+                })?;
+            }
+            if crate::sim::mutated(crate::sim::Mutation::RespondedUnsnapshotted) {
+                continue;
+            }
+            for response in self.responses(&turn.id) {
+                take(Record::Responded {
+                    attempt: response.attempt.clone(),
+                    blocks: response.blocks.clone(),
+                    first: response.first,
+                    last: response.last,
                     turn: turn.id.clone(),
                 })?;
             }

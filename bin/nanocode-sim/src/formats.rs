@@ -9,8 +9,8 @@ use nanocode_durability_core::{
 };
 use nanocode_sync::block_on;
 use nanocode_turnlog::{
-    Encoder, Format, FormatError, Formats, Layout, LogHost, MemoryLog, Point, Record, Release,
-    SCAN_END, Stamp, Written,
+    Encoder, Format, FormatError, Formats, Layout, LogHost, MemoryLog, PartBlock, PartKind, Point,
+    Record, Release, Response, SCAN_END, Stamp, Status, TurnLog, Written,
     sim::{self as log_sim, Mutation as Rule},
     tagged_row,
 };
@@ -48,16 +48,22 @@ pub enum FormatsMutation {
     DefaultReadOnlyFormat,
     OptInIgnored,
     UnwrittenLayoutAccepted,
+    RespondedUnsnapshotted,
+    SealUnverified,
+    PartsSnapshotted,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
         Self::DefaultReadOnlyFormat,
         Self::OptInIgnored,
         Self::UnwrittenLayoutAccepted,
+        Self::RespondedUnsnapshotted,
+        Self::SealUnverified,
+        Self::PartsSnapshotted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -74,6 +80,9 @@ impl FormatsMutation {
             Self::DefaultReadOnlyFormat => "default_read_only_format",
             Self::OptInIgnored => "opt_in_ignored",
             Self::UnwrittenLayoutAccepted => "unwritten_layout_accepted",
+            Self::RespondedUnsnapshotted => "responded_unsnapshotted",
+            Self::SealUnverified => "seal_unverified",
+            Self::PartsSnapshotted => "parts_snapshotted",
         }
     }
 
@@ -93,6 +102,9 @@ impl FormatsMutation {
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
+            Self::RespondedUnsnapshotted => Rule::RespondedUnsnapshotted,
+            Self::SealUnverified => Rule::SealUnverified,
+            Self::PartsSnapshotted => Rule::PartsSnapshotted,
         }
     }
 
@@ -103,7 +115,10 @@ impl FormatsMutation {
             | Self::WritesUnreleasedFormat
             | Self::StateFormatUnreleasedDefault
             | Self::OptInIgnored
-            | Self::UnwrittenLayoutAccepted => Gate::Deployed,
+            | Self::UnwrittenLayoutAccepted
+            | Self::RespondedUnsnapshotted
+            | Self::SealUnverified
+            | Self::PartsSnapshotted => Gate::Deployed,
         }
     }
 
@@ -113,7 +128,10 @@ impl FormatsMutation {
             | Self::WritesUnreleasedFormat
             | Self::DefaultReadOnlyFormat
             | Self::OptInIgnored
-            | Self::UnwrittenLayoutAccepted => durability_sim::Mutation::None,
+            | Self::UnwrittenLayoutAccepted
+            | Self::RespondedUnsnapshotted
+            | Self::SealUnverified
+            | Self::PartsSnapshotted => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -698,7 +716,8 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
         .and_then(|()| defaults_gate(&root, mutation.gate()))
         .and_then(|()| corpus(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
-        .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest));
+        .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest))
+        .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest));
     log_sim::mutate(Rule::None);
     durability_sim::mutate(durability_sim::Mutation::None);
     let (digest, wrong) = match checked {
@@ -867,4 +886,327 @@ async fn generate(root: &Path) -> Result<usize, String> {
     )
     .map_err(|error| error.to_string())?;
     Ok(written)
+}
+
+const PARTS_THREAD: &str = "formats-parts";
+const PARTS_TURN: &str = "turn-parts";
+const RESPONDED_PPM: u64 = 500_000;
+const PART_COUNTS: Range<u64> = 1..6;
+const PART_BYTES: Range<u64> = 1..2_048;
+const PART_EVENTS: Range<u64> = 2..8;
+
+struct Sealed {
+    response: Response,
+    texts: Vec<String>,
+}
+
+fn part_text(rng: &mut Rng) -> String {
+    (0..rng.range(PART_BYTES.start, PART_BYTES.end))
+        .map(|_| char::from(HEX_DIGITS[rng.pick(HEX_DIGITS.len())]))
+        .collect()
+}
+
+async fn admitted(log: &TurnLog) -> Result<(), StoreError> {
+    log.write(|writing| {
+        Box::pin(async move {
+            let first = writing.fold().last_event();
+            writing.push(Record::Admitted {
+                digest: String::new(),
+                first,
+                hand: None,
+                metadata: raw_json("null"),
+                prompt: raw_json("\"parts\""),
+                turn: PARTS_TURN.to_owned(),
+            })?;
+            writing.push(Record::Status {
+                status: Status::Running,
+                turn: PARTS_TURN.to_owned(),
+            })?;
+            writing.commit(Point::Admission).await.map(drop)
+        })
+    })
+    .await
+}
+
+fn raw_json(text: &str) -> Box<RawValue> {
+    RawValue::from_string(text.to_owned()).expect("a fixed JSON literal parses")
+}
+
+async fn parts(
+    log: &TurnLog,
+    attempt: &str,
+    block: (u32, PartKind),
+    texts: Vec<String>,
+) -> Result<u64, StoreError> {
+    let attempt = attempt.to_owned();
+    log.write(move |writing| {
+        Box::pin(async move {
+            for (seq, text) in (0_u32..).zip(texts) {
+                writing.push(Record::Part {
+                    attempt: attempt.clone(),
+                    block: block.0,
+                    kind: block.1,
+                    seq,
+                    text,
+                    turn: PARTS_TURN.to_owned(),
+                })?;
+            }
+            writing.commit(Point::Progress).await
+        })
+    })
+    .await
+}
+
+async fn sealed(
+    rng: &mut Rng,
+    log: &TurnLog,
+    (attempt, before): (&str, u64),
+) -> Result<Sealed, StoreError> {
+    let shapes = [
+        (0, PartKind::Signature),
+        (0, PartKind::Thinking),
+        (1, PartKind::Input),
+    ];
+    let (mut blocks, mut texts, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    for (block, kind) in shapes {
+        let batch = (0..rng.range(PART_COUNTS.start, PART_COUNTS.end))
+            .map(|_| part_text(rng))
+            .collect::<Vec<_>>();
+        let whole = batch.concat();
+        blocks.push(PartBlock {
+            block,
+            bytes: whole.len() as u64,
+            digest: blake3(whole.as_bytes()).to_hex().as_str().to_owned(),
+            kind,
+            parts: u32::try_from(batch.len()).expect("a part count fits"),
+        });
+        texts.push(whole);
+        rows.push(parts(log, attempt, (block, kind), batch).await?);
+    }
+    let response = Response {
+        attempt: attempt.to_owned(),
+        blocks,
+        first: before,
+        last: rows.iter().copied().max().unwrap_or_default(),
+    };
+    let record = Record::Responded {
+        attempt: response.attempt.clone(),
+        blocks: response.blocks.clone(),
+        first: response.first,
+        last: response.last,
+        turn: PARTS_TURN.to_owned(),
+    };
+    log.write(move |writing| {
+        Box::pin(async move {
+            writing.push(record)?;
+            writing.commit(Point::Progress).await.map(drop)
+        })
+    })
+    .await?;
+    Ok(Sealed { response, texts })
+}
+
+async fn events(rng: &mut Rng, log: &TurnLog) -> Result<(), StoreError> {
+    for _ in 0..rng.range(PART_EVENTS.start, PART_EVENTS.end) {
+        let event = raw_json(&format!("\"{}\"", part_text(rng)));
+        log.write(move |writing| {
+            Box::pin(async move {
+                let seq = writing.next_event();
+                writing.push(Record::Event {
+                    at: seq,
+                    event,
+                    seq,
+                    turn: Some(PARTS_TURN.to_owned()),
+                })?;
+                writing.commit(Point::Progress).await.map(drop)
+            })
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn read_back(rows: &[(u64, String)], sealed: &Sealed) -> Result<Vec<String>, String> {
+    let response = &sealed.response;
+    let mut texts = vec![String::new(); response.blocks.len()];
+    let decoded = nanocode_turnlog::rows(rows)
+        .map_err(|error| format!("formats: response part rows do not decode: {error}"))?;
+    for row in decoded
+        .iter()
+        .filter(|row| (response.first..=response.last).contains(&row.seq))
+    {
+        let records = row
+            .records()
+            .map_err(|error| format!("formats: a response part row does not decode: {error}"))?;
+        for record in records {
+            let Record::Part {
+                attempt,
+                block,
+                kind,
+                text,
+                ..
+            } = record
+            else {
+                continue;
+            };
+            if attempt != response.attempt {
+                continue;
+            }
+            let Some(at) = response
+                .blocks
+                .iter()
+                .position(|known| (known.block, known.kind) == (block, kind))
+            else {
+                return Err(format!(
+                    "formats: response {attempt} holds a part of unsealed block {block} {kind:?}"
+                ));
+            };
+            texts[at].push_str(&text);
+        }
+    }
+    Ok(texts)
+}
+
+async fn responded(rng: &mut Rng, stats: &mut FormatsStats, released: bool) -> Result<(), String> {
+    let failed = |error: StoreError| format!("formats: a response part write: {error}");
+    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
+    let ratio = if rng.chance(RESPONDED_PPM) {
+        1
+    } else {
+        SNAPSHOT_RATIO_NEVER
+    };
+    let log = nanocode_turnlog::sim::open(Arc::clone(&host), PARTS_THREAD)
+        .await
+        .map_err(failed)?
+        .snapshot_ratio(ratio);
+    admitted(&log).await.map_err(failed)?;
+    if !released {
+        let refused = parts(
+            &log,
+            "unreleased",
+            (0, PartKind::Text),
+            vec![part_text(rng)],
+        )
+        .await;
+        if !matches!(refused, Err(StoreError::NotCommitted(_))) {
+            return Err(format!(
+                "formats: an unreleased build writes a response part: {refused:?}"
+            ));
+        }
+        stats.refusals += 1;
+        return Ok(());
+    }
+    let before = parts(
+        &log,
+        "unsealed",
+        (0, PartKind::Thinking),
+        vec![part_text(rng), part_text(rng)],
+    )
+    .await
+    .map_err(failed)?;
+    let sealed = sealed(rng, &log, ("sealed", before))
+        .await
+        .map_err(failed)?;
+    events(rng, &log).await.map_err(failed)?;
+    let live = log.read(|fold| fold.responses(PARTS_TURN).to_vec()).await;
+    if live != [sealed.response.clone()] {
+        return Err(format!(
+            "formats: the writer indexes responses {live:?}, not {:?}",
+            sealed.response
+        ));
+    }
+    drop(log);
+    let reopened = nanocode_turnlog::sim::open(Arc::clone(&host), PARTS_THREAD)
+        .await
+        .map_err(failed)?;
+    let index = reopened
+        .read(|fold| fold.responses(PARTS_TURN).to_vec())
+        .await;
+    if index != [sealed.response.clone()] {
+        return Err(format!(
+            "formats: a reopened log indexes responses {index:?}, not the one sealed response {:?}",
+            sealed.response
+        ));
+    }
+    let rows = host
+        .scan(PARTS_THREAD, 0, SCAN_END)
+        .await
+        .map_err(|error| format!("formats: the response log does not scan: {error}"))?;
+    let read = read_back(&rows, &sealed)?;
+    if read != sealed.texts {
+        return Err(format!(
+            "formats: sealed rows {}..={} read back {:?} bytes, not {:?}, from rows {:?}",
+            sealed.response.first,
+            sealed.response.last,
+            read.iter().map(String::len).collect::<Vec<_>>(),
+            sealed.texts.iter().map(String::len).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|(seq, body)| (*seq, body.chars().next()))
+                .collect::<Vec<_>>()
+        ));
+    }
+    stats.written_rows += rows.len() as u64;
+    Ok(())
+}
+
+async fn forged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
+    let failed = |error: StoreError| format!("formats: a forged response write: {error}");
+    let host: Arc<dyn LogHost> = Arc::new(MemoryLog::new());
+    let log = nanocode_turnlog::sim::open(Arc::clone(&host), PARTS_THREAD)
+        .await
+        .map_err(failed)?;
+    admitted(&log).await.map_err(failed)?;
+    let batch = (0..rng.range(PART_COUNTS.start, PART_COUNTS.end))
+        .map(|_| part_text(rng))
+        .collect::<Vec<_>>();
+    let whole = batch.concat();
+    let parts_count = u32::try_from(batch.len()).expect("a part count fits");
+    let row = parts(&log, "forged", (0, PartKind::Text), batch)
+        .await
+        .map_err(failed)?;
+    let (bytes, parts_count) = if rng.chance(RESPONDED_PPM) {
+        (whole.len() as u64 + 1, parts_count)
+    } else {
+        (whole.len() as u64, parts_count + 1)
+    };
+    let record = Record::Responded {
+        attempt: "forged".to_owned(),
+        blocks: vec![PartBlock {
+            block: 0,
+            bytes,
+            digest: blake3(whole.as_bytes()).to_hex().as_str().to_owned(),
+            kind: PartKind::Text,
+            parts: parts_count,
+        }],
+        first: row,
+        last: row,
+        turn: PARTS_TURN.to_owned(),
+    };
+    let sealed = log
+        .write(move |writing| {
+            Box::pin(async move {
+                writing.push(record)?;
+                writing.commit(Point::Progress).await.map(drop)
+            })
+        })
+        .await;
+    if sealed.is_ok() {
+        return Err(format!(
+            "formats: a seal of {bytes} bytes in {parts_count} parts was accepted over {} bytes it streamed",
+            whole.len()
+        ));
+    }
+    stats.refusals += 1;
+    Ok(())
+}
+
+async fn response_parts(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
+    let released = rng.chance(RESPONDED_PPM);
+    log_sim::release_response_parts(released);
+    let mut checked = responded(rng, stats, released).await;
+    if released && checked.is_ok() {
+        checked = forged(rng, stats).await;
+    }
+    log_sim::release_response_parts(false);
+    checked
 }

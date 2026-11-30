@@ -76,6 +76,9 @@ pub enum Mutation {
     HostUntyped,
     UnwrittenLayoutAccepted,
     BlobsUnpaged,
+    RespondedUnsnapshotted,
+    SealUnverified,
+    PartsSnapshotted,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -87,6 +90,7 @@ thread_local! {
     static PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEXING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BLOBBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static KEPT_PLAIN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -272,6 +276,15 @@ pub fn release_paged_blobs(released: bool) {
     );
 }
 
+pub fn release_response_parts(released: bool) {
+    RESPONDING.set(released);
+    assert_eq!(
+        RESPONDING.get(),
+        released,
+        "a seed's thread holds the response parts it released"
+    );
+}
+
 pub(crate) fn released(layout: crate::Layout) -> bool {
     assert!(
         crate::Layout::ALL.contains(&layout),
@@ -284,6 +297,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::PagedRoot => PAGING.get(),
         crate::Layout::FinishedIndex => INDEXING.get(),
         crate::Layout::PagedBlobs => BLOBBING.get(),
+        crate::Layout::ResponseParts => RESPONDING.get(),
     }
 }
 

@@ -4511,6 +4511,10 @@ impl Writing {
     }
 
     pub fn push(&mut self, record: Record) -> Result<(), StoreError> {
+        if matches!(record, Record::Part { .. } | Record::Responded { .. }) {
+            crate::Formats::writing(crate::Layout::ResponseParts)
+                .map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+        }
         let writer = &mut self.writer;
         if let Record::Checkpoint { state, .. } = &record
             && !self.whole
@@ -5036,7 +5040,12 @@ impl Writing {
             .tail_min
             .is_some_and(|min| writer.tail + body.len() < min);
         let tail = writer.tail + body.len();
-        let trial = due || bound || (!held && tail >= writer.check);
+        let parted = !crate::sim::mutated(crate::sim::Mutation::PartsSnapshotted)
+            && writer
+                .buffer
+                .iter()
+                .any(|record| matches!(record, Record::Part { .. }));
+        let trial = !parted && (due || bound || (!held && tail >= writer.check));
         let estimate = match writer.measured {
             Some(measured) if trial && !due && !bound => {
                 Some(writer.estimate(measured, keep, keep_fact)?)

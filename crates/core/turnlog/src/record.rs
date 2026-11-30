@@ -12,6 +12,24 @@ pub enum Outcome {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartKind {
+    Input,
+    Signature,
+    Text,
+    Thinking,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PartBlock {
+    pub block: u32,
+    pub bytes: u64,
+    pub digest: String,
+    pub kind: PartKind,
+    pub parts: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -178,6 +196,14 @@ pub enum Record {
         row: u64,
         rows: u64,
     },
+    Part {
+        attempt: String,
+        block: u32,
+        kind: PartKind,
+        seq: u32,
+        text: String,
+        turn: String,
+    },
     Patched {
         base: u64,
         edits: Box<RawValue>,
@@ -190,6 +216,13 @@ pub enum Record {
         attempt: u64,
         turn: String,
         unknown: Vec<String>,
+    },
+    Responded {
+        attempt: String,
+        blocks: Vec<PartBlock>,
+        first: u64,
+        last: u64,
+        turn: String,
     },
     Result {
         call_id: String,

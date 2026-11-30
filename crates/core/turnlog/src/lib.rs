@@ -27,7 +27,7 @@ pub use file::{FileLog, FileOptions};
 pub use fold::{
     BLOB_PAGE_PREFIX, BLOB_PAGE_ROWS, CachedAt, CachedFold, Checkpoint, Event, FLOOR_KEY,
     FOLD_SNAPSHOT_KEY, Floor, Fold, OpenCall, Phase, Pinned, RETIRED_KEY, RETIRED_PAGE_PREFIX,
-    RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Retired, Retry, SEGMENT_PAGE_PREFIX,
+    RETIRED_PAGES_KEY, RETIRED_RUN_KEY, Recovered, Response, Retired, Retry, SEGMENT_PAGE_PREFIX,
     SEGMENT_PAGES_KEY, Segment, Turn, cache_key, input_digest, internal_host, tag,
 };
 pub use formats::{Encoder, Format, FormatError, Formats, Release, Stamp};
@@ -42,7 +42,7 @@ pub use layouts::{
     child_scope_keyed,
 };
 pub use patch::{apply as apply_patch, diff as diff_patch};
-pub use record::{Outcome, Record, Status, decode, encode};
+pub use record::{Outcome, PartBlock, PartKind, Record, Status, decode, encode};
 pub use stamps::{Landed, Stamps, tagged_row};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
