@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use nanocode_platform::MaybeSend;
 
@@ -566,8 +574,36 @@ pub trait StoreHandles: Send + Sync {
     fn handle(&self) -> Box<dyn StateStore>;
 }
 
+#[derive(Default)]
+pub struct Loading {
+    loads: Option<Arc<AtomicU32>>,
+}
+
+impl Loading {
+    #[must_use]
+    pub fn counted(loads: &Arc<AtomicU32>) -> Self {
+        loads.fetch_add(1, Ordering::AcqRel);
+        Self {
+            loads: Some(Arc::clone(loads)),
+        }
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        if let Some(loads) = &self.loads {
+            let before = loads.fetch_sub(1, Ordering::AcqRel);
+            assert!(before > 0, "a load ends only after it began");
+        }
+    }
+}
+
 pub trait MemoryBudgeted: Send + Sync {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget);
+
+    fn loading(&self, _state_id: &str) -> Loading {
+        Loading::default()
+    }
 
     fn loaded<'a>(&'a self, _state_id: &'a str) -> StoreFuture<'a, ()> {
         Box::pin(std::future::ready(()))

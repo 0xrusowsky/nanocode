@@ -1131,7 +1131,9 @@ mod store {
         }
 
         pub async fn load(&self, id: &str) -> Result<StoredSession> {
+            let began = self.store.loading(id);
             let loaded = loading::load(self, id).await;
+            drop(began);
             self.store.loaded(id).await;
             loaded
         }
@@ -1145,13 +1147,17 @@ mod store {
         }
 
         pub async fn load_resumable(&self, id: &str) -> Result<ResumableSession> {
+            let began = self.store.loading(id);
             let loaded = loading::load_resumable(self, id, false).await;
+            drop(began);
             self.store.loaded(id).await;
             loaded
         }
 
         pub async fn load_resumable_deferred(&self, id: &str) -> Result<ResumableSession> {
+            let began = self.store.loading(id);
             let loaded = loading::load_resumable(self, id, true).await;
+            drop(began);
             self.store.loaded(id).await;
             loaded
         }

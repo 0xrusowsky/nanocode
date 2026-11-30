@@ -51,7 +51,7 @@ pub use nanocode_durability_core::{
     BlobKey, BlobStore, BlobUrl, BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation,
     Committed, ConcurrentIndex, EncodedPayload, Error, EventCursor, EventHit, EventHits,
     EventOrder, EventPage, EventQuery, EventRange, Examined, FactLog, FactLogs, IndexedState,
-    KeyValue, KeyValueStore, KnownSummary, ListedState, ListedSummary, MemoryBudgeted, Migrated,
+    KeyValue, KeyValueStore, KnownSummary, ListedState, ListedSummary, Loading, MemoryBudgeted, Migrated,
     Migration, MissingColumn, OwnedCommit, OwnedState, OwnerId, OwnerToken, PageCodec, PayloadPart,
     Result, RowStore, Settle, SharedBlobStore, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement,
     SqlStore, StagedStore, StagedWrites, StateCommit, StateCursor, StatePage, StateQuery,

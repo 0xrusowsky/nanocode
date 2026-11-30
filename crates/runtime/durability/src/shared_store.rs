@@ -272,6 +272,14 @@ impl SharedStore {
         })
     }
 
+    pub(crate) fn loading(&self, state_id: &str) -> crate::Loading {
+        self.budgeted
+            .as_ref()
+            .map_or_else(crate::Loading::default, |budgeted| {
+                budgeted.loading(state_id)
+            })
+    }
+
     pub(crate) async fn loaded(&self, state_id: &str) {
         if let Some(budgeted) = &self.budgeted {
             budgeted.loaded(state_id).await;

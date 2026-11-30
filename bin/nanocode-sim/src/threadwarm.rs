@@ -5,7 +5,7 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -470,6 +470,11 @@ pub struct Reopen {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fetched {
     pub kept: u64,
+    pub idle_rows: usize,
+    pub idle_bytes: usize,
+    pub loaded_heap: usize,
+    pub idle_heap: usize,
+    pub writers: usize,
     pub fetches: u64,
     pub calls: u64,
     pub decodes: u64,
@@ -482,7 +487,26 @@ pub struct Fetched {
 
 const IDLE_WRITERS: usize = 3;
 
-async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
+static WRITERS: AtomicUsize = AtomicUsize::new(IDLE_WRITERS);
+
+async fn idle_jobs(
+    log: &Arc<OneLog>,
+    sessions: &nanocode::durability::SessionStore,
+    rng: &mut Rng,
+    at: u64,
+) -> Result<(), String> {
+    let request = submitted(log, rng, at).await?;
+    finished(log, &*log.sink(), rng, &request, at).await?;
+    sessions
+        .turns(memory::SESSION)
+        .await
+        .map_err(|error| format!("the session's turns do not read: {error}"))?;
+    Ok(())
+}
+
+async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetched, String> {
+    let writers = WRITERS.load(Ordering::Relaxed);
+    let live = memory::Heap::count().live;
     let log = opened(host, shape).await?;
     let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
     let (fetches, calls) = (
@@ -499,23 +523,39 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
     let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let read = host.meter.cost().since(before, 0);
     let (decodes, decoded) = nanocode_turnlog::sim::linked_decodes();
+    let mut kept = nanocode::turnlog::thread_scope_sim::kept_plain_bytes(&log);
+    let mut loaded_heap = memory::Heap::count().live.saturating_sub(live);
+    idle_jobs(&log, &sessions, rng, shape.turns + 1).await?;
     let mut idle = vec![(log, sessions)];
-    while idle.len() < IDLE_WRITERS {
+    while idle.len() < writers {
         let log = opened(host, shape).await?;
         let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
+        let before = memory::Heap::count().live;
         sessions
             .load(memory::SESSION)
             .await
             .map_err(|error| format!("the session does not load: {error}"))?;
+        kept += nanocode::turnlog::thread_scope_sim::kept_plain_bytes(&log);
+        loaded_heap += memory::Heap::count().live.saturating_sub(before);
+        let at = shape.turns + 1 + u64::try_from(idle.len()).expect("a writer count fits");
+        idle_jobs(&log, &sessions, rng, at).await?;
         idle.push((log, sessions));
     }
-    let kept = idle
-        .iter()
-        .map(|(log, _)| nanocode::turnlog::thread_scope_sim::kept_plain_bytes(log))
-        .sum();
+    let (mut idle_rows, mut idle_bytes) = (0, 0);
+    for (log, _) in &idle {
+        let (rows, bytes) = nanocode::turnlog::thread_scope_sim::kept_rows(log).await;
+        idle_rows += rows;
+        idle_bytes += bytes;
+    }
+    let idle_heap = memory::Heap::count().live.saturating_sub(live);
     drop(idle);
     Ok(Fetched {
         kept,
+        idle_rows,
+        idle_bytes,
+        loaded_heap,
+        idle_heap,
+        writers,
         fetches: nanocode_turnlog::sim::fetches() - fetches,
         calls: host.meter.range_calls.load(Ordering::Relaxed) - calls,
         decodes,
@@ -1016,6 +1056,13 @@ fn agent_fetched(rng: &mut Rng, world: &World, shape: Shape) {
                 reopen.load.kept, wide.turns
             ),
         ),
+        Ok((reopen, _)) if reopen.load.idle_rows > 0 => flag(
+            &world.wrong,
+            format!(
+                "warm: {IDLE_WRITERS} idle writers keep {} decoded rows ({} bytes) after a finish that retains {RETAIN_FINISHED} turns and a read of the session's turns outside a load after {} turns, none",
+                reopen.load.idle_rows, reopen.load.idle_bytes, wide.turns
+            ),
+        ),
         Ok((reopen, _)) if reopen.load.decodes > reopen.load.decoded => flag(
             &world.wrong,
             format!(
@@ -1100,11 +1147,6 @@ async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, 
         .map_err(|error| format!("the log does not flush: {error}"))?;
     drop(store);
     drop(agent.log);
-    let load = if loaded {
-        session_load(&host, shape).await?
-    } else {
-        Fetched::default()
-    };
     let before = host.meter.cost();
     let log = opened(&host, shape).await?;
     let open = host
@@ -1127,10 +1169,10 @@ async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, 
     let before = host.meter.cost();
     let live = memory::Heap::reset_peak();
     let pages = nanocode_durability::sim::hydrated_receipt_pages();
-    let loaded = nanocode::claude::sim::conversation_loaded();
+    let conversed = nanocode::claude::sim::conversation_loaded();
     let scanned = nanocode_turnlog::sim::segment_rows_past_ends();
     agent_turn(&agent, &model, &mut rng, shape.turns).await?;
-    let conversation = Loaded::since(loaded);
+    let conversation = Loaded::since(conversed);
     let heap = memory::Heap::count().peak.saturating_sub(live) as u64;
     let receipts = nanocode_durability::sim::hydrated_receipt_pages() - pages;
     let past_ends = nanocode_turnlog::sim::segment_rows_past_ends() - scanned;
@@ -1140,9 +1182,24 @@ async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, 
         .since(before, agent.log.read(Fold::resident_bytes).await);
     memory::close(agent.agent).await;
     drop(agent.runtime.shutdown().await);
+    let root = root_bytes(&host).await?;
+    let row_bytes = row_bytes_max(&host).await?;
+    drop(agent.sink);
+    let mut store = agent.log.store();
+    store
+        .flush()
+        .await
+        .map_err(|error| format!("the log does not flush: {error}"))?;
+    drop(store);
+    drop(agent.log);
+    let load = if loaded {
+        session_load(&host, shape, &mut rng).await?
+    } else {
+        Fetched::default()
+    };
     let reopen = Reopen {
         records_reread: 0,
-        root: root_bytes(&host).await?,
+        root,
         open,
         restore,
         read_all: restore.resident,
@@ -1153,7 +1210,7 @@ async fn agent_reopen(seed: u64, shape: Shape, loaded: bool) -> Result<(Reopen, 
         past_ends,
         load,
     };
-    Ok((reopen, row_bytes_max(&host).await?))
+    Ok((reopen, row_bytes))
 }
 
 async fn stored_reopen(
@@ -1261,6 +1318,13 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     nanocode_turnlog::sim::release_segment_ends(released);
     nanocode_turnlog::sim::release_paged_root(released);
     let loaded = args.iter().any(|arg| arg == "--load");
+    if let Some(writers) = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--writers="))
+        .and_then(|writers| writers.parse::<usize>().ok())
+    {
+        WRITERS.store(writers, Ordering::Relaxed);
+    }
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
         match report(1, mode, turns, loaded) {
             Ok(Reopen {
@@ -1277,13 +1341,19 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
             }) => {
                 if loaded {
                     println!(
-                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={}",
+                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={} writers={} kept_after_load={} idle_rows={} idle_bytes={} loaded_heap_per_writer={} idle_heap_per_writer={}",
                         load.micros as f64 / 1000.0,
                         load.statements,
                         load.rows,
                         load.bytes,
                         load.decodes,
-                        load.calls
+                        load.calls,
+                        load.writers,
+                        load.kept,
+                        load.idle_rows,
+                        load.idle_bytes,
+                        load.loaded_heap / load.writers,
+                        load.idle_heap / load.writers
                     );
                 }
                 println!(

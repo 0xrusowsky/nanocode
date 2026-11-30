@@ -99,7 +99,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 15] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 16] = [
     (
         "snapshot_resets_recovery",
         TurnLogMutation::SnapshotResetsRecovery,
@@ -130,6 +130,7 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 15] = [
         "plains_kept_after_load",
         TurnLogMutation::PlainsKeptAfterLoad,
     ),
+    ("decoded_kept_idle", TurnLogMutation::DecodedKeptIdle),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [

@@ -867,6 +867,15 @@ impl Chains {
         self.release();
         self.plains.budget = budget;
     }
+
+    fn idled(&mut self) {
+        self.held.clear();
+        self.plains.clear();
+    }
+
+    fn kept(&self) -> (usize, usize) {
+        (self.held.len() + self.plains.rows.len(), self.plains.bytes)
+    }
 }
 
 const SECTIONS_PER_CALL: usize = 64;
@@ -2676,8 +2685,10 @@ impl Follower {
         let finished = Arc::new(AtomicU64::new(0));
         let kept_plain_bytes = Arc::clone(&writer.chains.plains.counted);
         let host = crate::bound::counted(&raw, within, &finished);
+        let loads = Arc::new(AtomicU32::new(0));
         let writing = Writing {
             deferred: false,
+            loads: Arc::clone(&loads),
             grouped: false,
             host,
             limit: None,
@@ -2703,6 +2714,7 @@ impl Follower {
             fenced,
             kept_plain_bytes,
             letters,
+            loads,
             memory_budget: nanocode_sync::Atom::new(None),
             reads_released: AtomicU64::new(0),
             queued,
@@ -2982,6 +2994,7 @@ pub struct TurnLog {
     fenced: Arc<AtomicBool>,
     kept_plain_bytes: Arc<AtomicU64>,
     letters: mpsc::UnboundedSender<Job>,
+    loads: Arc<AtomicU32>,
     memory_budget: nanocode_sync::Atom<Option<Budget>>,
     reads_released: AtomicU64,
     queued: Arc<AtomicU32>,
@@ -2998,6 +3011,7 @@ pub struct TurnLog {
 
 pub struct Writing {
     deferred: bool,
+    loads: Arc<AtomicU32>,
     grouped: bool,
     host: Arc<dyn LogHost>,
     limit: Option<usize>,
@@ -3202,15 +3216,29 @@ impl TurnLog {
         }
         self.reads_released.fetch_add(1, Ordering::AcqRel);
         let posted = self.post(Kind::Read, true, |writing| {
-            writing.writer.chains.release();
+            if writing.loads.load(Ordering::Acquire) == 0 {
+                writing.writer.chains.release();
+            }
             Box::pin(std::future::ready(()))
         });
         answered(self.served(posted.replied).await);
     }
 
     #[must_use]
+    pub fn loading(&self) -> nanocode_durability_core::Loading {
+        nanocode_durability_core::Loading::counted(&self.loads)
+    }
+
+    #[must_use]
     pub fn reads_released(&self) -> u64 {
         self.reads_released.load(Ordering::Acquire)
+    }
+
+    pub async fn kept_rows(&self) -> (usize, usize) {
+        let posted = self.post(Kind::Read, true, |writing| {
+            Box::pin(std::future::ready(writing.writer.chains.kept()))
+        });
+        answered(self.served(posted.replied).await)
     }
 
     #[must_use]
@@ -3326,6 +3354,7 @@ impl TurnLog {
                 if reply.is_closed() && !crate::sim::mutated(crate::sim::Mutation::QueueRunsDropped)
                 {
                     writing.done().await;
+                    writing.idled();
                     return;
                 }
                 let taken = queued.map(|queued| (queued, nanocode_platform::now()));
@@ -3369,6 +3398,7 @@ impl TurnLog {
                     }
                 }
                 writing.done().await;
+                writing.idled();
             })
         });
         assert!(
@@ -4709,6 +4739,14 @@ impl Writing {
                 "an open group closes before it takes a job past it"
             );
             owing.closes -= 1;
+        }
+    }
+
+    fn idled(&mut self) {
+        if self.loads.load(Ordering::Acquire) == 0
+            && !crate::sim::mutated(crate::sim::Mutation::DecodedKeptIdle)
+        {
+            self.writer.chains.idled();
         }
     }
 

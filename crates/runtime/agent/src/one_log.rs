@@ -820,6 +820,10 @@ impl OneLog {
         self.log.kept_plain_bytes()
     }
 
+    pub(crate) async fn kept_rows(&self) -> (usize, usize) {
+        self.log.kept_rows().await
+    }
+
     pub(crate) fn reads_released(&self) -> u64 {
         self.log.reads_released()
     }
@@ -2549,6 +2553,11 @@ impl crate::durability::MemoryBudgeted for OneLog {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget) {
         self.budget_children(&budget);
         self.log.set_memory_budget(budget);
+    }
+
+    fn loading(&self, state_id: &str) -> crate::durability::Loading {
+        self.loaded_log(state_id)
+            .map_or_else(crate::durability::Loading::default, |log| log.log.loading())
     }
 
     fn loaded<'a>(&'a self, state_id: &'a str) -> crate::durability::StoreFuture<'a, ()> {

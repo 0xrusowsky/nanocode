@@ -71,6 +71,7 @@ pub enum Mutation {
     RangesTextOrder,
     PlainsUnkept,
     PlainsKeptAfterLoad,
+    DecodedKeptIdle,
     OptInIgnored,
     CheckpointPlainInsert,
     HostUntyped,
