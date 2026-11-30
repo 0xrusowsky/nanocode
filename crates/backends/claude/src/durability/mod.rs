@@ -1728,6 +1728,16 @@ impl ClaudeExecution {
         step_id: &str,
         step: &StepState,
     ) -> AgentResult<Option<Box<RawValue>>> {
+        let resolved;
+        let wire = if wire.planned() {
+            resolved = wire
+                .resolved()
+                .await
+                .map_err(crate::agent::provider_error)?;
+            &resolved
+        } else {
+            wire
+        };
         for earlier in [
             PreparedWire::stream_durable_input,
             PreparedWire::body_durable_input,

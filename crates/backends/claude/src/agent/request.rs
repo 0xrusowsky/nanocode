@@ -298,6 +298,25 @@ pub(super) fn request_response<'a>(
                 .prepare_cached_wire(&request, inlined, true, Some(&state.wire_cache))
                 .map_err(provider_error)?;
         }
+        if crate::sim::request_bodies_verified() {
+            let assembled = client
+                .prepare_wire(&request, inlined.as_deref().unwrap_or(&sent), true)
+                .map_err(provider_error)?;
+            let written = wire.resolved().await.map_err(provider_error)?;
+            assert_eq!(
+                written.body(),
+                assembled.body(),
+                "a planned request body writes the assembled bytes"
+            );
+            assert_eq!(
+                written.durable_input().map_err(provider_error)?.get(),
+                assembled.durable_input().map_err(provider_error)?.get(),
+                "a planned request body records the assembled input"
+            );
+        }
+        if crate::sim::mutated(crate::sim::Mutation::BufferRequestBody) {
+            wire = wire.resolved().await.map_err(provider_error)?;
+        }
         let request = Arc::new(request);
         let sent = Arc::new(sent);
         let outgoing = inlined.as_deref().unwrap_or(&sent);

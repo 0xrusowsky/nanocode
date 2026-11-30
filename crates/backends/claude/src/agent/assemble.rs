@@ -534,7 +534,13 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         omit_media_on_empty_cut: builder.omit_media_on_empty_cut,
         refusal_fallback_scope: builder.refusal_fallback_scope,
         steer_preempts_model: builder.steer_preempts_model,
-        wire_cache: crate::WireCache::default(),
+        wire_cache: {
+            let cache = crate::WireCache::default();
+            if builder.plan_request_bodies {
+                cache.plan_bodies(None);
+            }
+            cache
+        },
         context_window_tokens: builder.context_window_tokens,
         auto_compact_window_tokens: builder.auto_compact_window_tokens,
         auto_compact_token_limit: Atom::default(),

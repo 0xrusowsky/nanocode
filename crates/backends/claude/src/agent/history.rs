@@ -1,6 +1,6 @@
 use crate::{
-    ClaudeError, ContentBlock, Encoded, Message, MessageLayout, MessageView, OutputConfig, Role,
-    ToolResultContent, WireMessage,
+    ClaudeError, ContentBlock, Encoded, Message, MessageDigests, MessageLayout, MessageView,
+    OutputConfig, PlannedMessage, Role, Splice, ToolResultContent, WireMessage,
 };
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::SwapOption;
@@ -60,9 +60,61 @@ impl Content {
     }
 }
 
+struct ClearedForm {
+    owner: Arc<str>,
+    record: EncodedPayload,
+    splices: Arc<[Splice]>,
+    digests: MessageDigests,
+}
+
+const CLEARED_JSON: &str = "\"[Old tool result content cleared]\"";
+
+#[derive(Deserialize)]
+struct Blocks<'a> {
+    #[serde(borrow)]
+    content: Vec<&'a serde_json::value::RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ResultBlock<'a> {
+    #[serde(borrow)]
+    content: &'a serde_json::value::RawValue,
+}
+
+fn result_splices(json: &str, results: &[(usize, u64)]) -> Option<Arc<[Splice]>> {
+    assert_eq!(
+        serde_json::to_string(super::clearing::CLEARED)
+            .ok()
+            .as_deref(),
+        Some(CLEARED_JSON),
+        "a cleared result's JSON is its marker text"
+    );
+    let blocks = serde_json::from_str::<Blocks<'_>>(json).ok()?;
+    let origin = json.as_ptr().addr();
+    let mut splices = Vec::with_capacity(results.len());
+    for &(block, _) in results {
+        let raw = blocks.content.get(block)?;
+        let content = serde_json::from_str::<ResultBlock<'_>>(raw.get())
+            .ok()?
+            .content
+            .get();
+        let start = content.as_ptr().addr().checked_sub(origin)?;
+        let end = start + content.len();
+        assert!(end <= json.len(), "a tool result lies inside its message");
+        splices.push(Splice {
+            start: u32::try_from(start).ok()?,
+            end: u32::try_from(end).ok()?,
+            with: CLEARED_JSON,
+        });
+    }
+    splices.sort_by_key(|splice| splice.start);
+    Some(splices.into())
+}
+
 struct Entry {
     typed: SwapOption<Message>,
     content: SwapOption<Content>,
+    cleared: SwapOption<ClearedForm>,
     results: OnceLock<Box<[(usize, u64)]>>,
     images: AtomicU32,
     role: Role,
@@ -75,6 +127,7 @@ impl Entry {
         Self {
             typed: SwapOption::new(typed),
             content: SwapOption::new(record.map(|record| Arc::new(Content::Full(record)))),
+            cleared: SwapOption::empty(),
             results: OnceLock::new(),
             images: AtomicU32::new(IMAGES_UNKNOWN),
             role: message.role,
@@ -144,8 +197,10 @@ impl Entry {
             original: Arc::from(record.key()),
             cleared: EncodedPayload::from_json(json.into()),
         };
-        self.content.compare_and_swap(&content, Some(Arc::new(paged)));
+        self.content
+            .compare_and_swap(&content, Some(Arc::new(paged)));
         self.typed.store(None);
+        self.cleared.store(None);
     }
 }
 
@@ -328,7 +383,9 @@ impl HistoryMessage {
             .results
             .ok_or("a paged message lists its cleared results")?;
         if !EncodedPayload::is_key(&original) {
-            return Err(format!("a paged message names {original:?}, which is not a record key"));
+            return Err(format!(
+                "a paged message names {original:?}, which is not a record key"
+            ));
         }
         let json = serde_json::to_string(&message).map_err(|error| error.to_string())?;
         let entry = Entry::new(&message, None, None);
@@ -346,6 +403,30 @@ impl HistoryMessage {
 
     pub(super) fn cleared(&self) -> Self {
         Self(Arc::clone(&self.0), self.1 | CLEARED_WIRE)
+    }
+
+    fn cleared_form(&self) -> Option<Arc<ClearedForm>> {
+        if !self.is_cleared() {
+            return None;
+        }
+        if let Some(form) = self.0.cleared.load_full() {
+            return Some(form);
+        }
+        let content = self.0.content()?;
+        let Content::Full(record) = &*content else {
+            return None;
+        };
+        let owner = record.shared_json().ok()?;
+        let splices = result_splices(&owner, self.0.results.get()?)?;
+        let written = crate::spliced(&owner, &splices);
+        let form = Arc::new(ClearedForm {
+            digests: MessageDigests::of(&written),
+            record: record.clone(),
+            owner,
+            splices,
+        });
+        self.0.cleared.store(Some(Arc::clone(&form)));
+        Some(form)
     }
 
     pub(super) fn mark_wire_cleared(&self) {
@@ -425,10 +506,10 @@ impl HistoryMessage {
             None => {}
         }
         let record = EncodedPayload::from_json(serde_json::to_string(&*self.0.typed())?.into());
-        let previous = self.0.content.compare_and_swap(
-            &held,
-            Some(Arc::new(Content::Full(record.clone()))),
-        );
+        let previous = self
+            .0
+            .content
+            .compare_and_swap(&held, Some(Arc::new(Content::Full(record.clone()))));
         match previous.as_deref() {
             None => Ok(record),
             Some(_) => self.record(),
@@ -451,7 +532,9 @@ impl HistoryMessage {
             return Ok(read(&serde_json::to_string(&*self.typed())?));
         }
         let content = self.json()?;
-        Ok(read(content.json().expect("a message's bytes are resolved")))
+        Ok(read(
+            content.json().expect("a message's bytes are resolved"),
+        ))
     }
 
     pub(super) fn committed(&self) {
@@ -566,6 +649,27 @@ impl WireMessage for HistoryMessage {
         <Message as WireMessage>::layout(&self.typed())
     }
 
+    fn digests(
+        &self,
+        encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
+    ) -> Result<MessageDigests, ClaudeError> {
+        if let Some(form) = self.cleared_form() {
+            return Ok(form.digests);
+        }
+        Ok(MessageDigests::of(&self.encoded(false, encode)?))
+    }
+
+    fn planned(&self) -> Option<PlannedMessage> {
+        let form = self.cleared_form()?;
+        let original = u32::try_from(form.owner.len()).ok()?;
+        Some(PlannedMessage::held(
+            Arc::from(form.record.key()),
+            Arc::clone(&form.owner),
+            original,
+            Arc::clone(&form.splices),
+        ))
+    }
+
     fn encoded<'a>(
         &'a self,
         subscription: bool,
@@ -576,6 +680,9 @@ impl WireMessage for HistoryMessage {
             "a paged message reached the wire without its clearing"
         );
         if self.is_cleared() {
+            if let (false, Some(form)) = (subscription, self.cleared_form()) {
+                return Ok(Encoded::Owned(crate::spliced(&form.owner, &form.splices)));
+            }
             let typed = self.typed();
             return match subscription {
                 true => encode(&typed).map(Encoded::Owned),

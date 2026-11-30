@@ -4,7 +4,9 @@ use nanocode_sync::{Atom, Slot};
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 
-use crate::{ClaudeError, ClaudeToolSpec, MessageDigests, MessageLayout, WireMessage};
+use crate::{
+    ClaudeError, ClaudeToolSpec, MessageDigests, MessageLayout, RecordSource, WireMessage,
+};
 
 pub(crate) struct Encoded<T> {
     value: T,
@@ -128,6 +130,7 @@ pub struct WireCache {
     system: Atom<Option<Arc<Encoded<Arc<Value>>>>>,
     hashed: Slot<Hashed>,
     layouts: Slot<Layouts>,
+    planning: std::sync::OnceLock<Option<Arc<dyn RecordSource>>>,
 }
 
 impl std::fmt::Debug for WireCache {
@@ -137,6 +140,21 @@ impl std::fmt::Debug for WireCache {
 }
 
 impl WireCache {
+    #[doc(hidden)]
+    pub fn plan_bodies(&self, source: Option<Arc<dyn RecordSource>>) {
+        let set = self.planning.set(source).is_ok();
+        assert!(set, "a wire cache starts planning bodies once");
+        assert!(self.plans(), "a planning wire cache plans");
+    }
+
+    pub(crate) fn plans(&self) -> bool {
+        self.planning.get().is_some()
+    }
+
+    pub(crate) fn record_source(&self) -> Option<Arc<dyn RecordSource>> {
+        self.planning.get().cloned().flatten()
+    }
+
     pub fn layout<M: WireMessage>(&self, messages: &[M]) -> MessageLayout {
         let mut layouts = self.layouts.take().unwrap_or_default();
         let known = known(&layouts.ids, messages);

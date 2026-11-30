@@ -888,6 +888,7 @@ pub struct ClaudeBuilder {
     hedging: Option<Arc<nanocode_agent_core::hedge::Hedging>>,
     message_threads: bool,
     omit_custom_model_thinking: bool,
+    plan_request_bodies: bool,
     refusal_continuations: u32,
     output_continuations: u32,
     omit_media_on_empty_cut: bool,
@@ -998,6 +999,7 @@ impl ClaudeBuilder {
             hedging: None,
             message_threads: false,
             omit_custom_model_thinking: false,
+            plan_request_bodies: false,
             refusal_continuations: DEFAULT_REFUSAL_CONTINUATIONS,
             output_continuations: DEFAULT_OUTPUT_CONTINUATIONS,
             omit_media_on_empty_cut: false,
@@ -1356,6 +1358,13 @@ impl ClaudeBuilder {
 
     pub const fn omit_custom_model_thinking(mut self, enabled: bool) -> Self {
         self.omit_custom_model_thinking = enabled;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn plan_request_bodies(mut self, enabled: bool) -> Self {
+        self.plan_request_bodies = enabled;
         self
     }
 

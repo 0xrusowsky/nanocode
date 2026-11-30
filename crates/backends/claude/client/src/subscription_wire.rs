@@ -149,8 +149,16 @@ pub struct SessionDigest {
     pub suffix: String,
 }
 pub(crate) fn hex_digest(input: &[u8]) -> String {
+    hex_sha256(std::iter::once(input))
+}
+
+pub(crate) fn hex_sha256<'a>(input: impl IntoIterator<Item = impl AsRef<[u8]> + 'a>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(input);
+    let mut engine = Sha256::new();
+    for piece in input {
+        engine.update(piece.as_ref());
+    }
+    let digest = engine.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         hex.push(char::from(HEX[usize::from(byte >> 4)]));

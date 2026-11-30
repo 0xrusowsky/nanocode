@@ -16,6 +16,8 @@ pub enum Mutation {
     FirstTurnRestoresHistory,
     HandEnvironmentIgnored,
     FirstTurnRehydratesConversation,
+    BufferRequestBody,
+    IndexHoldsPayload,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -43,6 +45,23 @@ pub fn release_formats(released: bool) {
 
 pub(crate) fn formats_released() -> bool {
     FORMATS_RELEASED.get()
+}
+
+std::thread_local! {
+    static REQUEST_BODIES_VERIFIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn verify_request_bodies(verified: bool) {
+    REQUEST_BODIES_VERIFIED.set(verified);
+    assert_eq!(
+        REQUEST_BODIES_VERIFIED.get(),
+        verified,
+        "a seed's thread holds whether it verifies request bodies"
+    );
+}
+
+pub(crate) fn request_bodies_verified() -> bool {
+    REQUEST_BODIES_VERIFIED.get()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

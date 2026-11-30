@@ -35,6 +35,7 @@ use transport::{HttpClient, HttpError, HttpResponse, layer::retry};
 pub mod subscription;
 pub mod thread;
 mod wire_cache;
+mod wire_plan;
 pub use auth::{
     ClaudeAccessToken, ClaudeAuthOrKey, ClaudeFall, ClaudeTokenSource, RefreshingClaudeAuth,
 };
@@ -48,6 +49,7 @@ pub use thread::{
     ThreadMode, ThreadParam, ThreadRecovery, ThreadTurn,
 };
 pub use wire_cache::WireCache;
+pub use wire_plan::{Hold, PlannedMessage, RecordBatch, RecordSource, Splice, spliced};
 
 pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 
@@ -1139,6 +1141,10 @@ pub trait WireMessage {
     ) -> Result<MessageDigests, ClaudeError> {
         Ok(MessageDigests::of(&self.encoded(false, encode)?))
     }
+
+    fn planned(&self) -> Option<PlannedMessage> {
+        None
+    }
 }
 
 #[doc(hidden)]
@@ -1206,6 +1212,10 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
         encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
     ) -> Result<MessageDigests, ClaudeError> {
         (**self).digests(encode)
+    }
+
+    fn planned(&self) -> Option<PlannedMessage> {
+        (**self).planned()
     }
 }
 
@@ -2487,7 +2497,7 @@ impl ClaudeClient {
         streaming: bool,
     ) -> Result<String, ClaudeError> {
         self.wire_body(request, &request.messages, streaming, None)
-            .map(|wire| Arc::unwrap_or_clone(wire.body))
+            .map(|wire| wire.body.whole().to_owned())
     }
 
     fn wire_body<M: WireMessage>(
@@ -2507,7 +2517,7 @@ impl ClaudeClient {
                 self.subscription_cache_tail,
             )?;
             Ok(WireBody {
-                body: Arc::new(body),
+                body: WireBytes::Whole(Arc::new(body)),
                 messages,
                 system: None,
                 tools: None,
@@ -2662,7 +2672,8 @@ impl ClaudeClient {
                 None,
                 &metadata,
             )?
-            .body,
+            .body
+            .shared(),
         );
         Ok(())
     }
@@ -3263,7 +3274,7 @@ pub struct AdmissionPermit(admission::Permit);
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct PreparedWire {
-    body: Arc<String>,
+    body: WireBytes,
     messages: std::ops::Range<usize>,
     system: Option<Encoding>,
     tools: Option<Encoding>,
@@ -3283,6 +3294,35 @@ pub struct PreparedWire {
     structured_outputs: bool,
 }
 
+#[derive(Clone, Debug)]
+enum WireBytes {
+    Whole(Arc<String>),
+    Plan(Arc<wire_plan::Plan>),
+}
+
+impl WireBytes {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole(body) => body.len(),
+            Self::Plan(plan) => plan.length(),
+        }
+    }
+
+    fn whole(&self) -> &str {
+        match self {
+            Self::Whole(body) => body,
+            Self::Plan(plan) => plan.whole(),
+        }
+    }
+
+    fn shared(&self) -> Arc<String> {
+        match self {
+            Self::Whole(body) => Arc::clone(body),
+            Self::Plan(plan) => plan.assembled(),
+        }
+    }
+}
+
 struct SharedBody(Arc<String>);
 
 impl AsRef<[u8]> for SharedBody {
@@ -3292,18 +3332,85 @@ impl AsRef<[u8]> for SharedBody {
 }
 
 impl PreparedWire {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn planned(&self) -> bool {
+        matches!(&self.body, WireBytes::Plan(plan) if !plan.resolved())
+    }
+
+    #[doc(hidden)]
+    pub async fn resolved(&self) -> Result<Self, ClaudeError> {
+        let WireBytes::Plan(plan) = &self.body else {
+            return Ok(self.clone());
+        };
+        let body = plan.collected().await?;
+        assert_eq!(
+            body.len(),
+            plan.length(),
+            "a resolved plan keeps its length"
+        );
+        Ok(Self {
+            body: WireBytes::Whole(Arc::new(body)),
+            ..self.clone()
+        })
+    }
+
     pub fn body(&self) -> &str {
-        &self.body
+        self.body.whole()
     }
 
     pub fn sent_body(&self) -> &str {
-        self.thread.as_deref().unwrap_or(&self.body)
+        self.thread
+            .as_deref()
+            .map_or_else(|| self.body.whole(), String::as_str)
     }
 
     #[must_use]
     pub fn request_body(&self) -> transport::layer::RequestBody {
-        let body = Arc::clone(self.thread.as_ref().unwrap_or(&self.body));
+        let body = match (&self.thread, &self.body) {
+            (Some(thread), _) => Arc::clone(thread),
+            (None, WireBytes::Whole(body)) => Arc::clone(body),
+            (None, WireBytes::Plan(plan)) => {
+                return transport::layer::RequestBody::shared(Arc::new(wire_plan::Source::from(
+                    Arc::clone(plan),
+                )));
+            }
+        };
         nanocode_bytes::Bytes::from_owner(SharedBody(body)).into()
+    }
+
+    fn pieces(&self) -> Box<dyn Iterator<Item = (&str, wire_plan::Kind)> + '_> {
+        let body = match &self.body {
+            WireBytes::Plan(plan) => return Box::new(plan.pieces()),
+            WireBytes::Whole(body) => body.as_str(),
+        };
+        let mut cuts = vec![(self.messages.clone(), wire_plan::Kind::Message)];
+        cuts.extend(
+            self.system
+                .iter()
+                .map(|span| (span.range.clone(), wire_plan::Kind::System)),
+        );
+        cuts.extend(
+            self.tools
+                .iter()
+                .map(|span| (span.range.clone(), wire_plan::Kind::Tools)),
+        );
+        cuts.sort_by_key(|(range, _)| range.start);
+        let mut pieces = Vec::with_capacity(cuts.len() * 2 + 1);
+        let mut from = 0;
+        for (range, kind) in cuts {
+            assert!(from <= range.start, "a body's spans do not overlap");
+            pieces.push((&body[from..range.start], wire_plan::Kind::Literal));
+            from = range.end;
+            pieces.push((&body[range], kind));
+        }
+        pieces.push((&body[from..], wire_plan::Kind::Literal));
+        assert_eq!(
+            pieces.iter().map(|(piece, _)| piece.len()).sum::<usize>(),
+            body.len(),
+            "a body's pieces cover it"
+        );
+        Box::new(pieces.into_iter())
     }
 
     pub fn durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
@@ -3332,34 +3439,50 @@ impl PreparedWire {
     }
 
     fn prefix_digest(&self) -> nanocode_digest::Hash {
-        let mut cuts = vec![(self.messages.clone(), None)];
-        cuts.extend(
-            [&self.system, &self.tools]
-                .into_iter()
-                .flatten()
-                .map(|span| (span.range.clone(), Some(span))),
-        );
-        cuts.sort_by_key(|(range, _)| range.start);
-        let bytes = self.body.as_bytes();
         let mut literal = nanocode_digest::Blake3::new();
         let mut parts = nanocode_digest::Blake3::new();
-        let (mut from, mut at) = (0, 0_u64);
-        for (range, span) in cuts {
-            literal.update(&bytes[from..range.start]);
-            at += (range.start - from) as u64;
-            if let Some(span) = span {
-                parts
-                    .update(&at.to_le_bytes())
-                    .update(span.digest(&self.body).as_bytes());
-            }
-            from = range.end;
+        let mut at = 0_u64;
+        for (piece, kind) in self.pieces() {
+            let span = match kind {
+                wire_plan::Kind::Literal => {
+                    literal.update(piece.as_bytes());
+                    at += piece.len() as u64;
+                    continue;
+                }
+                wire_plan::Kind::Message => continue,
+                wire_plan::Kind::System => self.system.as_ref(),
+                wire_plan::Kind::Tools => self.tools.as_ref(),
+            };
+            let digest = span
+                .and_then(|span| span.digest)
+                .unwrap_or_else(|| nanocode_digest::blake3(piece.as_bytes()));
+            parts.update(&at.to_le_bytes()).update(digest.as_bytes());
         }
-        literal.update(&bytes[from..]);
         let mut prefix = nanocode_digest::Blake3::new();
         prefix
             .update(literal.finalize().as_bytes())
             .update(parts.finalize().as_bytes());
         prefix.finalize()
+    }
+
+    fn resolved_pieces(&self) -> impl Iterator<Item = &str> {
+        assert!(
+            !self.planned(),
+            "a planned body resolves before reading its messages"
+        );
+        self.pieces().map(|(piece, _)| piece)
+    }
+
+    fn whole_blake3(&self) -> nanocode_digest::Hash {
+        assert!(
+            !self.planned(),
+            "a planned body resolves before hashing its messages"
+        );
+        let mut whole = nanocode_digest::Blake3::new();
+        for (piece, _) in self.pieces() {
+            whole.update(piece.as_bytes());
+        }
+        whole.finalize()
     }
 
     pub fn stream_durable_input(&self) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
@@ -3396,17 +3519,15 @@ impl PreparedWire {
             conversation: String,
             prefix: String,
         }
-        let (before, after) = (
-            &self.body[..self.messages.start],
-            &self.body[self.messages.end..],
-        );
         let mut prefix = nanocode_digest::Blake3::new();
-        prefix.update(before.as_bytes()).update(after.as_bytes());
+        for (piece, kind) in self.pieces() {
+            if kind != wire_plan::Kind::Message {
+                prefix.update(piece.as_bytes());
+            }
+        }
         Ok(serde_json::value::to_raw_value(&Digest {
             wire: self.wire_name(),
-            blake3: nanocode_digest::blake3(self.body.as_bytes())
-                .to_hex()
-                .to_string(),
+            blake3: self.whole_blake3().to_hex().to_string(),
             bytes: self.body.len(),
             conversation: self.stream_digests().0.to_hex().to_string(),
             prefix: prefix.finalize().to_hex().to_string(),
@@ -3422,9 +3543,7 @@ impl PreparedWire {
         }
         Ok(serde_json::value::to_raw_value(&Digest {
             wire: self.wire_name(),
-            blake3: nanocode_digest::blake3(self.body.as_bytes())
-                .to_hex()
-                .to_string(),
+            blake3: self.whole_blake3().to_hex().to_string(),
             bytes: self.body.len(),
         })?)
     }
@@ -3450,18 +3569,25 @@ impl PreparedWire {
         let mut hasher = nanocode_digest::Blake3::new();
         let mut markers = nanocode_digest::Blake3::new();
         let mut kept_bytes = 0_u64;
-        let mut rest = &self.body[self.messages.clone()];
-        while let Some((kept, after)) = cache_marker(rest) {
-            hasher.update(kept.as_bytes());
-            kept_bytes += kept.len() as u64;
-            let marker = &rest[kept.len()..rest.len() - after.len()];
-            markers
-                .update(&kept_bytes.to_le_bytes())
-                .update(&(marker.len() as u64).to_le_bytes())
-                .update(marker.as_bytes());
-            rest = after;
+        assert!(
+            !self.planned(),
+            "a planned body resolves before hashing its messages"
+        );
+        let pieces = self.pieces();
+        for (mut rest, _) in pieces.filter(|(_, kind)| *kind == wire_plan::Kind::Message) {
+            while let Some((kept, after)) = cache_marker(rest) {
+                hasher.update(kept.as_bytes());
+                kept_bytes += kept.len() as u64;
+                let marker = &rest[kept.len()..rest.len() - after.len()];
+                markers
+                    .update(&kept_bytes.to_le_bytes())
+                    .update(&(marker.len() as u64).to_le_bytes())
+                    .update(marker.as_bytes());
+                rest = after;
+            }
+            hasher.update(rest.as_bytes());
+            kept_bytes += rest.len() as u64;
         }
-        hasher.update(rest.as_bytes());
         (hasher.finalize(), markers.finalize())
     }
 
@@ -3474,7 +3600,7 @@ impl PreparedWire {
         }
         Ok(serde_json::value::to_raw_value(&Digest {
             wire: self.wire_name(),
-            sha256: subscription_wire::hex_digest(self.body.as_bytes()),
+            sha256: subscription_wire::hex_sha256(self.resolved_pieces()),
             bytes: self.body.len(),
         })?)
     }
@@ -3499,11 +3625,12 @@ impl PreparedWire {
                 subscription_wire_v1: &'a str,
             }
             return Ok(serde_json::value::to_raw_value(&Wire {
-                subscription_wire_v1: &self.body,
+                subscription_wire_v1: self.body.whole(),
             })?);
         }
         let request = self
             .body
+            .whole()
             .strip_suffix(",\"stream\":true}")
             .ok_or_else(|| ClaudeError::Protocol("unexpected Messages request body".into()))?;
         Ok(serde_json::value::RawValue::from_string(format!(
@@ -3513,7 +3640,7 @@ impl PreparedWire {
 }
 
 struct WireBody {
-    body: Arc<String>,
+    body: WireBytes,
     messages: std::ops::Range<usize>,
     system: Option<Encoding>,
     tools: Option<Encoding>,
@@ -3524,13 +3651,6 @@ struct WireBody {
 struct Encoding {
     range: std::ops::Range<usize>,
     digest: Option<nanocode_digest::Hash>,
-}
-
-impl Encoding {
-    fn digest(&self, body: &str) -> nanocode_digest::Hash {
-        self.digest
-            .unwrap_or_else(|| nanocode_digest::blake3(&body.as_bytes()[self.range.clone()]))
-    }
 }
 
 fn api_body<M: WireMessage>(
@@ -3656,6 +3776,29 @@ fn api_body<M: WireMessage>(
         &rest[1..],
     ];
     let cache = cache.filter(|_| streaming && thread.is_none());
+    if let Some(cache) = cache.filter(|cache| cache.plans()) {
+        let head = [fields, system_raw.map_or("", |_| SYSTEM)].concat();
+        let middle = ["],", &tail[..4].concat()].concat();
+        let rest = tail[5..].concat();
+        let parts = wire_plan::Parts {
+            head,
+            system: match (cached_system, owned_system) {
+                (Some(encoded), _) => Some(wire_plan::Raw::System(encoded)),
+                (None, Some(raw)) => Some(wire_plan::Raw::Owned(raw)),
+                (None, None) => None,
+            },
+            messages: Vec::new(),
+            middle,
+            tools: match (cached_tools, owned_tools) {
+                (Some(encoded), _) => Some(wire_plan::Raw::Tools(encoded)),
+                (None, Some(raw)) => Some(wire_plan::Raw::Owned(raw)),
+                (None, None) => None,
+            },
+            tail: rest,
+            source: None,
+        };
+        return planned_body(parts, messages, cache, &encode);
+    }
     let previous = cache.and_then(WireCache::hashed).unwrap_or_default();
     let known = previous.known(messages);
     let fresh = messages[known..]
@@ -3718,8 +3861,72 @@ fn api_body<M: WireMessage>(
         cache.keep_hashed(hashed);
     }
     Ok(WireBody {
-        body,
+        body: WireBytes::Whole(body),
         messages: start..end,
+        system,
+        tools,
+        digests: Some(conversation),
+    })
+}
+
+fn planned_body<M: WireMessage>(
+    mut parts: wire_plan::Parts,
+    messages: &[M],
+    cache: &WireCache,
+    encode: &dyn Fn(&Message) -> Result<String, ClaudeError>,
+) -> Result<WireBody, ClaudeError> {
+    assert!(
+        parts.messages.is_empty(),
+        "a plan's parts start without messages"
+    );
+    let previous = cache.hashed().unwrap_or_default();
+    let known = previous.known(messages);
+    let fresh = messages[known..]
+        .iter()
+        .map(|message| message.digests(encode))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shared = previous.shared(known, &fresh);
+    let hashed = previous.resume(
+        shared,
+        known,
+        messages[known..].iter().map(WireMessage::wire_id),
+        fresh,
+    );
+    parts.messages = messages
+        .iter()
+        .map(|message| match message.planned() {
+            Some(planned) => Ok(wire_plan::Item::Planned(planned)),
+            None => message.encoded(false, encode).map(|json| {
+                wire_plan::Item::Bytes(match json {
+                    Encoded::Shared(json) => json,
+                    Encoded::Borrowed(json) => Arc::from(json),
+                    Encoded::Owned(json) => Arc::from(json),
+                })
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    parts.source = cache.record_source();
+    let system_digest = parts.system.as_ref().and_then(wire_plan::Raw::digest);
+    let tools_digest = parts.tools.as_ref().and_then(wire_plan::Raw::digest);
+    let plan = wire_plan::Plan::new(parts);
+    let conversation = (hashed.read.finalize(), hashed.sent.finalize());
+    cache.keep_hashed(hashed);
+    let system = plan.system_range().map(|range| Encoding {
+        range,
+        digest: system_digest,
+    });
+    let tools = plan.tools_range().map(|range| Encoding {
+        range,
+        digest: tools_digest,
+    });
+    let range = plan.messages_start()..plan.messages_end();
+    assert!(
+        range.end <= plan.length(),
+        "a plan's messages lie inside it"
+    );
+    Ok(WireBody {
+        body: WireBytes::Plan(Arc::new(plan)),
+        messages: range,
         system,
         tools,
         digests: Some(conversation),
