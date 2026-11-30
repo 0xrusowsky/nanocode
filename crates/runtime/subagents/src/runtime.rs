@@ -3839,17 +3839,28 @@ impl Registry {
             drop(platform::spawn(async move {
                 announcer.announce_cold_completions(&announced).await;
             }));
-            let resolver = Option::clone(&registry.parent_resolver.get());
-            if let Some(parent) = resolver.and_then(|resolver| resolver(&root))
-                && parent
-                    .interrupted_requests()
-                    .iter()
-                    .any(|id| id.starts_with(crate::COMPLETION_REQUEST_PREFIX))
-                && let Err(error) = parent.resume_interrupted_turns().await
-            {
-                nanocode_trace::warn!(%error, %root, "interrupted subagent completion turns did not resume");
-            }
+            registry.restored_ready(&root).await;
         }));
+    }
+
+    async fn restored_ready(&self, root: &str) {
+        let resolver = Option::clone(&self.parent_resolver.get());
+        let Some(parent) = resolver.and_then(|resolver| resolver(root)) else {
+            return;
+        };
+        if crate::sim::mutated(crate::sim::Mutation::ReadyStopsRoot) {
+            for (_, control) in parent.turn_controls() {
+                drop(control.cancel().await);
+            }
+        }
+        if parent
+            .interrupted_requests()
+            .iter()
+            .any(|id| id.starts_with(crate::COMPLETION_REQUEST_PREFIX))
+            && let Err(error) = parent.resume_interrupted_turns().await
+        {
+            nanocode_trace::warn!(%error, %root, "interrupted subagent completion turns did not resume");
+        }
     }
 
     fn root_of(&self, session_id: &str) -> String {

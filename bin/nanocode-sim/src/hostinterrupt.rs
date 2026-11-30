@@ -28,10 +28,12 @@ use nanocode::{
 };
 use nanocode_backend_codex::sim::Mutation as CodexMutation;
 use nanocode_http::sim::Mutation as HttpMutation;
+use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 mod identified;
+mod moved;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -69,13 +71,15 @@ pub enum HostInterruptMutation {
     InterruptIgnored,
     CodexIdentifiedRefused,
     ClaudeIdentifiedRefused,
+    ReadyStopsRoot,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
+        Self::ReadyStopsRoot,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -84,6 +88,7 @@ impl HostInterruptMutation {
             Self::InterruptIgnored => "interrupt_ignored",
             Self::CodexIdentifiedRefused => "codex_identified_refused",
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
+            Self::ReadyStopsRoot => "ready_stops_root",
         }
     }
 
@@ -104,21 +109,19 @@ impl HostInterruptMutation {
     fn apply(self) {
         nanocode_http::sim::mutate(match self {
             Self::InterruptIgnored => HttpMutation::InterruptIgnored,
-            Self::None | Self::CodexIdentifiedRefused | Self::ClaudeIdentifiedRefused => {
-                HttpMutation::None
-            }
+            _ => HttpMutation::None,
         });
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
-            Self::None | Self::InterruptIgnored | Self::ClaudeIdentifiedRefused => {
-                CodexMutation::None
-            }
+            _ => CodexMutation::None,
         });
         nanocode::claude::sim::mutate(match self {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
-            Self::None | Self::InterruptIgnored | Self::CodexIdentifiedRefused => {
-                ClaudeMutation::None
-            }
+            _ => ClaudeMutation::None,
+        });
+        nanocode_subagents::sim::mutate(match self {
+            Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
+            _ => SubagentsMutation::None,
         });
     }
 }
@@ -131,6 +134,7 @@ pub struct HostInterruptStats {
     pub interrupts: u64,
     pub failures: u64,
     pub identified: u64,
+    pub moved: u64,
     pub model_calls: u64,
 }
 
@@ -142,6 +146,7 @@ impl HostInterruptStats {
         self.interrupts += other.interrupts;
         self.failures += other.failures;
         self.identified += other.identified;
+        self.moved += other.moved;
         self.model_calls += other.model_calls;
     }
 }
@@ -905,6 +910,14 @@ fn simulate(seed: u64) -> Outcome {
         if !run.wrong.is_empty() {
             wrong.push(format!("{case:?}: {}", run.wrong.join("; ")));
         }
+    }
+    let moved = moved::Case::of(seed);
+    let (failed, calls) = moved::simulate_case(seed, moved);
+    stats.moved += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, format!("moved {moved:?} {calls}").as_bytes());
+    if !failed.is_empty() {
+        wrong.push(format!("moved root {moved:?}: {}", failed.join("; ")));
     }
     for backend in BACKENDS {
         for policy in identified::POLICIES {
