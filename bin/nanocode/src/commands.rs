@@ -208,9 +208,23 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     ("/exit", "", "exit nanocode (alias of /quit)"),
 ];
 
+pub const ALIASES: [(&str, &str); 10] = [
+    ("/m", "/model"),
+    ("/reasoning", "/thinking"),
+    ("/tier", "/fast"),
+    ("/defaults", "/default"),
+    ("/focus", "/agent"),
+    ("/stop-agent", "/stop"),
+    ("/skill", "/skills"),
+    ("/?", "/keys"),
+    ("/q", "/quit"),
+    ("/restart", "/reload"),
+];
+
 use std::borrow::Cow;
 
 use nanocode_arguments::{Alias, Argument, Command, Group, Matches, Parser};
+use nanocode_tui::fuzzy::{self, Field};
 
 use crate::app::App;
 
@@ -348,16 +362,72 @@ fn listed(
         .chain(extra.map(|(command, about)| (command, "", about)))
 }
 
-fn matching<'a>(
-    prefix: &'a str,
+fn names(command: &'static str) -> impl Iterator<Item = &'static str> {
+    std::iter::once(command).chain(
+        ALIASES
+            .iter()
+            .filter(move |(_, target)| *target == command)
+            .map(|(alias, _)| *alias),
+    )
+}
+
+fn canonical(name: &str) -> &str {
+    ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map_or(name, |(_, command)| command)
+}
+
+fn ranked<'a, T>(query: &str, items: impl IntoIterator<Item = (Vec<Field<'a>>, T)>) -> Vec<T> {
+    let mut ranked = items
+        .into_iter()
+        .filter_map(|(fields, item)| fuzzy::find(query, &fields).map(|found| (found.rank(), item)))
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
+fn matching(
+    prefix: &str,
     extra: Option<(&'static str, &'static str)>,
-) -> impl Iterator<Item = (&'static str, &'static str)> + 'a {
-    let exact = listed(extra).filter(move |(command, _, _)| *command == prefix);
-    let longer = listed(extra)
-        .filter(move |(command, _, _)| *command != prefix && command.starts_with(prefix));
-    exact
-        .chain(longer)
-        .map(|(command, _, about)| (command, about))
+) -> Vec<(&'static str, &'static str)> {
+    ranked(
+        prefix,
+        listed(extra).map(|(command, _, about)| {
+            (names(command).map(Field::Name).collect(), (command, about))
+        }),
+    )
+}
+
+fn literal_words(usage: &'static str) -> Vec<&'static str> {
+    usage
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('|')
+        .filter_map(|alternative| alternative.split_whitespace().next())
+        .filter(|word| !word.starts_with(['[', '<', '#']))
+        .collect()
+}
+
+pub fn needs_argument(text: &str) -> bool {
+    COMMANDS
+        .iter()
+        .any(|(command, usage, _)| *command == text && !usage.is_empty() && !usage.starts_with('['))
+}
+
+pub fn closest(name: &str, extra: Option<(&'static str, &'static str)>) -> Option<&'static str> {
+    let typed = format!("/{name}");
+    let close = fuzzy::nearest(
+        &typed,
+        listed(extra).flat_map(|(command, _, _)| names(command)),
+    )?;
+    Some(
+        listed(extra)
+            .map(|(command, _, _)| command)
+            .find(|command| *command == canonical(close))
+            .unwrap_or(close),
+    )
 }
 
 impl App {
@@ -369,6 +439,7 @@ impl App {
         let extra = self.host.config.clients.panel_command();
         let Some((name, _)) = text.split_once(' ') else {
             let candidates = matching(text, extra)
+                .into_iter()
                 .map(|(command, about)| Candidate {
                     label: command.into(),
                     detail: about.into(),
@@ -380,19 +451,100 @@ impl App {
                 candidates,
             });
         };
-        match self.agent_argument_candidates(text) {
+        match self
+            .agent_argument_candidates(text)
+            .or_else(|| self.argument_candidates(text, extra))
+        {
             Some(candidates) => Some(Popup::Choices {
                 selected: self.chosen(&candidates),
                 candidates,
             }),
             None => listed(extra)
-                .find(|(command, usage, _)| *command == name && !usage.is_empty())
+                .find(|(command, usage, _)| *command == canonical(name) && !usage.is_empty())
                 .map(|(command, usage, about)| Popup::Usage {
                     command,
                     usage,
                     about,
                 }),
         }
+    }
+
+    fn argument_words(
+        &self,
+        command: &str,
+        extra: Option<(&'static str, &'static str)>,
+    ) -> Vec<(String, String)> {
+        let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
+        match command {
+            "/model" => crate::models::catalog(&self.host.config.clients)
+                .into_iter()
+                .flat_map(|group| group.models)
+                .map(|(route, model, about)| {
+                    let name = model.display_name();
+                    let detail = if name == model.as_str() {
+                        about.unwrap_or_default()
+                    } else {
+                        name.to_owned()
+                    };
+                    (route.label(&model), detail)
+                })
+                .collect(),
+            "/thinking" | "/effort" => capabilities
+                .thinking()
+                .map(|thinking| {
+                    let current = if thinking == self.thinking {
+                        "current"
+                    } else {
+                        ""
+                    };
+                    (thinking.as_str().to_owned(), current.to_owned())
+                })
+                .collect(),
+            "/fast" => capabilities
+                .service_tiers()
+                .map(|tier| {
+                    let current = if tier == self.tier { "current" } else { "" };
+                    (tier.as_str().to_owned(), current.to_owned())
+                })
+                .collect(),
+            "/harness" | "/theme" | "/login" | "/agents" | "/runner" | "/default" => listed(extra)
+                .find(|(listed, _, _)| *listed == command)
+                .map(|(_, usage, _)| literal_words(usage))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|word| (word.to_owned(), String::new()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn argument_candidates(
+        &self,
+        text: &str,
+        extra: Option<(&'static str, &'static str)>,
+    ) -> Option<Vec<Candidate>> {
+        let (name, partial) = text.split_once(' ')?;
+        if partial.contains(' ') {
+            return None;
+        }
+        let words = self.argument_words(canonical(name), extra);
+        let candidates = ranked(
+            partial,
+            words.iter().map(|(word, detail)| {
+                let short = word
+                    .rsplit_once('/')
+                    .map_or(word.as_str(), |(_, short)| short);
+                (
+                    vec![Field::Name(word), Field::Name(short)],
+                    Candidate {
+                        label: word.clone().into(),
+                        detail: detail.clone().into(),
+                        completion: format!("{name} {word}"),
+                    },
+                )
+            }),
+        );
+        (!candidates.is_empty()).then_some(candidates)
     }
 
     pub(crate) fn choose_command(&mut self, candidate: &Candidate) {

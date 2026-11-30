@@ -501,7 +501,7 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
                 .min(usize::from(transcript_area.height.saturating_sub(1)));
             let offset = selected.map_or(0, |index| (index + 1).saturating_sub(rows));
             let mut lines = vec![Line::styled(
-                "  ↑↓ select · tab complete · enter run",
+                "  ↑↓ or ctrl+k/j select · tab complete · enter run",
                 Style::default().fg(theme.muted()),
             )];
             lines.extend(
@@ -512,7 +512,7 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
                     .take(rows)
                     .map(|(index, candidate)| {
                         let chosen = selected == Some(index);
-                        let label = format!("{:<12}", candidate.label);
+                        let label = format!("{:<12} ", candidate.label);
                         let detail = nanocode_tui::unicode::ellipsize(
                             &candidate.detail,
                             width.saturating_sub(2 + nanocode_tui::unicode::width(&label)),

@@ -2487,14 +2487,16 @@ impl App {
     }
 
     fn command_popup_key(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.is_empty()
-            || !matches!(
-                key.code,
-                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter
-            )
-        {
-            return false;
-        }
+        let code = match key.code {
+            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Up,
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Down,
+            code @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter)
+                if key.modifiers.is_empty() =>
+            {
+                code
+            }
+            _ => return false,
+        };
         let Some(crate::commands::Popup::Choices {
             mut candidates,
             selected,
@@ -2502,16 +2504,22 @@ impl App {
         else {
             return false;
         };
-        match (key.code, selected) {
+        match (code, selected) {
             (KeyCode::Up | KeyCode::Down, _) if !self.composer.history().is_browsing() => {
                 let count = candidates.len();
-                let index = match (selected, key.code == KeyCode::Down) {
+                let index = match (selected, code == KeyCode::Down) {
                     (Some(index), true) => (index + 1) % count,
                     (Some(index), false) => (index + count - 1) % count,
                     (None, true) => 0,
                     (None, false) => count - 1,
                 };
                 self.choose_command(&candidates[index]);
+                true
+            }
+            (KeyCode::Tab, None) => {
+                if !self.complete_agent_argument() {
+                    self.composer.set_text(candidates.swap_remove(0).completion);
+                }
                 true
             }
             (KeyCode::Tab, Some(index)) => {
@@ -2525,6 +2533,10 @@ impl App {
                     .completion
                     .trim_end()
                     .to_owned();
+                if crate::commands::needs_argument(&text) {
+                    self.composer.set_text(format!("{text} "));
+                    return true;
+                }
                 drop(self.composer.take());
                 self.composer.history_mut().push(text.clone());
                 self.quit_armed = None;
@@ -2947,10 +2959,18 @@ impl App {
             "keys" | "?" => self.overlay = Some(Overlay::Help(0)),
             "quit" | "exit" | "q" => self.quit = true,
             "reload" | "restart" => self.request_reload(true),
-            other => self.notice(
-                NoticeLevel::Warning,
-                format!("unknown command /{other}; try /help"),
-            ),
+            other => {
+                let extra = self.host.config.clients.panel_command();
+                self.notice(
+                    NoticeLevel::Warning,
+                    match crate::commands::closest(other, extra) {
+                        Some(command) => {
+                            format!("unknown command /{other}; did you mean {command}?")
+                        }
+                        None => format!("unknown command /{other}; try /help"),
+                    },
+                );
+            }
         }
     }
 
