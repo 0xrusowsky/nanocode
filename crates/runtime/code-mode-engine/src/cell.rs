@@ -748,13 +748,15 @@ impl ExecutionState {
             }
             CATALOG => {
                 let schemas = call.arg(0).as_number().is_some_and(|kind| kind != 0.0);
-                Ok(self.tools.as_ref().map_or(Reply::Nothing, |tools| {
-                    Reply::Text(Cow::Borrowed(if schemas {
-                        &tools.schemas
-                    } else {
-                        &tools.descriptions
-                    }))
-                }))
+                let Some(tools) = self.tools.as_ref() else {
+                    return Ok(Reply::Nothing);
+                };
+                let encoded = if schemas {
+                    tools.schemas()
+                } else {
+                    tools.descriptions()
+                };
+                Ok(Reply::Text(Cow::Owned(encoded.map_err(Throw::type_error)?)))
             }
             _ => crate::bytes::host_call(self, call),
         }
@@ -1119,8 +1121,7 @@ struct ExecutionTerminal {
 
 pub struct CellTools {
     definitions: String,
-    descriptions: String,
-    schemas: String,
+    tools: Arc<[Arc<Value>]>,
 }
 
 const DESCRIPTION_FIELD: &str = "description";
@@ -1128,6 +1129,10 @@ const SCHEMA_FIELDS: [&str; 2] = ["input_schema", "output_schema"];
 
 impl CellTools {
     pub fn encode(tools: &[Value]) -> Result<Self, String> {
+        Self::shared(tools.iter().cloned().map(Arc::new).collect())
+    }
+
+    pub fn shared(tools: Arc<[Arc<Value>]>) -> Result<Self, String> {
         struct Definition<'a>(&'a Value);
 
         impl Serialize for Definition<'_> {
@@ -1143,27 +1148,36 @@ impl CellTools {
             }
         }
 
-        let definitions = serde_json::to_string(&tools.iter().map(Definition).collect::<Vec<_>>())
-            .map_err(|error| format!("failed to encode Code Mode tool metadata: {error}"))?;
-        let descriptions = serde_json::to_string(
+        let definitions = serde_json::to_string(
             &tools
+                .iter()
+                .map(|tool| Definition(tool))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| format!("failed to encode Code Mode tool metadata: {error}"))?;
+        Ok(Self { definitions, tools })
+    }
+
+    fn descriptions(&self) -> Result<String, String> {
+        serde_json::to_string(
+            &self
+                .tools
                 .iter()
                 .map(|tool| tool.get(DESCRIPTION_FIELD).unwrap_or(&Value::Null))
                 .collect::<Vec<_>>(),
         )
-        .map_err(|error| format!("failed to encode Code Mode tool descriptions: {error}"))?;
-        let schemas = serde_json::to_string(
-            &tools
+        .map_err(|error| format!("failed to encode Code Mode tool descriptions: {error}"))
+    }
+
+    fn schemas(&self) -> Result<String, String> {
+        serde_json::to_string(
+            &self
+                .tools
                 .iter()
                 .map(|tool| SCHEMA_FIELDS.map(|field| tool.get(field).unwrap_or(&Value::Null)))
                 .collect::<Vec<_>>(),
         )
-        .map_err(|error| format!("failed to encode Code Mode tool schemas: {error}"))?;
-        Ok(Self {
-            definitions,
-            descriptions,
-            schemas,
-        })
+        .map_err(|error| format!("failed to encode Code Mode tool schemas: {error}"))
     }
 }
 

@@ -193,12 +193,12 @@ pub struct CodeModeRuntime {
 }
 
 struct NestedCatalog {
-    metadata: Arc<[Value]>,
+    metadata: Arc<[Arc<Value>]>,
     encoded: Arc<CellTools>,
 }
 
 impl NestedCatalog {
-    fn encodes(&self, metadata: &Arc<[Value]>) -> bool {
+    fn encodes(&self, metadata: &Arc<[Arc<Value>]>) -> bool {
         Arc::ptr_eq(&self.metadata, metadata) || *self.metadata == **metadata
     }
 }
@@ -633,7 +633,7 @@ impl CodeModeRuntime {
         }
     }
 
-    fn cell_tools(&self, metadata: &Arc<[Value]>) -> Result<Arc<CellTools>, String> {
+    fn cell_tools(&self, metadata: &Arc<[Arc<Value>]>) -> Result<Arc<CellTools>, String> {
         static LIVE: std::sync::LazyLock<Atom<Vec<std::sync::Weak<NestedCatalog>>>> =
             std::sync::LazyLock::new(Atom::default);
         let cached = self.catalog.read(|catalog| {
@@ -655,7 +655,7 @@ impl CodeModeRuntime {
             None => {
                 let catalog = Arc::new(NestedCatalog {
                     metadata: Arc::clone(metadata),
-                    encoded: Arc::new(CellTools::encode(&images::with_reader(metadata))?),
+                    encoded: Arc::new(CellTools::shared(images::with_reader(metadata).into())?),
                 });
                 let weak = Arc::downgrade(&catalog);
                 LIVE.update(|live| {
@@ -794,7 +794,7 @@ impl CodeModeRuntime {
             tool_settings: context.tool_settings,
         };
         let stored = journal.stored_values();
-        let metadata = journal.tools;
+        let metadata = crate::toolset::shared_tool_metadata(journal.tools.iter().cloned());
         let catalog = match self.cell_tools(&metadata) {
             Ok(catalog) => catalog,
             Err(error) => {

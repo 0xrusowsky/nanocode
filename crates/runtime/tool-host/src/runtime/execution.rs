@@ -119,6 +119,15 @@ impl ToolRuntime {
         }
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
+        match &self.inner {
+            Runtime::Native(runtime) => runtime.nested_tool_metadata(),
+            Runtime::Host(_) => Arc::from([]),
+        }
+    }
+
     #[must_use]
     pub fn control(&self) -> ToolRuntimeControl {
         ToolRuntimeControl {
@@ -876,6 +885,12 @@ impl NativeToolRuntime {
     #[must_use]
     pub fn holds_nested_metadata(&self) -> bool {
         self.registry.holds_nested_metadata()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
+        self.registry.shared_nested_tool_metadata()
     }
 
     #[must_use]

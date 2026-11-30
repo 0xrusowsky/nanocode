@@ -755,7 +755,10 @@ impl CellJournals {
         let sink = self.0.sink.as_ref()?;
         match sink.load_cell(&journal.session_id, journal.cell_id).await {
             Ok(Some(whole)) => {
-                assert!(!whole.unloaded, "a sink loads a cell it was asked for whole");
+                assert!(
+                    !whole.unloaded,
+                    "a sink loads a cell it was asked for whole"
+                );
                 Some(whole)
             }
             Ok(None) => None,
@@ -1046,12 +1049,36 @@ impl CellJournals {
     }
 }
 
+fn journal_tools(tools: &Arc<[Arc<Value>]>) -> Arc<[Value]> {
+    type Encoded = (std::sync::Weak<[Arc<Value>]>, std::sync::Weak<[Value]>);
+    static LIVE: std::sync::LazyLock<nanocode_sync::Atom<Vec<Encoded>>> =
+        std::sync::LazyLock::new(Default::default);
+    let live = LIVE.read(|live| {
+        live.iter().find_map(|(shared, encoded)| {
+            shared
+                .upgrade()
+                .filter(|shared| Arc::ptr_eq(shared, tools))
+                .and_then(|_| encoded.upgrade())
+        })
+    });
+    if let Some(encoded) = live {
+        return encoded;
+    }
+    let encoded: Arc<[Value]> = tools.iter().map(|tool| Value::clone(tool)).collect();
+    let entry = (Arc::downgrade(tools), Arc::downgrade(&encoded));
+    LIVE.update(|live| {
+        live.retain(|(shared, encoded)| shared.strong_count() > 0 && encoded.strong_count() > 0);
+        live.push(entry.clone());
+    });
+    encoded
+}
+
 pub(super) struct CellRecord {
     pub(super) cell_id: u64,
     pub(super) session_id: String,
     pub(super) origin_call_id: String,
     pub(super) script: String,
-    pub(super) tools: Arc<[Value]>,
+    pub(super) tools: Arc<[Arc<Value>]>,
     pub(super) stored: HashMap<String, Arc<RawValue>>,
     pub(super) started_at_ms: Option<u64>,
     pub(super) prelude: bool,
@@ -1387,7 +1414,7 @@ impl CellRecord {
             version: CELL_JOURNAL_VERSION,
             origin_call_id: self.origin_call_id.clone(),
             script: self.script.clone(),
-            tools: Arc::clone(&self.tools),
+            tools: journal_tools(&self.tools),
             stored: self.stored_json(),
             started_at_ms: self.started_at_ms,
             prelude: self.prelude,
@@ -1589,7 +1616,7 @@ impl CellRecord {
             observer_yield_ms: status.observer_yield_ms,
             observer_since_ms: status.observer_since_ms,
             script: self.script.clone(),
-            tools: Arc::clone(&self.tools),
+            tools: journal_tools(&self.tools),
             stored: self
                 .stored
                 .iter()

@@ -15,6 +15,7 @@ pub enum Mutation {
     FinishedKeepsCell,
     TurnKeepsCatalog,
     HeldSkipsTools,
+    UnsharedToolMetadata,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

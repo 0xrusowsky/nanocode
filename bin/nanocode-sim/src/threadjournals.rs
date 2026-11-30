@@ -255,7 +255,35 @@ fn op(
     }
 }
 
+fn shared_catalogs(world: &World, sides: &Sides, step: u64) {
+    for (side, sink) in [("turn log", &sides.ours), ("thread", &sides.theirs)] {
+        let mut catalogs: Vec<(String, u64, Arc<[serde_json::Value]>)> = Vec::new();
+        for session in 0..SESSIONS {
+            let session = format!("s{session}");
+            let Some(Ok(journals)) = driven(world, "a load", sink.load(&session)) else {
+                continue;
+            };
+            for journal in journals {
+                if let Some((earlier, cell, _)) = catalogs.iter().find(|(_, _, tools)| {
+                    **tools == *journal.tools && !Arc::ptr_eq(tools, &journal.tools)
+                }) {
+                    flag(
+                        &world.wrong,
+                        format!(
+                            "catalog_shared: after step {step} the {side} decodes the tool catalog of {earlier} cell {cell} again for {session} cell {}",
+                            journal.cell_id
+                        ),
+                    );
+                    return;
+                }
+                catalogs.push((session.clone(), journal.cell_id, journal.tools));
+            }
+        }
+    }
+}
+
 fn compared(world: &World, sides: &Sides, step: u64) {
+    shared_catalogs(world, sides, step);
     for session in 0..SESSIONS {
         let session = format!("s{session}");
         let reads = [

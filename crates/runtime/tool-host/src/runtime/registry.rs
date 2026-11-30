@@ -79,7 +79,7 @@ pub(crate) struct ToolRegistry {
 #[derive(Default)]
 pub(super) struct HeldMetadata {
     nested: Atom<Option<Arc<NestedMetadata>>>,
-    catalog: Atom<Option<Arc<[Value]>>>,
+    catalog: Atom<Option<Arc<[Arc<Value>]>>>,
 }
 
 impl HeldMetadata {
@@ -102,7 +102,7 @@ pub(super) struct Catalog {
     pub(super) names: HashSet<String>,
     normalized: HashSet<String>,
     nested: Vec<ToolDefinition>,
-    metadata: Atom<Option<std::sync::Weak<[Value]>>>,
+    metadata: Atom<Option<std::sync::Weak<[Arc<Value>]>>>,
 }
 
 impl Catalog {
@@ -164,18 +164,18 @@ impl Catalog {
         catalog
     }
 
-    fn metadata(&self) -> Arc<[Value]> {
+    fn metadata(&self) -> Arc<[Arc<Value>]> {
         if let Some(metadata) = self
             .metadata
             .read(|metadata| metadata.as_ref().and_then(std::sync::Weak::upgrade))
         {
             return metadata;
         }
-        let metadata: Arc<[Value]> = self
-            .nested
-            .iter()
-            .map(|definition| definition_metadata(definition.name(), definition))
-            .collect();
+        let metadata = nanocode_code_mode::shared_tool_metadata(
+            self.nested
+                .iter()
+                .map(|definition| definition_metadata(definition.name(), definition)),
+        );
         self.metadata.set(Some(Arc::downgrade(&metadata)));
         metadata
     }
@@ -191,7 +191,7 @@ impl Catalog {
 
 struct NestedMetadata {
     definitions: Vec<ToolDefinition>,
-    metadata: Arc<[Value]>,
+    metadata: Arc<[Arc<Value>]>,
 }
 
 impl NestedMetadata {
@@ -597,10 +597,13 @@ impl ToolRegistry {
     }
 
     pub(crate) fn nested_tool_metadata(&self) -> Vec<Value> {
-        self.shared_nested_tool_metadata().to_vec()
+        self.shared_nested_tool_metadata()
+            .iter()
+            .map(|tool| Value::clone(tool))
+            .collect()
     }
 
-    pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
+    pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         let provided = self.provided_definitions();
         if provided.is_empty() {
             let metadata = self.catalog().metadata();
@@ -632,10 +635,11 @@ impl ToolRegistry {
         let entry = match live {
             Some(entry) => entry,
             None => {
-                let metadata = definitions
-                    .iter()
-                    .map(|definition| definition_metadata(definition.name(), definition))
-                    .collect();
+                let metadata = nanocode_code_mode::shared_tool_metadata(
+                    definitions
+                        .iter()
+                        .map(|definition| definition_metadata(definition.name(), definition)),
+                );
                 let entry = Arc::new(NestedMetadata {
                     definitions,
                     metadata,
@@ -1000,7 +1004,7 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         Self::nested_tool_metadata(self)
     }
 
-    fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
+    fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         Self::shared_nested_tool_metadata(self)
     }
 

@@ -443,6 +443,7 @@ default_table='
 1 canary_cell_calls_turn_keeps_catalog canary:8 --scenario cell_calls --mutation turn_keeps_catalog
 1 canary_cell_calls_turn_keeps_metadata canary:8 --scenario cell_calls --mutation turn_keeps_metadata
 1 canary_cell_calls_held_skips_tools canary:8 --scenario cell_calls --mutation held_skips_tools
+1 canary_cell_calls_unshared_tool_metadata canary:8 --scenario cell_calls --mutation unshared_tool_metadata
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
@@ -639,6 +640,7 @@ default_table='
 1 canary_thread_scope_part_dropped canary:16:1:2 --scenario thread_scope --mutation part_dropped
 1 canary_thread_scope_listing_skips_dropped canary:16:1:2 --scenario thread_scope --mutation listing_skips_dropped
 1 canary_thread_scope_adoption_keeps_history canary:16:1:2 --scenario thread_scope --mutation adoption_keeps_history
+1 canary_thread_scope_catalogs_decoded_per_load canary:16:1:2 --scenario thread_scope --mutation catalogs_decoded_per_load
 1 canary_thread_scope_adoption_skips_retired canary:16:1:2 --scenario thread_scope --mutation adoption_skips_retired
 1 canary_thread_scope_adoption_skips_blobs canary:16:1:2 --scenario thread_scope --mutation adoption_skips_blobs
 1 canary_thread_scope_resident_drops_blob canary:16:1:2 --scenario thread_scope --mutation resident_drops_blob

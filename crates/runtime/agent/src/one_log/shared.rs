@@ -1,5 +1,8 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Weak};
 
+use nanocode_sync::Atom;
 use nanocode_tool_host::code_mode::{CellJournalUpdate, JournalEntry};
 use nanocode_turnlog::Fold;
 use serde_json::{Value, value::RawValue};
@@ -261,4 +264,30 @@ pub(crate) fn with_results<'a>(
     serde_json::to_string(&value)
         .map(Cow::Owned)
         .map_err(|error| invalid(format!("cell journal update: {error}")))
+}
+
+pub(crate) fn shared_catalog(
+    digest: &str,
+    decode: impl FnOnce() -> Result<Arc<[Value]>, StoreError>,
+) -> Result<Arc<[Value]>, StoreError> {
+    static LIVE: LazyLock<Atom<HashMap<Box<str>, Weak<[Value]>>>> = LazyLock::new(Atom::default);
+    let shared = !crate::thread_scope_sim::mutated(
+        crate::thread_scope_sim::Mutation::CatalogsDecodedPerLoad,
+    );
+    if shared && let Some(tools) = LIVE.read(|live| live.get(digest).and_then(Weak::upgrade)) {
+        return Ok(tools);
+    }
+    let tools = decode()?;
+    if !shared {
+        return Ok(tools);
+    }
+    let weak = Arc::downgrade(&tools);
+    Ok(LIVE.update(|live| {
+        live.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(earlier) = live.get(digest).and_then(Weak::upgrade) {
+            return earlier;
+        }
+        live.insert(digest.into(), Weak::clone(&weak));
+        Arc::clone(&tools)
+    }))
 }

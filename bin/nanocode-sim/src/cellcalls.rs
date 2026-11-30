@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     process::ExitCode,
     sync::{
@@ -59,10 +59,11 @@ pub enum CellCallsMutation {
     TurnKeepsCatalog,
     TurnKeepsMetadata,
     HeldSkipsTools,
+    UnsharedToolMetadata,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -76,6 +77,7 @@ impl CellCallsMutation {
         Self::TurnKeepsCatalog,
         Self::TurnKeepsMetadata,
         Self::HeldSkipsTools,
+        Self::UnsharedToolMetadata,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -99,6 +101,7 @@ impl CellCallsMutation {
             Self::TurnKeepsCatalog => "turn_keeps_catalog",
             Self::TurnKeepsMetadata => "turn_keeps_metadata",
             Self::HeldSkipsTools => "held_skips_tools",
+            Self::UnsharedToolMetadata => "unshared_tool_metadata",
         }
     }
 
@@ -300,6 +303,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::FinishedKeepsCell => CodeModeMutation::FinishedKeepsCell,
         CellCallsMutation::TurnKeepsCatalog => CodeModeMutation::TurnKeepsCatalog,
         CellCallsMutation::HeldSkipsTools => CodeModeMutation::HeldSkipsTools,
+        CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
         _ => CodeModeMutation::None,
     }
 }
@@ -437,14 +441,14 @@ impl CellJournalSink for Forgets {
     }
 }
 
-struct Catalog(Arc<[Value]>);
+struct Catalog(Arc<[Arc<Value>]>);
 
 impl CodeModeToolset for Catalog {
     fn nested_tool_metadata(&self) -> Vec<Value> {
-        self.0.to_vec()
+        self.0.iter().map(|tool| Value::clone(tool)).collect()
     }
 
-    fn shared_nested_tool_metadata(&self) -> Arc<[Value]> {
+    fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         Arc::clone(&self.0)
     }
 
@@ -490,7 +494,11 @@ fn idle_catalog(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result
     let mut catalogs = Vec::new();
     for index in 0..sessions {
         let session = format!("cell-idle-{seed}-{index}");
-        let metadata = catalog(&mut rng, seed, index);
+        let metadata: Arc<[Arc<Value>]> = catalog(&mut rng, seed, index)
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect();
         catalogs.push((Arc::downgrade(&metadata), metadata.len()));
         let exec = runtime.execute(
             "text('idle')",
@@ -508,7 +516,7 @@ fn idle_catalog(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result
             ));
         }
     }
-    let kept = |catalogs: &[(std::sync::Weak<[Value]>, usize)]| {
+    let kept = |catalogs: &[(std::sync::Weak<[Arc<Value>]>, usize)]| {
         catalogs
             .iter()
             .filter(|(catalog, _)| catalog.strong_count() > 0)
@@ -621,6 +629,89 @@ impl nanocode_tool_runtime::FunctionHandler for Uncalled {
     }
 }
 
+fn registry_tool(name: &str, fields: u64) -> nanocode_tool_runtime::FunctionTool {
+    let properties = (0..fields)
+        .map(|field| (format!("f{field}"), json!({ "type": "string" })))
+        .collect::<serde_json::Map<_, _>>();
+    nanocode_tool_runtime::FunctionTool::new(
+        name.to_owned(),
+        format!("Tool {name}"),
+        json!({ "type": "object", "properties": properties }),
+        Arc::new(Uncalled),
+    )
+}
+
+fn shared_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+    mutate_code_mode(code_mode_mutation(mutation));
+    let mut rng = Rng::derive(seed, "cell_calls_shared_registry");
+    let fields = (0..rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end))
+        .map(|_| rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end))
+        .collect::<Vec<_>>();
+    let runs = rng.range(IDLE_SESSIONS.start, IDLE_SESSIONS.end);
+    let mut spawned = Vec::new();
+    let mut runtimes = Vec::new();
+    for run in 0..runs {
+        let mut builder = Tools::builder().without_defaults();
+        for (tool, fields) in fields.iter().enumerate() {
+            builder = builder.tool(registry_tool(
+                &format!("seed{seed}_shared_t{tool}"),
+                *fields,
+            ));
+        }
+        builder = builder.tool(registry_tool(&format!("seed{seed}_shared_r{run}"), 1));
+        let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
+        let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+        let session = format!("cell-shared-registry-{seed}-{run}");
+        let execution = {
+            let exec = runtime.execute_code_owned(
+                "text('live')",
+                cell_context(&session, &format!("{session}-exec")),
+            );
+            let mut exec = std::pin::pin!(exec);
+            spin(&mut exec, &mut spawned, clock)
+        }
+        .ok_or_else(|| format!("shared_registry: run {run}'s exec never finished"))?
+        .map_err(|error| format!("shared_registry: run {run}'s exec failed: {error}"))?;
+        if !execution.success {
+            return Err(format!("shared_registry: run {run}'s exec did not succeed"));
+        }
+        runtimes.push(runtime);
+    }
+    let held = runtimes
+        .iter()
+        .map(ToolRuntime::nested_tool_metadata)
+        .collect::<Vec<_>>();
+    let offered = held.first().map_or(0, |metadata| metadata.len());
+    if offered <= fields.len() || held.iter().any(|metadata| metadata.len() != offered) {
+        return Err(format!(
+            "shared_registry: {runs} runs over {} equal tools and one of their own offer {:?} nested tools",
+            fields.len(),
+            held.iter()
+                .map(|metadata| metadata.len())
+                .collect::<Vec<_>>()
+        ));
+    }
+    let distinct = held
+        .iter()
+        .flat_map(|metadata| metadata.iter().map(Arc::as_ptr))
+        .collect::<HashSet<_>>();
+    let want = offered - 1 + held.len();
+    if distinct.len() != want {
+        let bytes = held
+            .iter()
+            .flat_map(|metadata| metadata.iter())
+            .map(|tool| tool.to_string().len())
+            .sum::<usize>();
+        return Err(format!(
+            "shared_metadata: {runs} live runs over {} equal tools hold {} distinct nested metadata entries ({bytes} bytes in all), want {want}: each run copies the tools it shares",
+            offered - 1,
+            distinct.len()
+        ));
+    }
+    drop(runtimes);
+    Ok(())
+}
+
 fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
     nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::TurnKeepsMetadata {
         nanocode_tool_runtime::sim::Mutation::TurnKeepsMetadata
@@ -631,14 +722,10 @@ fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resul
     let session = format!("cell-idle-registry-{seed}");
     let mut builder = Tools::builder().without_defaults();
     for tool in 0..rng.range(CATALOG_TOOLS.start, CATALOG_TOOLS.end) {
-        let properties = (0..rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end))
-            .map(|field| (format!("f{field}"), json!({ "type": "string" })))
-            .collect::<serde_json::Map<_, _>>();
-        builder = builder.tool(nanocode_tool_runtime::FunctionTool::new(
-            format!("seed{seed}_registry_t{tool}"),
-            format!("Tool {tool}"),
-            json!({ "type": "object", "properties": properties }),
-            Arc::new(Uncalled),
+        let fields = rng.range(CATALOG_FIELDS.start, CATALOG_FIELDS.end);
+        builder = builder.tool(registry_tool(
+            &format!("seed{seed}_registry_t{tool}"),
+            fields,
         ));
     }
     let tools = builder.build().map_err(|error| format!("tools: {error}"))?;
@@ -819,6 +906,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || idle_registry(seed, mutation, &clock))
     };
+    let shared = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || shared_registry(seed, mutation, &clock))
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -829,6 +920,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| overlapped)
         .and_then(|()| idle)
         .and_then(|()| registry)
+        .and_then(|()| shared)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| {

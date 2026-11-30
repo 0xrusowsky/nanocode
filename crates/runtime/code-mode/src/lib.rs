@@ -19,7 +19,7 @@ mod toolset;
 
 pub use nanocode_image as image;
 pub use nanocode_tools::tool;
-pub use toolset::{CodeModeToolObservation, CodeModeToolset};
+pub use toolset::{CodeModeToolObservation, CodeModeToolset, shared_tool_metadata};
 
 pub mod contract {
     pub use nanocode_tool_contracts::{

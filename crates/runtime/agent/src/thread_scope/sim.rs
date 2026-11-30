@@ -65,10 +65,11 @@ pub enum Mutation {
     AdoptionLeavesOldWriters,
     DefaultUnbounded,
     ChildLoadsReleaseParent,
+    CatalogsDecodedPerLoad,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -114,6 +115,7 @@ impl Mutation {
         Self::AdoptionLeavesOldWriters,
         Self::DefaultUnbounded,
         Self::ChildLoadsReleaseParent,
+        Self::CatalogsDecodedPerLoad,
     ];
 
     #[must_use]
@@ -179,6 +181,7 @@ impl Mutation {
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
             Self::DefaultUnbounded => "default_unbounded",
             Self::ChildLoadsReleaseParent => "child_loads_release_parent",
+            Self::CatalogsDecodedPerLoad => "catalogs_decoded_per_load",
         }
     }
 

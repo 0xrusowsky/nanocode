@@ -982,12 +982,13 @@ impl OneLog {
                                     let catalog = fold
                                         .stored(&stored_key(TOOLS_MARK, digest))
                                         .ok_or_else(|| invalid(format!("tool catalog {digest}")))?;
-                                    let tools: Arc<[Value]> =
+                                    let tools = shared::shared_catalog(digest, || {
                                         serde_json::from_str::<Vec<Value>>(catalog)
+                                            .map(Into::into)
                                             .map_err(|error| {
                                                 invalid(format!("tool catalog: {error}"))
-                                            })?
-                                            .into();
+                                            })
+                                    })?;
                                     catalogs.insert(digest.to_owned(), Arc::clone(&tools));
                                     tools
                                 }
