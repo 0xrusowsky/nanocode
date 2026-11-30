@@ -36,6 +36,7 @@ use crate::client::{
         ConnectionFailed, ConnectionPurpose, ConnectionStarted, TRANSPORT, display_endpoint,
         duration_ns, elapsed_ns,
     },
+    transport::OutgoingRequest,
     transport::{
         SendOutcome,
         error::Credentials,
@@ -754,6 +755,46 @@ impl ResponsesService {
         transport: ResponsesTransport,
         hedge: bool,
     ) -> Result<EncodedRequest, ResponsesServiceError> {
+        let target = Target {
+            turn_state,
+            generation,
+            transport,
+            hedge,
+        };
+        let limit = self.config.websocket_message_bytes_max;
+        self.build_request(request, target, |create| {
+            EncodedRequest::bounded(create, limit)
+        })
+    }
+
+    pub(crate) fn plan_request(
+        &self,
+        turn_state: Option<&str>,
+        generation: u32,
+        request: &ResponsesAttempt,
+        hedge: bool,
+    ) -> Result<OutgoingRequest, ResponsesServiceError> {
+        let target = Target {
+            turn_state,
+            generation,
+            transport: ResponsesTransport::Https,
+            hedge,
+        };
+        self.build_request(request, target, OutgoingRequest::planned)
+    }
+
+    fn build_request<T>(
+        &self,
+        request: &ResponsesAttempt,
+        target: Target<'_>,
+        encode: impl Fn(&ResponseCreate<'_>) -> Result<T, ResponsesError>,
+    ) -> Result<T, ResponsesServiceError> {
+        let Target {
+            turn_state,
+            generation,
+            transport,
+            hedge,
+        } = target;
         if matches!(request.kind, ResponsesAttemptKind::Compaction)
             && !request.is_local_compaction()
             && let Some(gateway) = self.config.responses_gateway.as_deref()
@@ -769,7 +810,7 @@ impl ResponsesService {
             ));
         }
         let encoded = match request.kind {
-            ResponsesAttemptKind::Warmup => EncodedRequest::create(&ResponseCreate::warmup(
+            ResponsesAttemptKind::Warmup => encode(&ResponseCreate::warmup(
                 &self.config,
                 request.model(),
                 request.thinking(),
@@ -799,7 +840,7 @@ impl ResponsesService {
                     &request.profile,
                     turn_state,
                 );
-                EncodedRequest::create(&if request.is_local_compaction() {
+                encode(&if request.is_local_compaction() {
                     create.without_tools()
                 } else {
                     create
@@ -1370,4 +1411,12 @@ fn required_call_index(request: &ResponsesAttempt) -> Result<u32, ResponsesServi
             0,
         )
     })
+}
+
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    turn_state: Option<&'a str>,
+    generation: u32,
+    transport: ResponsesTransport,
+    hedge: bool,
 }

@@ -336,6 +336,16 @@ impl ResponsesAttempt {
     }
 
     pub(crate) fn trace_encoded_input(&self, request: &str) {
+        self.trace_input(encoded_input(request));
+    }
+
+    pub(crate) fn traces_input(&self) -> bool {
+        self.input_trace
+            .as_ref()
+            .is_some_and(|trace| !trace.traced.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn trace_input(&self, encoded: Option<&str>) {
         let Some(trace) = &self.input_trace else {
             return;
         };
@@ -343,7 +353,7 @@ impl ResponsesAttempt {
             return;
         }
         let input = if trace.full_replay == self.is_full_replay() {
-            encoded_input(request).map(Cow::Borrowed)
+            encoded.map(Cow::Borrowed)
         } else {
             serde_json::to_string(&ResponsesInput::history_suffix(
                 &[],
@@ -531,7 +541,7 @@ impl ResponsesAttempt {
     }
 }
 
-fn encoded_input(request: &str) -> Option<&str> {
+pub(crate) fn encoded_input(request: &str) -> Option<&str> {
     const INPUT_KEY: &str = "\"input\":";
     let start = request.find(INPUT_KEY)? + INPUT_KEY.len();
     let mut deserializer = serde_json::Deserializer::from_str(&request[start..]);

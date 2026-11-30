@@ -25,6 +25,7 @@ pub(crate) mod telemetry;
 mod wire;
 pub(crate) use wire::{
     EXCLUDE_HEADER, EXCLUDE_STREAM_FIELDS_HEADER, EXCLUDED_FIELDS, EXCLUDED_STREAM_FIELDS,
+    OutgoingRequest,
 };
 
 use std::{fmt, str::FromStr};

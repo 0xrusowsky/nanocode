@@ -6,6 +6,10 @@ use serde_json::value::{RawValue, to_raw_value};
 use super::{ContentItem, FunctionOutputBody, FunctionOutputContent, ResponseItem, ToolDefinition};
 use crate::client::{ModelConfig, Thinking, pricing::ServiceTier, responses::StrictJsonSchema};
 
+mod plan;
+
+pub(crate) use plan::{PlanSource, RequestPlan};
+
 pub const DEFAULT_FUNCTION_NAMESPACE: &str = "functions";
 
 type PrefixItems = [std::sync::OnceLock<Option<Box<[Arc<str>]>>>; 16];
@@ -76,6 +80,7 @@ pub struct RequestProfile {
     shared: Arc<SharedPrefix>,
     logical_turn: u64,
     retained_config: Option<RetainedRequestConfig>,
+    wire: Arc<plan::WireMemo>,
 }
 
 #[derive(Clone)]
@@ -102,6 +107,7 @@ impl RequestProfile {
             prefix,
             logical_turn: 0,
             retained_config: None,
+            wire: Arc::default(),
         }
     }
 
@@ -688,16 +694,21 @@ struct RequestInput<'a> {
 }
 
 impl RequestInput<'_> {
+    const fn rewrite(&self) -> plan::Rewrite {
+        plan::Rewrite {
+            strip_image_detail: self.strip_image_detail,
+            custom_tools_as_functions: self.custom_tools_as_functions,
+            reasoning_effort_updates: self.reasoning_effort_updates,
+            top_level_tools: self.top_level_tools,
+        }
+    }
+
     const fn supports(&self, item: &ResponseItem) -> bool {
-        (self.reasoning_effort_updates || !matches!(item, ResponseItem::ConfigurationUpdate { .. }))
-            && !(self.top_level_tools && matches!(item, ResponseItem::AdditionalTools { .. }))
+        self.rewrite().supports(item)
     }
 
     fn flags(&self) -> usize {
-        usize::from(self.strip_image_detail)
-            | (usize::from(self.custom_tools_as_functions) << 1)
-            | (usize::from(self.reasoning_effort_updates) << 2)
-            | (usize::from(self.top_level_tools) << 3)
+        self.rewrite().flags()
     }
 
     fn encode_prefix(&self, shared: &SharedPrefix) -> Option<Box<[Arc<str>]>> {
@@ -714,11 +725,7 @@ impl RequestInput<'_> {
     }
 
     const fn element<'b>(&self, item: &'b ResponseItem) -> RequestResponseItem<'b> {
-        RequestResponseItem {
-            item,
-            strip_image_detail: self.strip_image_detail,
-            custom_tools_as_functions: self.custom_tools_as_functions,
-        }
+        self.rewrite().element(item)
     }
 
     fn write_input<W: std::io::Write>(&self, out: &mut W) -> Result<(), serde_json::Error> {
@@ -1012,19 +1019,8 @@ pub(crate) struct ResponseCreate<'a> {
     provider: Option<&'a serde_json::Value>,
     #[serde(rename = "providerOptions", skip_serializing_if = "Option::is_none")]
     provider_options: Option<crate::client::transport::gateway::VercelProviderOptions<'a>>,
-}
-
-struct FrameLength(usize);
-
-impl std::io::Write for FrameLength {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    #[serde(skip)]
+    wire: &'a plan::WireMemo,
 }
 
 impl<'a> ResponseCreate<'a> {
@@ -1032,17 +1028,26 @@ impl<'a> ResponseCreate<'a> {
         self.reasoning.context.is_some()
     }
 
+    pub(crate) fn plan(&self) -> Result<Option<RequestPlan>, serde_json::Error> {
+        let frame = serde_json::to_vec(self)?;
+        let at = input_at(&frame)?;
+        RequestPlan::new(&frame, at, &self.input, self.wire)
+    }
+
     pub(crate) fn encode(&self) -> Result<String, serde_json::Error> {
-        const INPUT: &[u8] = b"\"input\":[";
-        let mut inserted = FrameLength(0);
+        match self.plan()? {
+            Some(plan) => plan.materialize(),
+            None => self.encode_measured(),
+        }
+    }
+
+    fn encode_measured(&self) -> Result<String, serde_json::Error> {
+        let mut inserted = plan::Measure(0);
         self.input.write_input(&mut inserted)?;
         let frame = serde_json::to_vec(self)?;
-        let at = memchr::memmem::find(&frame, INPUT)
-            .map(|at| at + INPUT.len())
-            .ok_or_else(|| {
-                <serde_json::Error as serde::ser::Error>::custom("a Responses request has no input")
-            })?;
-        let mut json = Vec::with_capacity(frame.len() + inserted.0);
+        let at = input_at(&frame)?;
+        let mut json =
+            Vec::with_capacity(frame.len() + usize::try_from(inserted.0).unwrap_or_default());
         json.extend_from_slice(&frame[..at]);
         self.input.write_input(&mut json)?;
         json.extend_from_slice(&frame[at..]);
@@ -1210,8 +1215,18 @@ impl<'a> ResponseCreate<'a> {
                 .responses_gateway
                 .as_deref()
                 .and_then(crate::client::transport::ResponsesGateway::vercel_provider_options),
+            wire: &profile.wire,
         }
     }
+}
+
+fn input_at(frame: &[u8]) -> Result<usize, serde_json::Error> {
+    const INPUT: &[u8] = b"\"input\":[";
+    memchr::memmem::find(frame, INPUT)
+        .map(|at| at + INPUT.len())
+        .ok_or_else(|| {
+            <serde_json::Error as serde::ser::Error>::custom("a Responses request has no input")
+        })
 }
 
 #[derive(Clone, Copy, Serialize)]

@@ -132,6 +132,12 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
+    pub const fn websocket_message_bytes_max(mut self, bytes: u64) -> Self {
+        self.config.websocket_message_bytes_max = Some(bytes);
+        self
+    }
+
+    #[must_use]
     pub const fn raw_api_events(mut self, enabled: bool) -> Self {
         self.config.raw_api_events = enabled;
         self

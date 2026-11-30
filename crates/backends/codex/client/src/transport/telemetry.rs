@@ -10,6 +10,7 @@ pub const TRANSPORT: &str = "responses_websocket_v2";
 
 pub(crate) enum ApiEventData<'a> {
     Encoded(&'a str),
+    Outgoing(&'a crate::client::transport::OutgoingRequest),
     Received(&'a str),
 }
 
@@ -18,7 +19,14 @@ impl Serialize for ApiEventData<'_> {
     where
         S: Serializer,
     {
-        let (Self::Encoded(text) | Self::Received(text)) = self;
+        let owned;
+        let text = match self {
+            Self::Encoded(text) | Self::Received(text) => *text,
+            Self::Outgoing(request) => {
+                owned = request.text().map_err(serde::ser::Error::custom)?;
+                &owned
+            }
+        };
         if memchr::memchr2(b'\n', b'\r', text.as_bytes()).is_some() {
             let value = serde_json::from_str::<Value>(text).map_err(serde::ser::Error::custom)?;
             value.serialize(serializer)

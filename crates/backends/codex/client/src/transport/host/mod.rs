@@ -33,6 +33,19 @@ pub trait HostTransport: Send + Sync + 'static {
         Box::pin(async { Err(HostError::new("host HTTPS transport is unavailable")) })
     }
 
+    fn http_body<'a>(
+        &'a self,
+        request: HostConnectRequest<'a>,
+        body: layer::RequestBody,
+    ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        Box::pin(async move {
+            let bytes = body.collect().await?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|error| HostError::new(format!("request body: {error}")))?;
+            self.http(request, text).await
+        })
+    }
+
     fn sleep<'a>(&'a self, session_id: &'a str, duration: Duration) -> HostFuture<'a, ()>;
 }
 
@@ -41,12 +54,20 @@ pub async fn send_http(
     request: HostConnectRequest<'_>,
     body: &str,
 ) -> Result<HostHttpResponse, HostError> {
+    send_http_body(sender, request, body.as_bytes().to_vec().into()).await
+}
+
+pub async fn send_http_body(
+    sender: &dyn layer::Sender,
+    request: HostConnectRequest<'_>,
+    body: layer::RequestBody,
+) -> Result<HostHttpResponse, HostError> {
     let response = sender
         .send(layer::Request {
             method: nanocode_http::types::Method::POST,
             url: request.endpoint().to_owned(),
             headers: request.http_headers()?,
-            body: body.as_bytes().to_vec().into(),
+            body,
         })
         .await?;
     let (status, headers, mut stream, _) = response.into_parts();

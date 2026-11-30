@@ -15,6 +15,7 @@ autobenches = false
 
 [dependencies]
 nanocode-sync.workspace = true
+nanocode-bytes.workspace = true
 memchr.workspace = true
 nanocode-hedge.workspace = true
 nanocode-agent-types.workspace = true
@@ -31,7 +32,6 @@ nanocode-digest.workspace = true
 nanocode-trace.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-nanocode-bytes.workspace = true
 nanocode-io.workspace = true
 nanocode-tls.workspace = true
 nanocode-executor.workspace = true

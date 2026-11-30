@@ -10,7 +10,7 @@ use nanocode_http::types::header;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::client::RetryAfter;
-use crate::client::{EncodedRequest, ResponsesError, socket::ReceivedText};
+use crate::client::{ResponsesError, socket::ReceivedText, transport::OutgoingRequest};
 
 #[cfg(not(target_family = "wasm"))]
 const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
@@ -128,7 +128,7 @@ impl ResponsesHttp {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-        request: &EncodedRequest,
+        request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         if let Some((gateway, client)) = &self.chat_gateway {
             return match self.host.as_deref() {
@@ -140,13 +140,13 @@ impl ResponsesHttp {
                             auth,
                             session_id,
                             thread_id,
-                            request.json(),
+                            &request.text()?,
                         )
                         .await
                 }
                 None => {
                     gateway
-                        .send(client, api_base_url, auth, request.json())
+                        .send(client, api_base_url, auth, &request.text()?)
                         .await
                 }
             };
@@ -191,10 +191,10 @@ impl ResponsesHttp {
         {
             builder = builder.header(session.name(), session.value());
         }
-        let body = request.body();
         builder = if auth.mode() == OpenAiAuthMode::ChatGpt && self.gateway.is_none() {
+            let body = request.text()?.into_owned();
             let encoded = nanocode_platform::spawn_blocking(move || {
-                nanocode_zstd::compress(&body, ZSTD_LEVEL)
+                nanocode_zstd::compress(body.as_bytes(), ZSTD_LEVEL)
             })
             .await
             .map_err(|error| encode_error(&error))?
@@ -204,7 +204,7 @@ impl ResponsesHttp {
                 .header(header::CONTENT_ENCODING, "zstd")
                 .body(encoded)
         } else {
-            builder.body(body)
+            builder.body(request.request_body())
         };
         if auth.sends_bearer() {
             builder = builder.bearer_auth(auth.bearer());
@@ -614,7 +614,7 @@ impl ResponsesHttp {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-        request: &EncodedRequest,
+        request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         if let Some(gateway) = &self.chat_gateway {
             let host = self
@@ -628,7 +628,7 @@ impl ResponsesHttp {
                     auth,
                     session_id,
                     thread_id,
-                    request.json(),
+                    &request.text()?,
                 )
                 .await;
         }
@@ -652,7 +652,7 @@ impl ResponsesHttp {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-        request: &EncodedRequest,
+        request: &OutgoingRequest,
     ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
         let host = self
             .host
@@ -683,7 +683,7 @@ impl ResponsesHttp {
             connect = connect.without_responses_lite();
         }
         let response = host
-            .http(connect, request.json())
+            .http_body(connect, request.request_body())
             .await
             .map_err(map_host_error)?;
         let metadata = HttpMetadata {

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -10,10 +10,8 @@ pub struct EncodedRequest {
     responses_lite: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
 struct Shared(Arc<String>);
 
-#[cfg(not(target_family = "wasm"))]
 impl AsRef<[u8]> for Shared {
     fn as_ref(&self) -> &[u8] {
         self.0.as_bytes()
@@ -42,6 +40,42 @@ impl EncodedRequest {
             .map_err(ResponsesError::EncodeRequest)
     }
 
+    pub(crate) fn bounded(
+        request: &crate::client::responses::ResponseCreate<'_>,
+        limit: Option<u64>,
+    ) -> Result<Self, ResponsesError> {
+        let Some(limit) = limit else {
+            return Self::create(request);
+        };
+        let plan = request.plan().map_err(ResponsesError::EncodeRequest)?;
+        if let Some(plan) = &plan
+            && plan.length() > limit
+        {
+            return Err(ResponsesError::MessageTooLarge {
+                detail: format!(
+                    "{} bytes over the configured {limit}-byte WebSocket message limit",
+                    plan.length()
+                ),
+            });
+        }
+        let encoded = match plan {
+            Some(plan) => plan.materialize().map_err(ResponsesError::EncodeRequest)?,
+            None => request.encode().map_err(ResponsesError::EncodeRequest)?,
+        };
+        if encoded.len() as u64 > limit {
+            return Err(ResponsesError::MessageTooLarge {
+                detail: format!(
+                    "{} bytes over the configured {limit}-byte WebSocket message limit",
+                    encoded.len()
+                ),
+            });
+        }
+        Ok(Self {
+            json: Arc::new(encoded),
+            responses_lite: request.responses_lite(),
+        })
+    }
+
     #[must_use]
     pub fn json(&self) -> &str {
         &self.json
@@ -52,14 +86,94 @@ impl EncodedRequest {
         self.responses_lite
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn body(&self) -> nanocode_bytes::Bytes {
-        nanocode_bytes::Bytes::from_owner(Shared(Arc::clone(&self.json)))
-    }
-
     #[must_use]
     pub fn into_string(self) -> String {
         Arc::unwrap_or_clone(self.json)
+    }
+
+    pub(crate) fn request_body(&self) -> nanocode_http::layer::RequestBody {
+        nanocode_bytes::Bytes::from_owner(Shared(Arc::clone(&self.json))).into()
+    }
+}
+
+pub(crate) enum OutgoingRequest {
+    Text(EncodedRequest),
+    Plan {
+        plan: Arc<crate::client::responses::RequestPlan>,
+        responses_lite: bool,
+    },
+}
+
+impl OutgoingRequest {
+    pub(crate) fn planned(
+        request: &crate::client::responses::ResponseCreate<'_>,
+    ) -> Result<Self, ResponsesError> {
+        match request.plan().map_err(ResponsesError::EncodeRequest)? {
+            Some(plan) => Ok(Self::Plan {
+                plan: Arc::new(plan),
+                responses_lite: request.responses_lite(),
+            }),
+            None => EncodedRequest::create(request).map(Self::Text),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Self::Text(encoded) => encoded.json().len() as u64,
+            Self::Plan { plan, .. } => plan.length(),
+        }
+    }
+
+    pub(crate) const fn responses_lite(&self) -> bool {
+        match self {
+            Self::Text(encoded) => encoded.responses_lite(),
+            Self::Plan { responses_lite, .. } => *responses_lite,
+        }
+    }
+
+    pub(crate) fn text(&self) -> Result<Cow<'_, str>, ResponsesError> {
+        match self {
+            Self::Text(encoded) => Ok(Cow::Borrowed(encoded.json())),
+            Self::Plan { plan, .. } => plan
+                .materialize()
+                .map(Cow::Owned)
+                .map_err(ResponsesError::EncodeRequest),
+        }
+    }
+
+    pub(crate) fn input_text(&self) -> Result<Option<Cow<'_, str>>, ResponsesError> {
+        match self {
+            Self::Text(encoded) => {
+                Ok(crate::client::attempt::encoded_input(encoded.json()).map(Cow::Borrowed))
+            }
+            Self::Plan { plan, .. } => plan
+                .input_json()
+                .map(|input| Some(Cow::Owned(input)))
+                .map_err(ResponsesError::EncodeRequest),
+        }
+    }
+
+    pub(crate) fn request_body(&self) -> nanocode_http::layer::RequestBody {
+        match self {
+            Self::Text(encoded) => encoded.request_body(),
+            Self::Plan { plan, .. } => nanocode_http::layer::RequestBody::source(
+                crate::client::responses::PlanSource(Arc::clone(plan)),
+            ),
+        }
+    }
+}
+
+impl fmt::Display for OutgoingRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let plan = match self {
+            Self::Text(encoded) => return formatter.write_str(encoded.json()),
+            Self::Plan { plan, .. } => plan,
+        };
+        for chunk in plan.chunks() {
+            let chunk = chunk.map_err(|_| fmt::Error)?;
+            formatter.write_str(std::str::from_utf8(&chunk).map_err(|_| fmt::Error)?)?;
+        }
+        Ok(())
     }
 }
 

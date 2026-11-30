@@ -94,6 +94,8 @@ pub struct ModelConfig {
 
     pub websocket_warmup: bool,
 
+    pub websocket_message_bytes_max: Option<u64>,
+
     pub raw_api_events: bool,
 
     pub tool_input_deltas: bool,
@@ -449,6 +451,7 @@ impl ModelConfig {
             compaction_thinking: None,
             responses_transport: ResponsesTransport::default(),
             websocket_warmup: false,
+            websocket_message_bytes_max: None,
             raw_api_events: false,
             tool_input_deltas: false,
             hedging: None,

@@ -4,7 +4,7 @@ use nanocode_hedge::HedgeOutcome;
 use nanocode_platform::Instant;
 
 use crate::client::{
-    AgentEventKind, EncodedRequest, OpenAiAuthMode, ResponsesError, ResponsesTransport,
+    AgentEventKind, OpenAiAuthMode, ResponsesError, ResponsesTransport,
     http::{HttpMetadata, ResponsesHttpStream},
     socket::ReceivedText,
     telemetry::{ApiEvent, ApiEventData, elapsed_ns},
@@ -14,7 +14,7 @@ use crate::client::{
         service_error::FailurePhase,
         stream::{self, ResponseEventSource},
     },
-    transport::error::Credentials,
+    transport::{OutgoingRequest, error::Credentials},
 };
 
 use super::super::{
@@ -38,15 +38,14 @@ pub(crate) async fn run(
         ));
     }
     let encode_started_at = Instant::now();
-    let encoded = service.encode_request(
+    let encoded = service.plan_request(
         connection.turn_state.as_deref(),
         connection.generation,
         request,
-        ResponsesTransport::Https,
         false,
     )?;
     let encode_duration_ns = elapsed_ns(encode_started_at);
-    let request_bytes = encoded.json().len();
+    let request_bytes = usize::try_from(encoded.bytes()).unwrap_or(usize::MAX);
     let transport = ResponsesTransport::Https.as_str();
     let span = nanocode_trace::Span::current();
     span.record("request.bytes", request_bytes);
@@ -57,10 +56,15 @@ pub(crate) async fn run(
         transport,
         phase = request.kind.phase(),
         model.call_index = request.call_index,
-        api.request = %encoded.json(),
+        api.request = %encoded,
         "OpenAI Responses API request"
     );
-    request.trace_encoded_input(encoded.json());
+    if request.traces_input() {
+        let input = encoded
+            .input_text()
+            .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Encode, 0))?;
+        request.trace_input(input.as_deref());
+    }
     request.observer.emit(
         AgentEventKind::ApiEvent,
         ApiEvent {
@@ -68,7 +72,7 @@ pub(crate) async fn run(
             transport,
             phase: request.kind.phase(),
             model_call_index: request.call_index,
-            event: ApiEventData::Encoded(encoded.json()),
+            event: ApiEventData::Outgoing(&encoded),
         },
     )?;
     let send_started_at = Instant::now();
@@ -90,13 +94,7 @@ pub(crate) async fn run(
                     )),
                     || {
                         Some(Box::pin(async {
-                            let encoded = service.encode_request(
-                                None,
-                                generation,
-                                request,
-                                ResponsesTransport::Https,
-                                true,
-                            )?;
+                            let encoded = service.plan_request(None, generation, request, true)?;
                             open(
                                 service,
                                 request,
@@ -215,7 +213,7 @@ struct Opened {
 async fn open(
     service: &ResponsesService,
     request: &ResponsesAttempt,
-    encoded: &EncodedRequest,
+    encoded: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
     primed: bool,
@@ -250,7 +248,7 @@ async fn send_with_auth_recovery(
     service: &ResponsesService,
     session_id: &str,
     thread_id: &str,
-    request: &EncodedRequest,
+    request: &OutgoingRequest,
     credentials: &mut Credentials,
     turn_state: Option<&str>,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
