@@ -10,6 +10,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod chains;
 mod purge;
+mod rows_copy;
 
 const STATES: usize = 3;
 const OWNERS_MIN: u64 = 3;
@@ -51,10 +52,12 @@ pub enum DurableMutation {
     PurgeFinishesEarly,
     PayloadMissingUntyped,
     WrappedSourceSkipped,
+    CopyDropsLegacy,
+    DropSkipsCopyCheck,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -67,6 +70,8 @@ impl DurableMutation {
         Self::PurgeFinishesEarly,
         Self::PayloadMissingUntyped,
         Self::WrappedSourceSkipped,
+        Self::CopyDropsLegacy,
+        Self::DropSkipsCopyCheck,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -89,6 +94,8 @@ impl DurableMutation {
             Self::PurgeFinishesEarly => "purge_finishes_early",
             Self::PayloadMissingUntyped => "payload_missing_untyped",
             Self::WrappedSourceSkipped => "wrapped_source_skipped",
+            Self::CopyDropsLegacy => "copy_drops_legacy",
+            Self::DropSkipsCopyCheck => "drop_skips_copy_check",
         }
     }
 
@@ -1115,6 +1122,11 @@ fn run_seed(seed: u64, mutation: DurableMutation) -> Outcome {
     }
     if world.wrong.is_none()
         && let Err(wrong) = chains::run(seed, mutation)
+    {
+        world.wrong = Some(wrong);
+    }
+    if world.wrong.is_none()
+        && let Err(wrong) = rows_copy::run(seed, mutation)
     {
         world.wrong = Some(wrong);
     }
