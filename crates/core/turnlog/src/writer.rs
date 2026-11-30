@@ -1229,10 +1229,12 @@ struct Chains {
     held: BTreeMap<u64, (u64, History)>,
     plains: Plains,
     reads: Reads,
+    streamed: bool,
 }
 
 impl Chains {
     fn clear(&mut self, reading: bool) {
+        self.streamed = false;
         let per_job = crate::sim::mutated(crate::sim::Mutation::ReadsPerJob);
         if !reading || per_job {
             self.held.clear();
@@ -1249,12 +1251,27 @@ impl Chains {
         self.plains.clear();
     }
 
+    fn pressed(&mut self) {
+        self.reads = Reads::default();
+        self.plains.make_room(self.plains.budget.waiting_bytes());
+    }
+
     fn budgeted(&mut self, budget: Budget) {
         self.release();
         self.plains.budget = budget;
     }
 
     fn idled(&mut self) {
+        if std::mem::take(&mut self.streamed) {
+            assert!(
+                self.plains.budget.is_bounded(),
+                "only a budgeted stored read keeps its chains past its job"
+            );
+            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
+                self.reads = Reads::default();
+            }
+            return;
+        }
         self.held.clear();
         self.plains.clear();
         if self.plains.budget.is_bounded()
@@ -1296,10 +1313,11 @@ struct Plains {
     held: Option<Reservation>,
     kept: VecDeque<u64>,
     rows: BTreeMap<u64, (u64, String)>,
+    touched: BTreeSet<u64>,
 }
 
 impl Plains {
-    fn section(&self, stored: &[(u64, String)]) -> Result<Option<Vec<Record>>, StoreError> {
+    fn section(&mut self, stored: &[(u64, String)]) -> Result<Option<Vec<Record>>, StoreError> {
         let mut records = Vec::new();
         for (seq, body) in stored {
             if body.starts_with(PART) {
@@ -1308,6 +1326,7 @@ impl Plains {
             let Some((_, plain)) = self.rows.get(seq) else {
                 return Ok(None);
             };
+            self.touched.insert(*seq);
             crate::record::each(plain, |record| {
                 records.push(record);
                 Ok(())
@@ -1321,6 +1340,7 @@ impl Plains {
         self.held = None;
         self.kept.clear();
         self.rows.clear();
+        self.touched.clear();
         self.count();
     }
 
@@ -1347,7 +1367,7 @@ impl Plains {
             return;
         }
         if self.budget.is_pressed() {
-            self.clear();
+            self.make_room(self.budget.waiting_bytes());
             return;
         }
         while self.bytes + plain.len() > bytes_max && self.drop_oldest() {}
@@ -1357,6 +1377,7 @@ impl Plains {
         self.bytes += plain.len();
         self.kept.push_back(seq);
         self.rows.insert(seq, (keyframe, plain.to_owned()));
+        self.touched.insert(seq);
         self.count();
         assert!(
             self.bytes <= bytes_max,
@@ -1385,10 +1406,45 @@ impl Plains {
         }
     }
 
+    fn keep_touched(&mut self) {
+        let touched = std::mem::take(&mut self.touched);
+        assert!(
+            touched.len() <= self.rows.len(),
+            "only kept plain rows count as touched"
+        );
+        let mut kept = VecDeque::with_capacity(touched.len());
+        for seq in std::mem::take(&mut self.kept) {
+            if touched.contains(&seq) {
+                kept.push_back(seq);
+            } else if let Some((_, dropped)) = self.rows.remove(&seq) {
+                self.bytes -= dropped.len();
+            }
+        }
+        self.kept = kept;
+        if let Some(held) = &mut self.held {
+            held.shrink(self.bytes as u64);
+        }
+        self.count();
+        assert!(
+            self.kept.len() == self.rows.len(),
+            "kept plain rows list every row"
+        );
+    }
+
+    fn make_room(&mut self, bytes: u64) {
+        let target = (self.bytes as u64).saturating_sub(bytes);
+        while self.bytes as u64 > target && self.drop_oldest() {}
+        assert!(
+            self.bytes as u64 <= target,
+            "kept plain rows shrink by the bytes asked for or empty"
+        );
+    }
+
     fn drop_oldest(&mut self) -> bool {
         let Some(oldest) = self.kept.pop_front() else {
             return false;
         };
+        self.touched.remove(&oldest);
         if let Some((_, dropped)) = self.rows.remove(&oldest) {
             self.bytes -= dropped.len();
             self.count();
@@ -3893,13 +3949,13 @@ async fn next_job(
         }
         let pressed = std::pin::pin!(budget.pressure());
         if budget.is_pressed() {
-            writing.writer.chains.release();
+            writing.writer.chains.pressed();
             writing.count_cached();
         }
         match select(std::pin::pin!(letters.recv()), pressed).await {
             Either::Left((job, _)) => return job,
             Either::Right(((), _)) => {
-                writing.writer.chains.release();
+                writing.writer.chains.pressed();
                 writing.count_cached();
             }
         }
@@ -4902,13 +4958,7 @@ impl Writing {
             let (taken, bytes) = batched(&self.writer.fold, batch, batch_bytes);
             let reserved = match budget.try_reserve(bytes) {
                 Some(reserved) => reserved,
-                None => {
-                    self.writer.chains.release();
-                    budget
-                        .reserve(bytes)
-                        .await
-                        .expect("a batch reserves at most the whole budget")
-                }
+                None => self.batch_reserved(&budget, bytes).await,
             };
             values.extend(self.stored_batch(&batch[..taken]).await?);
             if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
@@ -4921,7 +4971,23 @@ impl Writing {
             values.len() == owners.len(),
             "a budgeted read returns one value per owner"
         );
+        if !crate::sim::mutated(crate::sim::Mutation::PlainsUnshared) {
+            self.writer.chains.plains.keep_touched();
+        }
+        self.writer.chains.streamed = true;
         Ok(values)
+    }
+
+    async fn batch_reserved(&mut self, budget: &Budget, bytes: u64) -> Reservation {
+        self.writer.chains.plains.make_room(bytes);
+        if let Some(reserved) = budget.try_reserve(bytes) {
+            return reserved;
+        }
+        self.writer.chains.release();
+        budget
+            .reserve(bytes)
+            .await
+            .expect("a batch reserves at most the whole budget")
     }
 
     async fn stored_batch(&mut self, owners: &[String]) -> Result<Vec<Option<String>>, StoreError> {
