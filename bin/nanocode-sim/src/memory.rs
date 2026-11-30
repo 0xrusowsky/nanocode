@@ -1714,7 +1714,7 @@ impl Model {
                 marker.feed(&chunk);
             }
             bytes += chunk.len();
-            tail.extend_from_slice(&chunk);
+            tail.extend_from_slice(&chunk[chunk.len().saturating_sub(TAIL_BYTES)..]);
             tail.drain(..tail.len().saturating_sub(TAIL_BYTES));
         }
         assert_eq!(
