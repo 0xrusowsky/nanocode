@@ -43,9 +43,9 @@ const EARLIER: &str = "Earlier questions and answers in this side conversation, 
 
 pub const SIDE_AGENT: &str = "btw:";
 
-const SIDE_COMMANDS: [&str; 15] = [
-    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "mouse", "help", "keys",
-    "quit", "exit", "reload", "restart",
+const SIDE_COMMANDS: [&str; 16] = [
+    "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help",
+    "keys", "quit", "exit", "reload", "restart",
 ];
 
 pub fn prompt_display(text: &str) -> &str {
@@ -240,6 +240,26 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_quiet(&mut self) {
+        self.quiet = !self.quiet;
+        let quiet = self.quiet;
+        self.transcript.set_quiet(quiet);
+        for view in self.views.values_mut() {
+            view.transcript.set_quiet(quiet);
+        }
+        if let Some(pane) = self.panes.side.as_mut() {
+            pane.transcript.set_quiet(quiet);
+            for view in pane.views.values_mut() {
+                view.transcript.set_quiet(quiet);
+            }
+        }
+        self.flash(if quiet {
+            "quiet: one line per reasoning step and tool call · ctrl+o expands · /quiet restores"
+        } else {
+            "quiet off: tools and reasoning show their previews"
+        });
+    }
+
     pub(crate) fn active_transcript(&mut self) -> &mut Transcript {
         let side = self.panes.active;
         self.pane_transcript(side)
@@ -345,6 +365,7 @@ impl App {
             collapsed_preview_lines: TOOL_PREVIEW_LINES,
             collapsed_diff_lines: DIFF_PREVIEW_LINES,
         });
+        transcript.set_quiet(self.quiet);
         transcript.push(CellKind::Notice(
             NoticeLevel::Info,
             match owner {

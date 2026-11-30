@@ -1,4 +1,4 @@
-pub const COMMANDS: [(&str, &str); 37] = [
+pub const COMMANDS: [(&str, &str); 38] = [
     (
         "/model",
         "choose the model, thinking and speed for a new thread; tempo/<model> runs on the Tempo gateway; /default saves them for every new session",
@@ -61,6 +61,10 @@ pub const COMMANDS: [(&str, &str); 37] = [
         "list, connect, listen, select or disconnect hands",
     ),
     ("/expand", "expand or collapse tools and reasoning"),
+    (
+        "/quiet",
+        "toggle one line per reasoning step and tool call for this session; failures keep their output",
+    ),
     ("/mouse", "toggle mouse capture for native text selection"),
     ("/help", "show key bindings"),
     ("/clear", "start a new session"),

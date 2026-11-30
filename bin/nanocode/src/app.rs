@@ -296,6 +296,7 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub tree: AgentTree,
     pub show_tree: bool,
+    pub quiet: bool,
     pub show_panel: bool,
     pub(crate) panel_refresh: bool,
     pub theme: Theme,
@@ -2237,8 +2238,14 @@ impl App {
             KeyCode::Char('d') if control => self.command("model"),
             KeyCode::Char('s') if control => self.command("thinking"),
             KeyCode::Char('o') if control => {
-                let mode = self.active_transcript().cycle_mode();
-                self.flash(format!("tools: {} · ctrl+o cycles", mode.label()));
+                let transcript = self.active_transcript();
+                let mode = transcript.cycle_mode();
+                let label = if transcript.is_quiet() && !transcript.expanded() {
+                    "quiet"
+                } else {
+                    mode.label()
+                };
+                self.flash(format!("tools: {label} · ctrl+o cycles"));
             }
             KeyCode::Char('t') if control => self.show_tree = !self.show_tree,
             KeyCode::Char('r') if control => self.open_recent_prompts(),
@@ -2715,6 +2722,7 @@ impl App {
                 None => self.flash("no session yet; send a message to start one"),
             },
             "expand" => self.active_transcript().toggle_expanded(),
+            "quiet" => self.toggle_quiet(),
             "agent" | "focus" => self.focus_command(Scope::Main, argument),
             "theme" if argument.is_empty() => self.open_theme_picker(),
             "theme" => self.set_theme(argument),

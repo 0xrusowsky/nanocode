@@ -24,7 +24,7 @@ use crate::{
 
 pub const STATUS_VISIBLE: Duration = Duration::from_secs(4);
 
-pub const BINDINGS: [Binding; 37] = [
+pub const BINDINGS: [Binding; 38] = [
     Binding {
         keys: "enter",
         action: "send · steer into the running turn",
@@ -100,6 +100,10 @@ pub const BINDINGS: [Binding; 37] = [
     Binding {
         keys: "ctrl+o",
         action: "cycle tools and reasoning: collapsed → beautified → raw",
+    },
+    Binding {
+        keys: "/quiet",
+        action: "one line per reasoning step and tool call; failures keep their output",
     },
     Binding {
         keys: "ctrl+t · /agents",

@@ -196,6 +196,7 @@ struct CacheKey {
     revision: u64,
     mode: DisplayMode,
     reasoning: bool,
+    quiet: bool,
 }
 
 struct Layout {
@@ -319,6 +320,7 @@ pub struct Transcript {
     scroll: usize,
     mode: DisplayMode,
     reasoning: bool,
+    quiet: bool,
     policy: TranscriptPolicy,
     last_height: usize,
     last_total: Option<usize>,
@@ -345,6 +347,7 @@ impl Transcript {
             scroll: 0,
             mode: DisplayMode::Collapsed,
             reasoning: true,
+            quiet: false,
             policy,
             last_height: 0,
             last_total: None,
@@ -562,6 +565,16 @@ impl Transcript {
     }
 
     #[must_use]
+    pub const fn is_quiet(&self) -> bool {
+        self.quiet
+    }
+
+    pub const fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+        self.last_total = None;
+    }
+
+    #[must_use]
     pub const fn is_following(&self) -> bool {
         self.scroll == 0
     }
@@ -773,6 +786,7 @@ impl Transcript {
             revision: self.cells[index].revision,
             mode: self.mode,
             reasoning: self.reasoning,
+            quiet: self.quiet,
         }
     }
 
@@ -824,7 +838,8 @@ impl Transcript {
             let reusable = cell.appended
                 && layout.key.width == width
                 && layout.key.mode == key.mode
-                && layout.key.reasoning == key.reasoning;
+                && layout.key.reasoning == key.reasoning
+                && layout.key.quiet == key.quiet;
             (
                 layout.highlights,
                 layout.stable.filter(|_| reusable),
@@ -839,15 +854,22 @@ impl Transcript {
             width,
             theme,
             mode: self.mode,
-            reasoning: self.reasoning || self.mode != DisplayMode::Collapsed,
+            reasoning: (self.reasoning && !self.quiet) || self.mode != DisplayMode::Collapsed,
+            quiet: self.quiet && self.mode == DisplayMode::Collapsed,
             preview: self.policy.collapsed_preview_lines,
             diff_preview: self.policy.collapsed_diff_lines,
         };
+        let tight = context.quiet
+            && is_step(&cell.kind)
+            && index
+                .checked_sub(1)
+                .and_then(|previous| self.cells.get(previous))
+                .is_some_and(|previous| is_step(&previous.kind));
         let (rows, stable) = context
             .stream(&cell.kind, index, stable, &mut highlights)
             .unwrap_or_else(|| {
                 let mut out = Output::default();
-                if index > 0 {
+                if index > 0 && !tight {
                     out.push(Line::default(), None);
                 }
                 context.render(&cell.kind, &mut out, &mut formatted);
@@ -1296,6 +1318,7 @@ struct RenderContext<'a> {
     theme: &'a Theme,
     mode: DisplayMode,
     reasoning: bool,
+    quiet: bool,
     preview: usize,
     diff_preview: usize,
 }
@@ -1564,15 +1587,16 @@ impl RenderContext<'_> {
                 let summary =
                     sanitize_terminal_text_inline(text.trim().lines().next().unwrap_or_default())
                         .into_owned();
-                let summary = summary.trim_matches('*').trim().to_owned();
-                let mut collapsed = vec![Span::styled("∴ thinking", style)];
+                let (label, separator, hint) = ("∴ thinking", " · ", "  (ctrl+o)");
+                let room = usize::from(self.width).saturating_sub(
+                    unicode::width(label) + unicode::width(separator) + unicode::width(hint),
+                );
+                let summary = unicode::ellipsize(summary.trim_matches('*').trim(), room);
+                let mut collapsed = vec![Span::styled(label, style)];
                 if !summary.is_empty() {
-                    collapsed.push(Span::styled(format!(" · {summary}"), style));
+                    collapsed.push(Span::styled(format!("{separator}{summary}"), style));
                 }
-                collapsed.push(Span::styled(
-                    "  (ctrl+o)",
-                    Style::default().fg(theme.border()),
-                ));
+                collapsed.push(Span::styled(hint, Style::default().fg(theme.border())));
                 let line = Line::from(collapsed);
                 for line in markdown::wrap_spans(&line.spans, self.width, true)
                     .into_iter()
@@ -1733,7 +1757,8 @@ impl RenderContext<'_> {
             .width
             .saturating_sub(u16::try_from(indent.len() + 4).unwrap_or(u16::MAX));
         let gutter = Style::default().fg(theme.border());
-        let show_input = !nested || !collapsed || tool.input_body == ToolBody::Diff;
+        let show_input =
+            !self.quiet && (!nested || !collapsed || tool.input_body == ToolBody::Diff);
         if show_input && !tool.input.trim().is_empty() {
             let part = Part::Input(id);
             let form = (tool.input_body, inner, self.mode);
@@ -1770,7 +1795,7 @@ impl RenderContext<'_> {
             DisplayMode::Raw if !tool.raw_output.is_empty() => tool.raw_output.as_str(),
             _ => tool.output.as_str(),
         };
-        let show_output = !nested || !collapsed || tool.unsuccessful();
+        let show_output = (!nested && !self.quiet) || !collapsed || tool.unsuccessful();
         if show_output && !output.trim().is_empty() {
             let (body, language) = if self.mode == DisplayMode::Raw {
                 (ToolBody::Text, "")
@@ -2197,6 +2222,10 @@ fn trim_url(mut url: &str) -> &str {
         }
         url = &url[..url.len() - 1];
     }
+}
+
+const fn is_step(kind: &CellKind) -> bool {
+    matches!(kind, CellKind::Reasoning(_) | CellKind::Tool(_))
 }
 
 fn part_text<'a>(kind: &'a CellKind, part: &Part, mode: DisplayMode) -> Option<Cow<'a, str>> {

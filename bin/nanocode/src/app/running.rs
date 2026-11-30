@@ -32,6 +32,7 @@ pub(super) fn run(
             overlay: None,
             tree: AgentTree::default(),
             show_tree: true,
+            quiet: false,
             show_panel: true,
             panel_refresh: false,
             theme: Theme::default(),

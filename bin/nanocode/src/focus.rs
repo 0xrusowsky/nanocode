@@ -98,14 +98,16 @@ pub struct FocusReady {
 }
 
 impl SubagentView {
-    fn new(role: String, model: Option<String>) -> Self {
+    fn new(role: String, model: Option<String>, quiet: bool) -> Self {
+        let mut transcript = Transcript::new(TranscriptPolicy {
+            collapsed_preview_lines: TOOL_PREVIEW_LINES,
+            collapsed_diff_lines: DIFF_PREVIEW_LINES,
+        });
+        transcript.set_quiet(quiet);
         Self {
             role,
             model,
-            transcript: Transcript::new(TranscriptPolicy {
-                collapsed_preview_lines: TOOL_PREVIEW_LINES,
-                collapsed_diff_lines: DIFF_PREVIEW_LINES,
-            }),
+            transcript,
             mapper: EventMapper::subagent(),
             loading: false,
         }
@@ -182,11 +184,13 @@ impl App {
                 .panes
                 .learn_agent(descriptor.id, descriptor.role.clone()),
         }
+        let quiet = self.quiet;
         if let Some(views) = self.scope_views_mut(scope) {
             views.entry(descriptor.id).or_insert_with(|| {
                 SubagentView::new(
                     descriptor.role.clone(),
                     descriptor.model.as_ref().map(ToString::to_string),
+                    quiet,
                 )
             });
         }
@@ -385,10 +389,11 @@ impl App {
         let Some(scope) = self.scope_of(&root) else {
             return;
         };
+        let quiet = self.quiet;
         let Some(view) = self.scope_views_mut(scope).map(|views| {
             views
                 .entry(id)
-                .or_insert_with(|| SubagentView::new(role, model))
+                .or_insert_with(|| SubagentView::new(role, model, quiet))
         }) else {
             return;
         };
@@ -673,9 +678,10 @@ impl App {
             }
             self.mapper.learn_agent(id, entry.role.clone());
             let model = entry.model.as_ref().map(ToString::to_string);
+            let quiet = self.quiet;
             self.views
                 .entry(id)
-                .or_insert_with(|| SubagentView::new(entry.role.clone(), model.clone()));
+                .or_insert_with(|| SubagentView::new(entry.role.clone(), model.clone(), quiet));
             if focus == Some(id) {
                 self.focus_on(Scope::Main, id);
             }
