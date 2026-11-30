@@ -31,6 +31,18 @@ flowchart LR
 
 Older pins name github.com/gakonst/nanocode-ts: that repository moved to nanocodexyz/nanocode-ts and the URL redirects, so the same build-<short> tarball serves both. Prefer the nanocodexyz URL when bumping.
 
+## Signing the computer use app
+
+The darwin lanes ship `nanocode-cua-app-<triple>.<sha>.zip`: Nanocode Computer Use.app (`xyz.nanocode.computer-use`), signed with the project's Developer ID and notarized, which `install` unpacks beside `nc` and `nc cua install` copies to `~/Applications`. macOS keeps its Accessibility and Screen Recording grants across updates because every release carries the same team signature. The lanes refuse to build without it.
+
+One-time setup on the Mac that builds the darwin lanes, by the holder of the Apple Developer account:
+
+1. Write the team's 10-character Team ID to `crates/integrations/computer/team-id` and commit it. Builds embed it and `nc cua install` accepts only an app signed by that team.
+2. Import the Developer ID Application certificate and its private key into the login keychain: `security import developer-id.p12 -k ~/Library/Keychains/login.keychain-db -T /usr/bin/codesign`. `security find-identity -v -p codesigning` must list exactly one "Developer ID Application: … (TEAMID)".
+3. Store notarization credentials under the profile the lanes use, with an App Store Connect API key: `xcrun notarytool store-credentials nanocode-notary --key AuthKey_<KEYID>.p8 --key-id <KEYID> --issuer <ISSUER-UUID>`.
+
+Each lane then signs with the hardened runtime and a timestamp, notarizes, staples, and checks the app with `nanocode-cua-driver verify-app` and `spctl` before packing it. Builds without a release app (`cargo build`, Nix) fall back to an ad hoc signature, which macOS forgets on every rebuild.
+
 ## Bumping to a new core build
 
 One command, from a nanocode checkout on a machine with Cloudflare and Vercel logins, gh, node, pnpm and clang 22:

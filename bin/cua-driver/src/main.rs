@@ -30,11 +30,23 @@ async fn run() -> ExitCode {
         [bundle::SERVE, socket] => embedded::serve_socket(std::path::Path::new(socket)).await,
         ["install-app", driver] => bundle::install(std::path::Path::new(driver))
             .await
-            .map(|app| println!("{}: {}", bundle::NAME, app.display())),
+            .map(|(app, signature)| match signature {
+                bundle::Signature::Release => println!("{}: {}", bundle::NAME, app.display()),
+                bundle::Signature::AdHoc => println!(
+                    "{}: {} (signed ad hoc: this nanocode was built without the release app, so macOS forgets its permissions whenever it is rebuilt)",
+                    bundle::NAME,
+                    app.display()
+                ),
+            }),
+        ["write-app", app, driver] => {
+            bundle::write(std::path::Path::new(app), std::path::Path::new(driver)).await
+        }
+        ["verify-app", app] => bundle::verify(std::path::Path::new(app)).await,
+        ["requirement"] => bundle::requirement().map(|requirement| println!("{requirement}")),
         ["permissions"] => permissions(false).await,
         ["request-permissions"] => permissions(true).await,
         _ => Err(format!(
-            "usage: nanocode-cua-driver mcp | permissions | request-permissions | install-app DRIVER | {} SOCKET",
+            "usage: nanocode-cua-driver mcp | permissions | request-permissions | install-app DRIVER | write-app APP DRIVER | verify-app APP | requirement | {} SOCKET",
             bundle::SERVE
         )),
     };

@@ -26,7 +26,7 @@ pub fn path() -> Result<PathBuf, String> {
         .join(format!("{NAME}.app")))
 }
 
-fn info() -> String {
+fn info_text() -> String {
     let version = env!("CARGO_PKG_VERSION");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -58,7 +58,7 @@ pub async fn installed() -> Result<Option<PathBuf>, String> {
     match fs::read_to_string(app.join("Contents/Info.plist")).await {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot read {}: {error}", app.display())),
-        Ok(text) if text == info() => Ok(Some(app)),
+        Ok(text) if text == info_text() => Ok(Some(app)),
         Ok(_) => Err(format!(
             "{} is not this nanocode's ({}): run nc cua install",
             app.display(),
@@ -67,10 +67,100 @@ pub async fn installed() -> Result<Option<PathBuf>, String> {
     }
 }
 
-pub async fn install(driver: &Path) -> Result<PathBuf, String> {
+pub const SHIPPED: &str = "nanocode-cua.app";
+
+pub enum Signature {
+    Release,
+    AdHoc,
+}
+
+fn team() -> Option<&'static str> {
+    Some(include_str!("../team-id").trim()).filter(|team| !team.is_empty())
+}
+
+pub fn requirement() -> Result<String, String> {
+    let team = team().ok_or("crates/integrations/computer/team-id names no Apple team, so no build can carry a release signature for the computer use app")?;
+    Ok(format!(
+        "anchor apple generic and identifier \"{IDENTIFIER}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team}\""
+    ))
+}
+
+async fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .await
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "{program} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+pub async fn verify(app: &Path) -> Result<(), String> {
+    let info = fs::read_to_string(app.join("Contents/Info.plist"))
+        .await
+        .map_err(|error| format!("cannot read {}: {error}", app.display()))?;
+    if info != info_text() {
+        return Err(format!(
+            "{} is not this nanocode's ({}) computer use app",
+            app.display(),
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    let requirement = format!("-R={}", requirement()?);
+    tool(
+        "/usr/bin/codesign",
+        &[
+            "--verify".as_ref(),
+            "--strict".as_ref(),
+            requirement.as_ref(),
+            app.as_os_str(),
+        ],
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "{} does not carry nanocode's release signature: {error}",
+            app.display()
+        )
+    })
+}
+
+pub async fn write(app: &Path, driver: &Path) -> Result<(), String> {
+    let failed =
+        |what: &str, error: std::io::Error| format!("cannot {what} {}: {error}", app.display());
+    let executable = app.join("Contents/MacOS");
+    fs::create_dir_all(&executable)
+        .await
+        .map_err(|error| failed("create", error))?;
+    fs::write(app.join("Contents/Info.plist"), info_text())
+        .await
+        .map_err(|error| failed("write", error))?;
+    fs::copy(driver, executable.join(EXECUTABLE))
+        .await
+        .map_err(|error| failed("copy the driver into", error))?;
+    Ok(())
+}
+
+pub async fn install(driver: &Path) -> Result<(PathBuf, Signature), String> {
     let app = path()?;
     let failed =
         |what: &str, error: std::io::Error| format!("cannot {what} {}: {error}", app.display());
+    let shipped = driver
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", driver.display()))?
+        .join(SHIPPED);
+    let release = fs::try_exists(&shipped)
+        .await
+        .map_err(|error| format!("cannot read {}: {error}", shipped.display()))?;
+    if release {
+        verify(&shipped).await?;
+    }
     match fs::read_to_string(app.join("Contents/Info.plist")).await {
         Ok(text) if text.contains(&format!("<string>{IDENTIFIER}</string>")) => {
             fs::remove_dir_all(&app)
@@ -88,30 +178,30 @@ pub async fn install(driver: &Path) -> Result<PathBuf, String> {
                 && !fs::try_exists(&app).await.unwrap_or(true) => {}
         Err(error) => return Err(failed("read", error)),
     }
-    let executable = app.join("Contents/MacOS");
-    fs::create_dir_all(&executable)
-        .await
-        .map_err(|error| failed("create", error))?;
-    fs::write(app.join("Contents/Info.plist"), info())
-        .await
-        .map_err(|error| failed("write", error))?;
-    fs::copy(driver, executable.join(EXECUTABLE))
-        .await
-        .map_err(|error| failed("copy the driver into", error))?;
-    let signed = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-", "--identifier", IDENTIFIER])
-        .arg(&app)
-        .output()
-        .await
-        .map_err(|error| failed("sign", error))?;
-    if !signed.status.success() {
-        return Err(format!(
-            "codesign could not sign {}: {}",
-            app.display(),
-            String::from_utf8_lossy(&signed.stderr).trim()
-        ));
+    if release {
+        if let Some(parent) = app.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|error| failed("create the folder of", error))?;
+        }
+        tool("/usr/bin/ditto", &[shipped.as_os_str(), app.as_os_str()]).await?;
+        verify(&app).await?;
+        return Ok((app, Signature::Release));
     }
-    Ok(app)
+    write(&app, driver).await?;
+    tool(
+        "/usr/bin/codesign",
+        &[
+            "--force".as_ref(),
+            "--sign".as_ref(),
+            "-".as_ref(),
+            "--identifier".as_ref(),
+            IDENTIFIER.as_ref(),
+            app.as_os_str(),
+        ],
+    )
+    .await?;
+    Ok((app, Signature::AdHoc))
 }
 
 pub async fn launch(app: &Path) -> Result<UnixStream, String> {
