@@ -651,6 +651,7 @@ pub(super) fn run_rounds<'a>(
                 .fact_model(
                     cursor.operation.as_deref().unwrap_or_default(),
                     &response.message,
+                    response.record.as_ref(),
                     response.replayed,
                 )
                 .await?;

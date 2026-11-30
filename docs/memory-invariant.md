@@ -55,7 +55,7 @@ bin/nanocode-sim/memory-mutations.sh                          # the mutations th
 
 A gated line also carries `peak_bytes=N margin_bytes=M`. A step's peak is the largest live heap the counting allocator saw during it, with no baseline subtracted. A step whose peak passes `N + M` breaches `PEAK`.
 
-A line may also set its own case: `turns=N`, `rounds=N`, `profile=P` (a `--size-profile` name) and `rule=index`. The index rule drops the history term: retained must stay under `M x messages + C`, for a session that keeps an index over its stored messages instead of their bytes. A `combo=report` line runs and prints its verdict but never fails the check, for a case that does not hold on master yet.
+A line may also set its own case: `turns=N`, `rounds=N`, `profile=P` (a `--size-profile` name) and `rule=index`. The index rule drops the history term: retained must stay under `M x messages + C`, for a session that keeps an index over its stored messages instead of their bytes. A `combo=report` line runs and prints its verdict but never fails the check, for a case that does not hold on master yet. `budget=BYTES` runs log mode under `SessionStore::with_memory_budget`, with the Claude formats and `model_out_refs` released. `--scenario memory` runs a report line with a budget and fails it only on a broken wire prefix or a model output that keeps its content in the fact log.
 
 `peak_bytes` is the largest step peak of the combo on master, under the defaults, in the order nc-build runs the combos. `margin_bytes` comes from the spread of repeated runs, and the file's header records how. Measure again and update the line when a change moves a combo's peak.
 

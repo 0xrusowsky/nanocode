@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{
-    Base, BlockRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError, Input, InputKind,
-    Intent, IntentTarget, Marker, ModelOut, Seen, TurnStatus,
+    Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
+    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
 use nanocode_tool_host::{
     ToolOutput,
@@ -12,6 +12,7 @@ use nanocode_tool_host::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
+use super::Referenced;
 use crate::{ContentBlock, Message, MessageResponse, MessagesRequest, Role, ToolResultContent};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -467,20 +468,25 @@ impl ClaudeFold {
         Ok(())
     }
 
-    fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
-        let response: MessageResponse = decode(seq, "response", out.response)?;
-        if response.role != Role::Assistant {
-            return Err(rejected(seq, "a Claude response role is not assistant"));
-        }
-        self.previous_message_id = Some(response.id.clone());
-        if let Some(id) = response
-            .container
-            .as_ref()
+    fn carried(&mut self, id: &str, container: Option<&Value>) {
+        self.previous_message_id = Some(id.to_owned());
+        if let Some(id) = container
             .and_then(|container| container.get("id"))
             .and_then(Value::as_str)
         {
             self.container = Some(id.to_owned());
         }
+    }
+
+    fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
+        if let Some(content) = &out.content {
+            return self.referred(seq, out.response, content);
+        }
+        let response: MessageResponse = decode(seq, "response", out.response)?;
+        if response.role != Role::Assistant {
+            return Err(rejected(seq, "a Claude response role is not assistant"));
+        }
+        self.carried(&response.id, response.container.as_ref());
         match std::mem::take(&mut self.phase) {
             Phase::Ready => {
                 self.answer(seq, response.content);
@@ -494,6 +500,91 @@ impl ClaudeFold {
                     "a Claude response arrived before its round's tool results",
                 ))
             }
+        }
+    }
+
+    fn referred(
+        &mut self,
+        seq: u64,
+        response: &RawValue,
+        content: &ContentRef,
+    ) -> Result<(), FoldError> {
+        if !self.indexed {
+            return Err(rejected(
+                seq,
+                "a Claude response names its content by reference in a fold that keeps messages",
+            ));
+        }
+        let ContentRef::Record { digest, .. } = content;
+        let response: Referenced = decode(seq, "response by reference", response)?;
+        if response.role != Role::Assistant {
+            return Err(rejected(seq, "a Claude response role is not assistant"));
+        }
+        let ordered = response
+            .calls
+            .windows(2)
+            .all(|pair| pair[0].block < pair[1].block);
+        if !ordered {
+            return Err(rejected(
+                seq,
+                "a Claude response by reference lists its calls out of block order",
+            ));
+        }
+        self.carried(&response.id, response.container.as_ref());
+        match std::mem::take(&mut self.phase) {
+            Phase::Ready => {
+                let calls = response
+                    .calls
+                    .into_iter()
+                    .map(|call| Call {
+                        id: call.id,
+                        name: call.name,
+                        block: call.block,
+                        intended: false,
+                        output: false,
+                        result: None,
+                    })
+                    .collect();
+                self.answered(
+                    seq,
+                    calls,
+                    Kept::Indexed {
+                        digest: Some(*digest),
+                    },
+                );
+                Ok(())
+            }
+            phase @ Phase::Compacting { .. } => {
+                self.phase = phase;
+                Err(rejected(
+                    seq,
+                    "a Claude compaction names its summary by reference",
+                ))
+            }
+            phase @ Phase::Tools { .. } => {
+                self.phase = phase;
+                Err(rejected(
+                    seq,
+                    "a Claude response arrived before its round's tool results",
+                ))
+            }
+        }
+    }
+
+    fn answered(&mut self, seq: u64, calls: Vec<Call>, message: Kept) {
+        let assistant = self.messages.len();
+        self.messages.push(message);
+        assert_eq!(
+            self.messages.len(),
+            assistant + 1,
+            "an answer adds one message"
+        );
+        if !calls.is_empty() {
+            self.phase = Phase::Tools {
+                model_out: seq,
+                assistant,
+                calls,
+            };
         }
     }
 
@@ -514,20 +605,12 @@ impl ClaudeFold {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let assistant = self.messages.len();
         let message = self.kept(Message {
             role: Role::Assistant,
             content,
             output_config: None,
         });
-        self.messages.push(message);
-        if !calls.is_empty() {
-            self.phase = Phase::Tools {
-                model_out: seq,
-                assistant,
-                calls,
-            };
-        }
+        self.answered(seq, calls, message);
     }
 
     fn compacted(

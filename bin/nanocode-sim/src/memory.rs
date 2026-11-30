@@ -21,7 +21,8 @@ use nanocode::{
     turnlog::{OneLog, Policy},
 };
 use nanocode_durability_core::{
-    KeyValue, KeyValueStore, StateStore, StoreError, StoreFuture, Versioned,
+    Fact, KeyValue, KeyValueStore, StateStore, StoreError, StoreFuture, Value as FactValue,
+    Versioned,
 };
 use nanocode_sync::{Atom, StreamExt};
 use serde_json::{Value, json};
@@ -87,6 +88,7 @@ const PROFILES: &[Profile] = &[
 ];
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
+const MODEL_OUT_INLINE: &str = "model_out_inline";
 static STEP_TRANSIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 type Opened<'a> = Pin<Box<dyn Future<Output = Result<nanocode::Agent, String>> + 'a>>;
@@ -218,6 +220,7 @@ struct Case {
     rounds: Option<u64>,
     profile: Option<&'static Profile>,
     rule: Rule,
+    budget: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -248,6 +251,7 @@ impl Gated {
                 ("rounds", rounds) => case.rounds = Some(rounds.parse().ok()?),
                 ("profile", name) => case.profile = Some(Profile::named(name)?),
                 ("rule", "index") => case.rule = Rule::Index,
+                ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 _ => return None,
             }
         }
@@ -296,6 +300,7 @@ struct Options {
     verbose: bool,
     retained_k: f64,
     retained_m: usize,
+    budget: Option<u64>,
 }
 
 impl Options {
@@ -316,6 +321,7 @@ impl Options {
             verbose: false,
             retained_k: RETAINED_PER_HISTORY_BYTE,
             retained_m: RETAINED_PER_MESSAGE_BYTES,
+            budget: None,
         }
     }
 
@@ -343,9 +349,11 @@ impl Options {
                         options.only.push(Gated::parse(entry)?);
                     }
                 }
-                "--mutation" if rest.next()? == STEP_TRANSIENT_ALLOC => {
-                    options.step_transient = true;
-                }
+                "--mutation" => match rest.next()?.as_str() {
+                    STEP_TRANSIENT_ALLOC => options.step_transient = true,
+                    MODEL_OUT_INLINE => options.claude = ClaudeMutation::ModelOutInline,
+                    _ => return None,
+                },
                 _ => return None,
             }
         }
@@ -369,6 +377,7 @@ impl Options {
         if case.rule == Rule::Index {
             options.retained_k = 0.0;
         }
+        options.budget = case.budget.or(options.budget);
         assert!(options.rounds > 0, "a case runs at least one round");
         options
     }
@@ -415,7 +424,7 @@ fn verdict(options: &Options, combo: &str, report: &Report) -> bool {
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=report] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index]',...] [--mutation step_transient_alloc] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|thinking] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]"
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=report] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [budget=BYTES]',...] [--mutation step_transient_alloc|model_out_inline] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|thinking] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]"
         );
         return ExitCode::FAILURE;
     };
@@ -459,6 +468,10 @@ pub fn main(args: &[String]) -> ExitCode {
             let run = entry.map_or_else(|| options.clone(), |only| options.applied(only.case));
             match measure(backend, mode, &run, entry.and_then(|only| only.peak)) {
                 Ok(report) => {
+                    if let Some(wrong) = report.references.and_then(References::wrong) {
+                        failed += 1;
+                        println!("{combo:<14} ERROR {wrong}");
+                    }
                     broken += usize::from(report.unstable > 0);
                     breached += usize::from(verdict(&options, &combo, &report));
                 }
@@ -479,10 +492,11 @@ pub fn main(args: &[String]) -> ExitCode {
 pub enum MemoryMutation {
     None,
     StepTransientAlloc,
+    ModelOutInline,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 2] = [Self::None, Self::StepTransientAlloc];
+    const ALL: [Self; 3] = [Self::None, Self::StepTransientAlloc, Self::ModelOutInline];
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL
@@ -494,20 +508,23 @@ impl MemoryMutation {
         match self {
             Self::None => "none",
             Self::StepTransientAlloc => STEP_TRANSIENT_ALLOC,
+            Self::ModelOutInline => MODEL_OUT_INLINE,
         }
     }
 
     fn judges(self, entry: &Gated) -> bool {
+        let gated = !entry.thinking() && entry.verdict != Verdict::Report;
         match self {
-            Self::None | Self::StepTransientAlloc => {
-                !entry.thinking() && entry.verdict != Verdict::Report
-            }
+            Self::None => gated || entry.case.budget.is_some(),
+            Self::StepTransientAlloc => gated,
+            Self::ModelOutInline => entry.case.budget.is_some(),
         }
     }
 
     const fn claude(self) -> ClaudeMutation {
         match self {
             Self::None | Self::StepTransientAlloc => ClaudeMutation::None,
+            Self::ModelOutInline => ClaudeMutation::ModelOutInline,
         }
     }
 
@@ -575,6 +592,17 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     totals.seeds += 1;
     totals.turns += report.turns;
     totals.peak_bytes_max = totals.peak_bytes_max.max(report.peak as u64);
+    if let Some(wrong) = report.references.and_then(References::wrong) {
+        return Some(format!("memory {}: {wrong}", entry.combo));
+    }
+    if entry.verdict == Verdict::Report {
+        return (report.unstable > 0).then(|| {
+            format!(
+                "memory {}: {} requests broke the wire prefix",
+                entry.combo, report.unstable
+            )
+        });
+    }
     let breaches = report.breaches();
     report.gating(options.gate_transient).then(|| {
         format!(
@@ -662,6 +690,30 @@ struct Report {
     requests: u64,
     unstable: u64,
     replayed_calls: u64,
+    references: Option<References>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct References {
+    referred: u64,
+    blobbed: u64,
+}
+
+impl References {
+    fn wrong(self) -> Option<String> {
+        if self.referred == 0 {
+            return Some(
+                "a log session under a memory budget wrote no model output by reference"
+                    .to_owned(),
+            );
+        }
+        (self.blobbed > 0).then(|| {
+            format!(
+                "{} of {} model outputs by reference stored their response as a blob",
+                self.blobbed, self.referred
+            )
+        })
+    }
 }
 
 impl Report {
@@ -762,7 +814,12 @@ fn measure(
     let task: Task<'_> = Box::pin(async {
         result.replace(Some(session(backend, mode, options, peak).await));
     });
+    let budgeted = options.budget.is_some();
+    nanocode::claude::sim::release_formats(budgeted);
+    nanocode_turnlog::sim::release_model_out_refs(budgeted);
     let ended = executor.run(vec![task], None);
+    nanocode::claude::sim::release_formats(false);
+    nanocode_turnlog::sim::release_model_out_refs(false);
     let stuck = match ended {
         crate::executor::Ended::Finished => None,
         crate::executor::Ended::Crashed => Some("crashed"),
@@ -817,7 +874,7 @@ struct Stores {
 }
 
 impl Stores {
-    async fn open(mode: &Mode, disk: &Disk) -> Result<Self, String> {
+    async fn open(mode: &Mode, disk: &Disk, budget: Option<u64>) -> Result<Self, String> {
         if !mode.durable {
             return Ok(Self {
                 session: None,
@@ -828,6 +885,10 @@ impl Stores {
             let log = logged(disk).await?;
             let session = nanocode::session_store(log.store())
                 .map_err(|error| format!("session store: {error}"))?;
+            let session = match budget {
+                Some(bytes) => session.with_memory_budget(nanocode_sync::Budget::bounded(bytes)),
+                None => session,
+            };
             return Ok(Self {
                 session: Some(session),
                 log: Some(log),
@@ -859,6 +920,23 @@ impl Stores {
     }
 }
 
+async fn referred(log: &OneLog) -> References {
+    let (referred, blobbed) = log
+        .read(|fold| {
+            fold.facts()
+                .filter_map(|(_, fact)| match fact {
+                    Fact::ModelOut(out) if out.content.is_some() => Some(&out.response),
+                    _ => None,
+                })
+                .fold((0_u64, 0_u64), |(referred, blobbed), response| {
+                    let blob = u64::from(matches!(response, FactValue::Blob(_)));
+                    (referred + 1, blobbed + blob)
+                })
+        })
+        .await;
+    References { referred, blobbed }
+}
+
 async fn logged(disk: &Disk) -> Result<Arc<OneLog>, String> {
     let key = LOG_SCOPE.len().max(nanocode::turnlog::CHILD_SCOPE_CHARS) + SEQ_DIGITS;
     let limit = usize::try_from(CLOUDFLARE_VALUE_BYTES).expect("a row limit fits");
@@ -885,7 +963,7 @@ async fn run(
     peak: Option<Peak>,
 ) -> Result<Report, String> {
     let model = Arc::new(Model::new(backend, options));
-    let stores = Stores::open(mode, disk).await?;
+    let stores = Stores::open(mode, disk, options.budget).await?;
     let runtime = (backend.runtime)(&model, stores.session.clone(), tools())?;
     let baseline = Heap::count().live;
     let mut report = Report {
@@ -914,6 +992,11 @@ async fn run(
         if options.stop_on_breach && report.gating(options.gate_transient) {
             break;
         }
+    }
+    if options.budget.is_some()
+        && let Some(log) = &stores.log
+    {
+        report.references = Some(referred(log).await);
     }
     report.requests = model.requests.load(Ordering::Acquire);
     report.unstable = model.unstable.load(Ordering::Acquire);

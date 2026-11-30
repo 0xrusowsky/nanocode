@@ -152,6 +152,17 @@ impl ClaudeFacts {
         self.run(move |owner| Box::pin(owner.read(read))).await?
     }
 
+    pub(crate) async fn refers(&self) -> Result<bool> {
+        self.run(|owner| {
+            Box::pin(async move {
+                let refers = owner.log.content_refs();
+                let indexed = owner.read(ClaudeFold::indexed).await?;
+                Ok(refers && indexed)
+            })
+        })
+        .await?
+    }
+
     #[doc(hidden)]
     pub async fn seq(&self) -> Result<u64> {
         self.run(|owner| {

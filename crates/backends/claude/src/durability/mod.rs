@@ -31,12 +31,14 @@ mod facts;
 mod fold;
 mod format;
 mod prefetch;
+mod referenced;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeDecision, ClaudeFold};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
+pub(crate) use referenced::{Referenced, content_ref};
 
 pub use format::{ClaudeCheckpointFormat, forget_templates};
 

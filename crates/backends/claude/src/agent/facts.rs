@@ -333,6 +333,7 @@ impl State {
         &self,
         turn: &str,
         response: &crate::MessageResponse,
+        record: Option<&nanocode_durability::EncodedPayload>,
         replayed: bool,
     ) -> Result<()> {
         let Some(facts) = self.facts() else {
@@ -348,11 +349,27 @@ impl State {
         {
             return Ok(());
         }
-        let fact = Fact::ModelOut(ModelOut {
-            turn: turn.to_owned(),
-            response: raw(response)?,
-            content: None,
-        });
+        let referred = match record {
+            Some(record)
+                if !crate::sim::mutated(crate::sim::Mutation::ModelOutInline)
+                    && facts.refers().await? =>
+            {
+                Some(crate::durability::content_ref(record).map_err(provider_error)?)
+            }
+            _ => None,
+        };
+        let fact = match referred {
+            Some(content) => Fact::ModelOut(ModelOut {
+                turn: turn.to_owned(),
+                response: raw(&crate::durability::Referenced::of(response))?,
+                content: Some(content),
+            }),
+            None => Fact::ModelOut(ModelOut {
+                turn: turn.to_owned(),
+                response: raw(response)?,
+                content: None,
+            }),
+        };
         facts.commit(fact).await.map(drop)
     }
 
