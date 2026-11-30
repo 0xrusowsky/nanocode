@@ -3145,11 +3145,10 @@ impl Conversation {
         }
         for notice in &self.recovery_notices {
             if !messages.iter().any(|message| {
-                message
-                    .view()
-                    .content
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == notice))
+                !message.is_stored()
+                    && message.view().content.iter().any(
+                        |block| matches!(block, ContentBlock::Text { text, .. } if text == notice),
+                    )
             }) {
                 messages.insert(0, Message::text(Role::User, notice).into());
             }
@@ -6245,6 +6244,9 @@ impl State {
 
     async fn finalize_server_turn(&self, conversation: &mut Conversation) {
         if unfinished_server_turn_start(&conversation.messages).is_none() {
+            return;
+        }
+        if self.load_all(&[&conversation.messages]).await.is_err() {
             return;
         }
         let mut messages = conversation.packed_messages();

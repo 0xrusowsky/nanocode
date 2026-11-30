@@ -447,6 +447,15 @@ impl State {
             .collect())
     }
 
+    pub(super) async fn load_all(&self, lists: &[&[HistoryMessage]]) -> Result<()> {
+        for messages in lists {
+            if messages.iter().any(HistoryMessage::is_unloaded) {
+                drop(self.load_stored(messages).await?);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn unload_stored(loaded: Vec<HistoryMessage>) {
         loaded.iter().for_each(|message| message.load(None));
     }
@@ -1970,9 +1979,8 @@ impl crate::RecordSource for StoredRecords {
             );
             let hold = self
                 .budget
-                .reserve(bytes)
-                .await
-                .map_err(|too_large| crate::ClaudeError::Protocol(too_large.to_string()))?;
+                .try_reserve(bytes)
+                .unwrap_or_else(|| self.budget.empty());
             Ok(crate::RecordBatch {
                 records,
                 hold: Box::new(hold),
@@ -2336,6 +2344,11 @@ impl Paging {
                 .iter()
                 .chain(&self.pending.items[pending])
                 .for_each(HistoryMessage::index_only);
+            self.messages
+                .items
+                .iter()
+                .chain(&self.pending.items)
+                .for_each(|message| message.load(None));
         }
     }
 }

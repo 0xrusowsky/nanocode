@@ -269,6 +269,7 @@ pub(super) fn summarize_locked<'a>(
 ) -> AgentFuture<'a, Result<Usage>> {
     Box::pin(async move {
         let summarized_notices = context.recovery_notices.len();
+        state.load_all(&[&context.messages]).await?;
         let mut messages = context.packed_messages();
         if messages.is_empty() {
             return Err(unsupported("Claude cannot compact empty history"));

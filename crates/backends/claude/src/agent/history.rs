@@ -81,6 +81,18 @@ struct Stored {
     loaded: Option<Arc<str>>,
 }
 
+const RESIDENT: [&str; 9] = [
+    super::DEVELOPER_NOTICE_OPEN,
+    "server_tool_use",
+    "mcp_tool_",
+    "_tool_result",
+    "ToolSearch",
+    "tool_reference",
+    "compaction",
+    super::COMPACT_CONTINUED,
+    "\"document\"",
+];
+
 static UNLOADED: LazyLock<Weak<str>> = LazyLock::new(|| Arc::downgrade(&Arc::from("")));
 
 impl Stored {
@@ -662,7 +674,7 @@ impl HistoryMessage {
         let Ok(owner) = record.shared_json() else {
             return;
         };
-        if owner.contains(super::DEVELOPER_NOTICE_OPEN) {
+        if RESIDENT.iter().any(|word| owner.contains(word)) {
             return;
         }
         let Some(stored) = self.indexed(record) else {
@@ -687,6 +699,14 @@ impl HistoryMessage {
         let owner = record.shared_json().ok()?;
         let length = u32::try_from(owner.len()).ok()?;
         let typed = self.0.typed();
+        let bulk = typed.role == Role::Assistant
+            || typed
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+        if !bulk || super::images::message_images(&typed) > 0 {
+            return None;
+        }
         self.0.flag(COMPANIONS_KNOWN, COMPANIONS, || {
             super::has_result_companions(&typed)
         });
@@ -743,6 +763,10 @@ impl HistoryMessage {
         })
     }
 
+    pub(super) fn is_stored(&self) -> bool {
+        self.0.stored(|_| ()).is_some()
+    }
+
     pub(super) fn is_unloaded(&self) -> bool {
         self.0
             .stored(|stored| stored.loaded.is_none())
@@ -762,6 +786,9 @@ impl HistoryMessage {
         let Some(stored) = content.stored() else {
             return;
         };
+        if owner.is_none() && stored.loaded.is_none() {
+            return;
+        }
         if let Some(owner) = &owner {
             assert_eq!(
                 owner.len(),
