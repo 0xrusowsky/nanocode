@@ -1114,6 +1114,11 @@ impl Chains {
     fn idled(&mut self) {
         self.held.clear();
         self.plains.clear();
+        if self.plains.budget.is_bounded()
+            && !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld)
+        {
+            self.reads = Reads::default();
+        }
     }
 
     fn kept(&self) -> (usize, usize) {
@@ -1137,6 +1142,8 @@ impl Chains {
 
 const SECTIONS_PER_CALL: usize = 64;
 const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_CALL;
+const PLAINS_IN_BUDGET: u64 = 4;
+const READS_IN_BUDGET: u64 = 2;
 
 #[derive(Default)]
 struct Plains {
@@ -1178,10 +1185,20 @@ impl Plains {
         self.counted.store(self.bytes as u64, Ordering::Release);
     }
 
+    fn bytes_max(&self) -> usize {
+        match self.budget.bytes_max() {
+            Some(bytes_max) if !crate::sim::mutated(crate::sim::Mutation::PlainsUnshared) => {
+                usize::try_from(bytes_max / PLAINS_IN_BUDGET).expect("a budget share fits usize")
+            }
+            Some(bytes_max) => usize::try_from(bytes_max).expect("a budget fits usize"),
+            None => PLAIN_BYTES_MAX,
+        }
+    }
+
     fn keep(&mut self, seq: u64, keyframe: u64, plain: &str) {
-        let capped = !self.budget.is_bounded();
+        let bytes_max = self.bytes_max();
         if crate::sim::mutated(crate::sim::Mutation::PlainsUnkept)
-            || (capped && plain.len() > PLAIN_BYTES_MAX)
+            || plain.len() > bytes_max
             || self.rows.contains_key(&seq)
         {
             return;
@@ -1190,7 +1207,7 @@ impl Plains {
             self.clear();
             return;
         }
-        while capped && self.bytes + plain.len() > PLAIN_BYTES_MAX && self.drop_oldest() {}
+        while self.bytes + plain.len() > bytes_max && self.drop_oldest() {}
         if !self.reserve(plain.len()) {
             return;
         }
@@ -1199,8 +1216,8 @@ impl Plains {
         self.rows.insert(seq, (keyframe, plain.to_owned()));
         self.count();
         assert!(
-            !capped || self.bytes <= PLAIN_BYTES_MAX,
-            "kept plain rows stay under their cap without a budget"
+            self.bytes <= bytes_max,
+            "kept plain rows stay under their share of the budget"
         );
         assert!(
             self.held.as_ref().map_or(0, Reservation::bytes) == self.bytes as u64,
@@ -4411,9 +4428,11 @@ impl Writing {
         let Some(bytes_max) = budget.bytes_max() else {
             return self.stored_batch(owners).await;
         };
+        let share = bytes_max / READS_IN_BUDGET;
+        assert!(share > 0, "a memory budget holds a read");
         let batch_bytes = self
             .limit
-            .map_or(bytes_max, |limit| bytes_max.min(limit as u64));
+            .map_or(share, |limit| share.min(limit as u64));
         let writer = &mut self.writer;
         writer.live()?;
         locate(
@@ -4441,6 +4460,9 @@ impl Writing {
                 }
             };
             values.extend(self.stored_batch(&batch[..taken]).await?);
+            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
+                self.writer.chains.reads = Reads::default();
+            }
             drop(reserved);
             start += taken;
         }

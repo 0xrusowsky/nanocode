@@ -87,6 +87,8 @@ pub enum Mutation {
     IndexRunsWhole,
     IndexRunsOldestWins,
     SnapshotCostIgnored,
+    ReadRowsHeld,
+    PlainsUnshared,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

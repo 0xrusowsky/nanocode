@@ -591,10 +591,13 @@ pub enum MemoryMutation {
     FirstTurnRehydrates,
     BufferRequestBody,
     ModelOutInline,
+    ReadRowsHeld,
+    PlainsUnshared,
+    RecordReadUnreserved,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -603,6 +606,9 @@ impl MemoryMutation {
         Self::FirstTurnRehydrates,
         Self::BufferRequestBody,
         Self::ModelOutInline,
+        Self::ReadRowsHeld,
+        Self::PlainsUnshared,
+        Self::RecordReadUnreserved,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -621,6 +627,9 @@ impl MemoryMutation {
             Self::FirstTurnRehydrates => "first_turn_rehydrates",
             Self::BufferRequestBody => "buffer_request_body",
             Self::ModelOutInline => MODEL_OUT_INLINE,
+            Self::ReadRowsHeld => "read_rows_held",
+            Self::PlainsUnshared => "plains_unshared",
+            Self::RecordReadUnreserved => "record_read_unreserved",
         }
     }
 
@@ -642,6 +651,9 @@ impl MemoryMutation {
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
             }
+            Self::ReadRowsHeld | Self::PlainsUnshared | Self::RecordReadUnreserved => {
+                referring && entry.peak.is_some() && entry.case.reopen.is_none()
+            }
         }
     }
 
@@ -651,7 +663,10 @@ impl MemoryMutation {
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
             Self::FactsResident | Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
-            Self::BufferRequestBody => &["PEAK"],
+            Self::BufferRequestBody
+            | Self::ReadRowsHeld
+            | Self::PlainsUnshared
+            | Self::RecordReadUnreserved => &["PEAK"],
         }
     }
 
@@ -665,19 +680,24 @@ impl MemoryMutation {
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
+            Self::RecordReadUnreserved => ClaudeMutation::RecordReadUnreserved,
+            Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
     }
 
     const fn turnlog(self) -> TurnLogMutation {
         match self {
             Self::FactsResident => TurnLogMutation::FactsResident,
+            Self::ReadRowsHeld => TurnLogMutation::ReadRowsHeld,
+            Self::PlainsUnshared => TurnLogMutation::PlainsUnshared,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
             | Self::RowsUnsplit
             | Self::BufferRequestBody
-            | Self::ModelOutInline => TurnLogMutation::None,
+            | Self::ModelOutInline
+            | Self::RecordReadUnreserved => TurnLogMutation::None,
         }
     }
 
