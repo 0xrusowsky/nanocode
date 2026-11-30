@@ -61,10 +61,11 @@ pub enum Mutation {
     ProbeScansHistory,
     FilterFixedSize,
     PagesResident,
+    AdoptionLeavesOldWriters,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -106,6 +107,7 @@ impl Mutation {
         Self::ProbeScansHistory,
         Self::FilterFixedSize,
         Self::PagesResident,
+        Self::AdoptionLeavesOldWriters,
     ];
 
     #[must_use]
@@ -167,6 +169,7 @@ impl Mutation {
             Self::ProbeScansHistory => "probe_scans_history",
             Self::FilterFixedSize => "filter_fixed_size",
             Self::PagesResident => "pages_resident",
+            Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
         }
     }
 
@@ -210,6 +213,10 @@ pub(crate) fn claim_landed(sealed: bool) {
 #[must_use]
 pub fn sealed_claims() -> u64 {
     SEALED_CLAIMS.load(Ordering::SeqCst)
+}
+
+pub fn unfence(logs: &crate::thread_scope::ThreadLogs) {
+    logs.scopes().fence_adoptions(None);
 }
 
 pub fn mutate(mutation: Mutation) {

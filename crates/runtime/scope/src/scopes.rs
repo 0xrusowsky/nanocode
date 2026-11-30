@@ -25,6 +25,24 @@ use crate::{
 pub type ClaimHook =
     Arc<dyn Fn(Arc<str>) -> StoreFuture<'static, Result<(), StoreError>> + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub type Unfence = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct AdoptionFence {
+    pub fence: ClaimHook,
+    pub unfence: Unfence,
+}
+
+struct Fenced<'a> {
+    fence: &'a AdoptionFence,
+    scope: &'a str,
+}
+
+impl Drop for Fenced<'_> {
+    fn drop(&mut self) {
+        (self.fence.unfence)(self.scope);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -200,6 +218,7 @@ pub(crate) struct Inner<F: Resident> {
     pub(crate) policy: Policy,
     pub(crate) clock: Clock,
     claimed: Option<ClaimHook>,
+    fence: Atom<Option<AdoptionFence>>,
     residents: Atom<OrdMap<Arc<str>, Arc<Owner<F>>>>,
     loads: Flights<Arc<Owner<F>>>,
     claims: Flights<u64>,
@@ -400,6 +419,7 @@ impl<F: Resident> Scopes<F> {
                 policy: wiring.policy,
                 clock: wiring.clock,
                 claimed: wiring.claimed,
+                fence: Atom::default(),
                 residents: Atom::default(),
                 loads: Flights::new(),
                 claims: Flights::new(),
@@ -415,6 +435,10 @@ impl<F: Resident> Scopes<F> {
 
     pub async fn get(&self, scope: &str) -> Result<Reached<F>, ScopeError> {
         self.inner.get(scope).await
+    }
+
+    pub fn fence_adoptions(&self, fence: Option<AdoptionFence>) {
+        drop(self.inner.fence.set(fence));
     }
 
     pub async fn serve(
@@ -932,6 +956,13 @@ impl<F: Resident> Inner<F> {
             self.undue(scope, due);
             return Ok(Backfill::Dropped);
         }
+        let fence = self.fence.read(Clone::clone);
+        let fenced = fence.as_ref().map(|fence| Fenced { fence, scope });
+        if let Some(fenced) = &fenced
+            && (fenced.fence.fence)(Arc::clone(scope)).await.is_err()
+        {
+            return Ok(Backfill::Raced);
+        }
         let tally = self.meter.enter(scope);
         let admission = self.meter.admission();
         let loaded = if sim::mutated(Mutation::BackfillTakesServingLanes) {
@@ -968,6 +999,7 @@ impl<F: Resident> Inner<F> {
         ) {
             self.undue(scope, due);
         }
+        drop(fenced);
         landed
     }
 

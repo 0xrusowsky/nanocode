@@ -20,7 +20,10 @@ pub use checkpoint::{
 pub use lease::{Leases, PartedLeases};
 pub use meter::{Usage, Work};
 pub use route::Route;
-pub use scopes::{Backfilled, ClaimHook, Clock, Reached, Routed, Scope, Scopes, Stats, Wiring};
+pub use scopes::{
+    AdoptionFence, Backfilled, ClaimHook, Clock, Reached, Routed, Scope, Scopes, Stats, Unfence,
+    Wiring,
+};
 pub use sql::SqlCheckpoints;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -12,6 +12,7 @@ use crate::{durability::StoreError, thread_scope::sim};
 #[derive(Default)]
 pub(crate) struct Handles {
     scopes: AtomMap<Arc<str>, Writer>,
+    fences: AtomMap<Arc<str>, Arc<Flight>>,
 }
 
 #[derive(Clone)]
@@ -190,6 +191,58 @@ impl Handles {
         );
         drop(leading);
         Ok(log)
+    }
+
+    pub(crate) async fn fence(&self, scope: &str) -> Result<(), StoreError> {
+        let scope: Arc<str> = Arc::from(scope);
+        let flight = Arc::new(Flight::default());
+        drop(self.fences.insert(Arc::clone(&scope), Arc::clone(&flight)));
+        let held = loop {
+            let step = self
+                .scopes
+                .update(|scopes| match scopes.get(&scope).cloned() {
+                    Some(Writer::Opening(running)) => Err(running),
+                    held => {
+                        scopes.insert(Arc::clone(&scope), Writer::Opening(Arc::clone(&flight)));
+                        Ok(held)
+                    }
+                });
+            match step {
+                Ok(held) => break held,
+                Err(running) => running.done.wait().await,
+            }
+        };
+        let Some(Writer::Live(live)) = held else {
+            return Ok(());
+        };
+        let Some(log) = live.upgrade() else {
+            return Ok(());
+        };
+        let sealed = super::over::handed_over(&log).await;
+        log.supersede();
+        sealed
+    }
+
+    pub(crate) fn unfence(&self, scope: &str) {
+        let Some(flight) = self.fences.remove_if(scope, |_| true) else {
+            return;
+        };
+        self.scopes.remove_if(
+            scope,
+            |writer| matches!(writer, Writer::Opening(running) if Arc::ptr_eq(running, &flight)),
+        );
+        flight.done.fire();
+    }
+
+    pub(crate) async fn settled(
+        &self,
+        scope: &str,
+        within: Option<Duration>,
+    ) -> Result<(), StoreError> {
+        match self.fences.get(scope) {
+            Some(flight) => waited(&flight, within, nanocode_platform::now()).await,
+            None => Ok(()),
+        }
     }
 
     fn released(&self, scope: &str) {

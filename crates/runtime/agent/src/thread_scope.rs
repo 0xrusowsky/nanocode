@@ -7,7 +7,7 @@ use std::{
 };
 
 use nanocode_scope::{
-    Adopted, Carry, Flushed, Part, Reached, Resident, ScopeError, Scopes, Wiring,
+    Adopted, AdoptionFence, Carry, Flushed, Part, Reached, Resident, ScopeError, Scopes, Wiring,
 };
 use nanocode_sync::Slot;
 use nanocode_turnlog::{LogHost, Phase, Record, Turn, input_digest, tag};
@@ -859,6 +859,22 @@ impl ThreadLogs {
             "a probe reads at least a claim's tail per call"
         );
         let scopes = Scopes::new(wiring);
+        let handles: Arc<Handles> = Arc::default();
+        let (fencing, unfencing) = (Arc::clone(&handles), Arc::clone(&handles));
+        scopes.fence_adoptions(Some(AdoptionFence {
+            fence: Arc::new(
+                move |scope: Arc<str>| -> StoreFuture<'static, Result<(), StoreError>> {
+                    let handles = Arc::clone(&fencing);
+                    Box::pin(async move {
+                        if sim::mutated(sim::Mutation::AdoptionLeavesOldWriters) {
+                            return Ok(());
+                        }
+                        handles.fence(&scope).await
+                    })
+                },
+            ),
+            unfence: Arc::new(move |scope: &str| unfencing.unfence(scope)),
+        }));
         Self {
             history: scopes.history(),
             probe_rows,
@@ -866,7 +882,7 @@ impl ThreadLogs {
             fold,
             paths: None,
             scopes,
-            handles: Arc::default(),
+            handles,
         }
     }
 

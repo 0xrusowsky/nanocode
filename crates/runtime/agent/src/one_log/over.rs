@@ -174,7 +174,7 @@ fn legacy_read(thread: &str) -> StoreError {
     StoreError::NotCommitted(legacy_refused(thread))
 }
 
-async fn handed_over(log: &OneLog) -> Result<(), StoreError> {
+pub(super) async fn handed_over(log: &OneLog) -> Result<(), StoreError> {
     let handed = Arc::clone(&log.handed);
     log.log
         .write_within(move |writing| {
@@ -226,6 +226,13 @@ async fn held(logs: &ThreadLogs, thread: &str) -> Result<(), StoreError> {
     unclaimed(logs, thread).await
 }
 
+async fn settled(logs: &ThreadLogs, thread: &str, policy: &Policy) -> Result<(), StoreError> {
+    let within = policy
+        .host_call_bound
+        .or_else(|| logs.scopes().legacy().call_bound());
+    logs.handles().settled(thread, within).await
+}
+
 async fn unadopted(
     logs: &ThreadLogs,
     thread: &str,
@@ -265,8 +272,19 @@ impl OneLog {
                     (Some(log), Serving::Resident(Arc::new(bound)))
                 }
                 Err(ScopeError::Unadopted) => {
-                    let old = unadopted(&logs, thread, policy, &effects, true).await?;
-                    (None, Serving::Legacy(Arc::new(old)))
+                    settled(&logs, thread, policy).await?;
+                    match logs.reach(thread).await {
+                        Ok(log) => {
+                            let log = Arc::new(log);
+                            let bound = bound(Arc::clone(&log), thread, policy, &effects)?;
+                            (Some(log), Serving::Resident(Arc::new(bound)))
+                        }
+                        Err(ScopeError::Unadopted) => {
+                            let old = unadopted(&logs, thread, policy, &effects, true).await?;
+                            (None, Serving::Legacy(Arc::new(old)))
+                        }
+                        Err(error) => return Err(refused(error)),
+                    }
                 }
                 Err(error) => return Err(refused(error)),
             }
@@ -404,15 +422,20 @@ impl OneLogOver {
     }
 
     async fn switched(&self) -> Result<Serving, StoreError> {
+        if matches!(self.current(), Serving::Legacy(_)) {
+            settled(&self.logs, &self.thread, &self.policy).await?;
+        }
         let serving = self.current();
+        let path = self.logs.path(&self.thread);
+        let adopted = path == ThreadPath::Resident && !self.logs.scopes().adopting(&self.thread);
         if let Serving::Legacy(old) = &serving
             && old.log.superseded()
+            && !adopted
         {
             let renewed = self.old(old.resident.as_ref()).await?;
             let fresh = Serving::Legacy(Arc::new(renewed.adopting(old.adopting)));
             return Ok(self.settled(&serving, fresh));
         }
-        let path = self.logs.path(&self.thread);
         let flipped = match &serving {
             Serving::Legacy(old) if old.adopting => path == ThreadPath::Legacy,
             serving => serving.path() != path,
@@ -595,6 +618,9 @@ impl OneLogOver {
         let serving = self.fresh().await.map_err(E::of)?;
         match command(serving.clone()).await {
             Err(_) if matches!(&serving, Serving::Legacy(old) if old.log.handed()) => {
+                settled(&self.logs, &self.thread, &self.policy)
+                    .await
+                    .map_err(E::of)?;
                 command(self.fresh().await.map_err(E::of)?).await
             }
             Err(error) if error.lost() && !sim::mutated(sim::Mutation::LostUnretried) => {
