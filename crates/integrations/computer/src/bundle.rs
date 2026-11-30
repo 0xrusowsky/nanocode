@@ -14,7 +14,7 @@ use nanocode_io::AsyncReadExt;
 use nanocode_sync::future::{Either, select};
 
 pub const NAME: &str = "Nanocode Computer Use";
-pub const IDENTIFIER: &str = "xyz.nanocode.computer-use";
+pub const IDENTIFIER: &str = "xyz.nanocode.cua";
 pub const SERVE: &str = "mcp-socket";
 const EXECUTABLE: &str = "nanocode-cua-driver";
 

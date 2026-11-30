@@ -88,7 +88,7 @@ cua_app() {
   app="$work/nanocode-cua.app"
   rm -rf "$app" "$work/notarize.zip"
   "$driver" write-app "$app" "$driver"
-  codesign --force --options runtime --timestamp --sign "$identity" --identifier xyz.nanocode.computer-use "$app"
+  codesign --force --options runtime --timestamp --sign "$identity" --identifier xyz.nanocode.cua "$app"
   ditto -c -k --keepParent "$app" "$work/notarize.zip"
   if [ -n "${NANOCODE_NOTARY_KEY:-}" ]; then
     set -- --key "$NANOCODE_NOTARY_KEY" --key-id "$NANOCODE_NOTARY_KEY_ID" --issuer "$NANOCODE_NOTARY_ISSUER"
