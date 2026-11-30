@@ -42,6 +42,7 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 const LOG_INSERT: &str = "INSERT INTO nanocode_log (scope, seq, body";
 const LOG_INSERT_DATA: &str = "INSERT INTO nanocode_log (scope, seq, body, data)";
 const ON_CONFLICT: &str = "ON CONFLICT (scope, seq) DO NOTHING";
+const END_GUARD: &str = "seq >= CAST($2::text AS BIGINT))";
 const INSERTED_GUARD: &str = "SELECT CAST(concat(";
 const ROWS_READ: &str = "SELECT CAST(seq AS TEXT)";
 const RANGES_READ: &str = "AND seq = ANY(ARRAY(SELECT generate_series(";
@@ -416,6 +417,10 @@ impl Database {
                     ));
                 }
                 self.conflicts += 1;
+                return Ok(Vec::new());
+            }
+            let past = (key.0.clone(), key.1)..=(key.0.clone(), u64::MAX);
+            if sql.contains(END_GUARD) && rows.range(past).next().is_some() {
                 return Ok(Vec::new());
             }
             ours.insert(key.1);

@@ -730,6 +730,8 @@ default_table='
 1 canary_flips_legacy_open_race_fails canary:16 --scenario flips --mutation legacy_open_race_fails
 1 canary_flips_legacy_open_unbounded canary:16 --scenario flips --mutation legacy_open_unbounded
 1 canary_flips_adoption_leaves_old_writers canary:16 --scenario flips --mutation adoption_leaves_old_writers
+1 canary_flips_stale_reads_unfenced canary:64 --scenario flips --mutation stale_reads_unfenced
+1 canary_flips_appends_into_holes canary:16 --scenario flips --mutation appends_into_holes
 1 flips_pinned_open_cap pass --scenario flips --seed 0
 1 flips_pinned_open_deadline pass --scenario flips --seed 51
 8 repo_cache pass --scenario repo_cache

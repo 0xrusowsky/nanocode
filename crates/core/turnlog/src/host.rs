@@ -195,10 +195,16 @@ macro_rules! ranges_read {
 const RANGES: &str = ranges_read!("nanocode_log.seq");
 const RANGES_TEXT_ORDER: &str = ranges_read!("seq");
 const APPEND: Dialects = [
-    "INSERT INTO nanocode_log (scope, seq, body) VALUES (?1, CAST(?2 AS INTEGER), ?3)",
+    "INSERT INTO nanocode_log (scope, seq, body) SELECT ?1, CAST(?2 AS INTEGER), ?3 WHERE NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1 AND seq >= CAST(?2 AS INTEGER)) RETURNING CAST(seq AS TEXT)",
+    "INSERT INTO nanocode_log (scope, seq, body) SELECT $1::text, CAST($2::text AS BIGINT), $3::text WHERE NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text AND seq >= CAST($2::text AS BIGINT)) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)",
+];
+const APPEND_ABORTING: &str = "INSERT INTO nanocode_log (scope, seq, body) VALUES (?1, CAST(?2 AS INTEGER), CASE WHEN EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1 AND seq >= CAST(?2 AS INTEGER)) THEN NULL ELSE ?3 END) RETURNING CAST(seq AS TEXT)";
+const APPEND_DATA: &str = "INSERT INTO nanocode_log (scope, seq, body, data) SELECT $1::text, CAST($2::text AS BIGINT), $3::text, decode($4::text, 'base64') WHERE NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text AND seq >= CAST($2::text AS BIGINT)) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)";
+const APPEND_HOLES: Dialects = [
+    "INSERT INTO nanocode_log (scope, seq, body) VALUES (?1, CAST(?2 AS INTEGER), ?3) RETURNING CAST(seq AS TEXT)",
     "INSERT INTO nanocode_log (scope, seq, body) VALUES ($1::text, CAST($2::text AS BIGINT), $3::text) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)",
 ];
-const APPEND_DATA: &str = "INSERT INTO nanocode_log (scope, seq, body, data) VALUES ($1::text, CAST($2::text AS BIGINT), $3::text, decode($4::text, 'base64')) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)";
+const APPEND_DATA_HOLES: &str = "INSERT INTO nanocode_log (scope, seq, body, data) VALUES ($1::text, CAST($2::text AS BIGINT), $3::text, decode($4::text, 'base64')) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)";
 const INSERTED: &str = "SELECT CAST(concat('turn log ', $1::text, ' already holds a row at one of seqs ', $2::text) AS BIGINT) WHERE (SELECT count(*) FROM nanocode_log WHERE scope = $1::text AND seq = ANY(CAST($2::text AS BIGINT[])) AND xmin::text = (txid_current() % 4294967296)::text) <> CAST($3::text AS BIGINT)";
 const ARCHIVE: Dialects = [
     "UPDATE nanocode_log SET body = ?3 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER)",
@@ -206,6 +212,10 @@ const ARCHIVE: Dialects = [
 ];
 const ARCHIVE_DATA: &str = "UPDATE nanocode_log SET body = $3::text, data = decode($4::text, 'base64') WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT)";
 const EXTEND: Dialects = [
+    "UPDATE nanocode_log SET seq = CAST(?3 AS INTEGER), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?4 AS INTEGER)) || ?5 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = ?1 AND seq > CAST(?2 AS INTEGER)) RETURNING CAST(seq AS TEXT)",
+    "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) AND NOT EXISTS (SELECT 1 FROM nanocode_log WHERE scope = $1::text AND seq > CAST($2::text AS BIGINT)) RETURNING CAST(seq AS TEXT)",
+];
+const EXTEND_HOLES: Dialects = [
     "UPDATE nanocode_log SET seq = CAST(?3 AS INTEGER), body = substr(CAST(body AS BLOB), 1, length(CAST(body AS BLOB)) - CAST(?4 AS INTEGER)) || ?5 WHERE scope = ?1 AND seq = CAST(?2 AS INTEGER) RETURNING CAST(seq AS TEXT)",
     "UPDATE nanocode_log SET seq = CAST($3::text AS BIGINT), body = CASE WHEN data IS NULL THEN substr(body, 1, length(body) - CAST($4::text AS INTEGER)) || $5::text ELSE body END, data = CASE WHEN data IS NULL THEN NULL ELSE substr(data, 1, length(data) - CAST($6::text AS INTEGER)) || decode($7::text, 'base64') END WHERE scope = $1::text AND seq = CAST($2::text AS BIGINT) RETURNING CAST(seq AS TEXT)",
 ];
@@ -272,6 +282,17 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         self.host.dialect() == SqlDialect::Postgres
     }
 
+    fn inserting(&self, data: bool, aborting: bool) -> &'static str {
+        let holes = crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles);
+        match (data, holes) {
+            (true, false) => APPEND_DATA,
+            (true, true) => APPEND_DATA_HOLES,
+            (false, true) => self.pick(&APPEND_HOLES),
+            (false, false) if aborting && !self.binary() => APPEND_ABORTING,
+            (false, false) => self.pick(&APPEND),
+        }
+    }
+
     fn stored<'a>(&self, rows: &'a [(u64, String)], compaction: &Compaction<'a>) -> Stored<'a> {
         let seqs = rows
             .iter()
@@ -311,6 +332,12 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         stored: &'a Stored<'a>,
         riders: bool,
     ) -> Vec<SqlStatement<'a>> {
+        assert!(
+            rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "an append's rows rise in seq"
+        );
+        let more = rows.len() > 1 || !compaction.archived.is_empty() || !stored.ranges.is_empty();
+        let aborting = more || riders;
         let mut statements = rows
             .iter()
             .chain(compaction.archived)
@@ -320,18 +347,25 @@ impl<H: Sql + ?Sized> SqlLog<H> {
                 let appended = index < rows.len();
                 match payload {
                     Some((tag, padded)) => SqlStatement {
-                        sql: if appended { APPEND_DATA } else { ARCHIVE_DATA },
+                        sql: if appended {
+                            self.inserting(true, aborting)
+                        } else {
+                            ARCHIVE_DATA
+                        },
                         params: vec![scope, seq, tag, padded],
                     },
                     None => SqlStatement {
-                        sql: self.pick(if appended { &APPEND } else { &ARCHIVE }),
+                        sql: if appended {
+                            self.inserting(false, aborting)
+                        } else {
+                            self.pick(&ARCHIVE)
+                        },
                         params: vec![scope, seq, body],
                     },
                 }
             })
             .collect::<Vec<_>>();
-        let more = rows.len() > 1 || !compaction.archived.is_empty() || !stored.ranges.is_empty();
-        if self.binary() && (more || riders) {
+        if self.binary() && aborting {
             statements.insert(
                 rows.len(),
                 SqlStatement {
@@ -365,8 +399,9 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         if let Some((cut, tail)) = &numbers.binary {
             params.extend([cut.as_str(), tail.as_str()]);
         }
+        let holes = crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles);
         SqlStatement {
-            sql: self.pick(&EXTEND),
+            sql: self.pick(if holes { &EXTEND_HOLES } else { &EXTEND }),
             params,
         }
     }
@@ -376,9 +411,6 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         rows: &[(u64, String)],
         results: &[Vec<Vec<Option<String>>>],
     ) -> Result<(), StoreError> {
-        if !self.binary() {
-            return Ok(());
-        }
         let Some(answers) = results.get(..rows.len()) else {
             return Err(invalid(format!(
                 "{} appends answered {} results",
@@ -995,11 +1027,25 @@ impl LogHost for MemoryLog {
         compaction: Compaction<'a>,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         let scope = Arc::<str>::from(scope);
+        assert!(
+            rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "an append's rows rise in seq"
+        );
         let result = self.memory.update(|memory| {
-            if rows
-                .iter()
-                .any(|(seq, _)| memory.rows.contains_key(&(Arc::clone(&scope), *seq)))
-            {
+            let holes = crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles);
+            let taken = |seq: u64| {
+                let from = (Arc::clone(&scope), seq);
+                if holes {
+                    memory.rows.contains_key(&from)
+                } else {
+                    memory
+                        .rows
+                        .range(from..=(Arc::clone(&scope), u64::MAX))
+                        .next()
+                        .is_some()
+                }
+            };
+            if rows.iter().any(|(seq, _)| taken(*seq)) {
                 return Err(StoreError::Fenced);
             }
             for (seq, body) in rows.iter().chain(compaction.archived) {
@@ -1029,6 +1075,12 @@ impl LogHost for MemoryLog {
         let result = self.memory.update(|memory| {
             let moved = (Arc::clone(&scope), extension.seq);
             if memory.rows.contains_key(&moved) {
+                return Err(StoreError::Fenced);
+            }
+            let past = (Arc::clone(&scope), extension.row + 1)..=(Arc::clone(&scope), u64::MAX);
+            if memory.rows.range(past).next().is_some()
+                && !crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles)
+            {
                 return Err(StoreError::Fenced);
             }
             let row = (Arc::clone(&scope), extension.row);

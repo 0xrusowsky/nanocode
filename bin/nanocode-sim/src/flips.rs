@@ -96,10 +96,12 @@ pub enum FlipsMutation {
     LegacyOpenRaceFails,
     LegacyOpenUnbounded,
     AdoptionLeavesOldWriters,
+    StaleReadsUnfenced,
+    AppendsIntoHoles,
 }
 
 impl FlipsMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 26] = [
         Self::None,
         Self::FlipOffUnreadable,
         Self::LegacyOpenClaims,
@@ -124,6 +126,8 @@ impl FlipsMutation {
         Self::LegacyOpenRaceFails,
         Self::LegacyOpenUnbounded,
         Self::AdoptionLeavesOldWriters,
+        Self::StaleReadsUnfenced,
+        Self::AppendsIntoHoles,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -152,6 +156,8 @@ impl FlipsMutation {
             Self::LegacyOpenRaceFails => "legacy_open_race_fails",
             Self::LegacyOpenUnbounded => "legacy_open_unbounded",
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
+            Self::StaleReadsUnfenced => "stale_reads_unfenced",
+            Self::AppendsIntoHoles => "appends_into_holes",
         }
     }
 
@@ -177,7 +183,9 @@ impl FlipsMutation {
             | Self::AdoptionRescans
             | Self::ChildKeyFullPath
             | Self::LegacyOpenRaceFails
-            | Self::LegacyOpenUnbounded => Mutation::None,
+            | Self::LegacyOpenUnbounded
+            | Self::StaleReadsUnfenced
+            | Self::AppendsIntoHoles => Mutation::None,
             Self::FacadeOnlyChildScope => Mutation::FacadeOnlyChildScope,
             Self::AdoptionLeavesOldWriters => Mutation::AdoptionLeavesOldWriters,
         }
@@ -199,6 +207,8 @@ impl FlipsMutation {
             Self::ChildKeyFullPath => log_sim::Mutation::ChildKeyFullPath,
             Self::LegacyOpenRaceFails => log_sim::Mutation::LegacyOpenRaceFails,
             Self::LegacyOpenUnbounded => log_sim::Mutation::LegacyOpenUnbounded,
+            Self::StaleReadsUnfenced => log_sim::Mutation::StaleReadsUnfenced,
+            Self::AppendsIntoHoles => log_sim::Mutation::AppendsIntoHoles,
             _ => log_sim::Mutation::None,
         }
     }
@@ -455,11 +465,15 @@ fn live(run: &Run, rng: &mut Rng, state: TurnState) -> Option<String> {
     live.get(rng.pick(live.len())).map(|id| (*id).clone())
 }
 
-fn claimed(world: &World, run: &Run) -> Option<()> {
+fn claimed(rng: &mut Rng, world: &World, run: &mut Run) -> Option<()> {
     if run.over.path() != ThreadPath::Legacy {
         return Some(());
     }
-    let stale = thread_scope_sim::open(run.node.logs.scopes().legacy(), THREAD, Policy::default());
+    let policy = Policy {
+        snapshot_rows: rng.chance(STALE_SNAPSHOTS_PPM).then_some(1),
+        ..Policy::default()
+    };
+    let stale = thread_scope_sim::open(run.node.logs.scopes().legacy(), THREAD, policy);
     let stale = match driven(world, "a stale old writer", stale)? {
         Ok(stale) => stale,
         Err(error) => {
@@ -470,6 +484,9 @@ fn claimed(world: &World, run: &Run) -> Option<()> {
     if let Err(error) = driven(world, "a flips claim", run.over.claim())? {
         failed(world, run, "a claim", &error);
         return None;
+    }
+    for _ in 0..rng.range(STALE_AFTER.start, STALE_AFTER.end) {
+        submit(world, run)?;
     }
     let submission = Submission {
         request_id: format!("stale{}", run.turns),
@@ -493,7 +510,7 @@ fn op(rng: &mut Rng, world: &World, run: &mut Run) -> Option<()> {
     let fields = Map::new();
     match rng.below(5) {
         0 => submit(world, run),
-        4 => claimed(world, run),
+        4 => claimed(rng, world, run),
         1 => {
             let Some(id) = live(run, rng, TurnState::Queued) else {
                 return submit(world, run);
@@ -1141,6 +1158,8 @@ const CLAIM_RACE_PPM: u64 = 500_000;
 const STORM_TURNS: Range<u64> = 1..4;
 const STORM_BESIDE: Range<u64> = 0..4;
 const BEHIND_PPM: u64 = 500_000;
+const STALE_SNAPSHOTS_PPM: u64 = 500_000;
+const STALE_AFTER: Range<u64> = 0..4;
 const FENCED_PPM: u64 = 500_000;
 const STORM_STEP_READS: Range<u64> = 0..8;
 

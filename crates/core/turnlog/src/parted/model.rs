@@ -283,10 +283,18 @@ impl PartStore for ModelParts {
             let mut verdicts = Vec::with_capacity(batch.len());
             let mut inserts = Vec::new();
             for append in batch {
+                let holes = crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles);
                 let clash = append.rows.iter().any(|(seq, _)| {
-                    model
-                        .rows
-                        .contains_key(&(part, Arc::clone(&append.scope), *seq))
+                    let from = (part, Arc::clone(&append.scope), *seq);
+                    if holes {
+                        model.rows.contains_key(&from)
+                    } else {
+                        model
+                            .rows
+                            .range(from..=(part, Arc::clone(&append.scope), u64::MAX))
+                            .next()
+                            .is_some()
+                    }
                 });
                 if clash && !mutated(Mutation::Overwrite) {
                     verdicts.push(Verdict::Conflict);
@@ -400,6 +408,13 @@ impl PartStore for ModelParts {
         Box::pin(self.write("extend", move |model| {
             let fence = model.live(part, epoch)?;
             let key = (part, Arc::<str>::from(scope), extension.row);
+            let past = (part, Arc::clone(&key.1), extension.row + 1)
+                ..=(part, Arc::clone(&key.1), u64::MAX);
+            if model.rows.range(past).next().is_some()
+                && !crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles)
+            {
+                return Err(StoreError::Fenced);
+            }
             let Some(mut stored) = model.rows.remove(&key) else {
                 return Err(StoreError::Fenced);
             };

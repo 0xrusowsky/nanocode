@@ -4678,7 +4678,7 @@ impl Writing {
         let batch_bytes = self.limit.map_or(share, |limit| share.min(limit as u64));
         let writer = &mut self.writer;
         writer.live()?;
-        locate(
+        let located = locate(
             &*self.host,
             &self.scope,
             &mut writer.fold,
@@ -4686,7 +4686,10 @@ impl Writing {
             &mut writer.chains,
             owners,
         )
-        .await?;
+        .await;
+        if let Err(error) = located {
+            return Err(self.moved_on(error).await);
+        }
         let mut values = Vec::with_capacity(owners.len());
         let mut start = 0;
         while start < owners.len() {
@@ -4733,7 +4736,7 @@ impl Writing {
     async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
-        warm(
+        let warmed = warm(
             &*self.host,
             &self.scope,
             &mut writer.fold,
@@ -4741,7 +4744,28 @@ impl Writing {
             &mut writer.chains,
             owners,
         )
-        .await
+        .await;
+        match warmed {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.moved_on(error).await),
+        }
+    }
+
+    async fn moved_on(&mut self, error: StoreError) -> StoreError {
+        if matches!(error, StoreError::Fenced)
+            || !self.writer.attempts.is_empty()
+            || crate::sim::mutated(crate::sim::Mutation::StaleReadsUnfenced)
+        {
+            return error;
+        }
+        let next = self.writer.next;
+        match self.host.load(&self.scope).await {
+            Ok(rows) if rows.last().is_some_and(|(seq, _)| *seq >= next) => {
+                self.writer.fenced.store(true, Ordering::Release);
+                StoreError::Fenced
+            }
+            Ok(_) | Err(_) => error,
+        }
     }
 
     async fn history(
@@ -5600,8 +5624,10 @@ impl Writing {
         rider: Option<Rider<'_>>,
     ) -> Result<(u64, bool), StoreError> {
         for _ in 0..SETTLE_ROUNDS {
-            if let Some(answer) = self.attempted(point, rider).await? {
-                return Ok(answer);
+            match self.attempted(point, rider).await {
+                Ok(Some(answer)) => return Ok(answer),
+                Ok(None) => {}
+                Err(error) => return Err(self.moved_on(error).await),
             }
         }
         panic!(
@@ -6423,6 +6449,7 @@ impl Writing {
             rows.last().is_some_and(|(seq, _)| *seq < past),
             "rows written ahead precede the row they lead to"
         );
+        self.writer.tail_row = None;
         if let Err(error) = write_ahead(&*self.host, &self.scope, rows).await {
             if !crate::sim::mutated(crate::sim::Mutation::AheadUnskipped) {
                 self.writer.next = past;

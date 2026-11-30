@@ -341,6 +341,9 @@ impl<M: Medium> Image<M> {
             rows.iter().map(|(seq, _)| *seq).min(),
             rows.iter().map(|(seq, _)| *seq).max(),
         ) {
+            if first < header.next && !crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles) {
+                return Err(StoreError::Fenced);
+            }
             let entries = self.entries(first..last + 1)?;
             let taken = rows.iter().any(|(seq, _)| {
                 usize::try_from(seq - first)
@@ -397,6 +400,11 @@ impl<M: Medium> Image<M> {
             return Err(corrupt(0));
         };
         if taken != 0 || prev == 0 {
+            return Err(StoreError::Fenced);
+        }
+        if extension.row + 1 < header.next
+            && !crate::sim::mutated(crate::sim::Mutation::AppendsIntoHoles)
+        {
             return Err(StoreError::Fenced);
         }
         let bytes = self.read_data(prev, span(prev, prev + prev_len)?.min(MOVE_HEAD))?;
