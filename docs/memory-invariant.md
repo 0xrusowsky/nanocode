@@ -55,11 +55,13 @@ bin/nanocode-sim/memory-mutations.sh                          # the mutations th
 
 A gated line also carries `peak_bytes=N margin_bytes=M`. A step's peak is the largest live heap the counting allocator saw during it, with no baseline subtracted. A step whose peak passes `N + M` breaches `PEAK`.
 
+A line may also set its own case: `turns=N`, `rounds=N`, `profile=P` (a `--size-profile` name) and `rule=index`. The index rule drops the history term: retained must stay under `M x messages + C`, for a session that keeps an index over its stored messages instead of their bytes. A `combo=report` line runs and prints its verdict but never fails the check, for a case that does not hold on master yet.
+
 `peak_bytes` is the largest step peak of the combo on master, under the defaults, in the order nc-build runs the combos. `margin_bytes` comes from the spread of repeated runs, and the file's header records how. Measure again and update the line when a change moves a combo's peak.
 
 The step transient subtracts the live heap after the turn's prompt, so a transient below that level hides from it. The peak gate still catches it. Mutation `step_transient_alloc` allocates the combo's whole peak limit in each step. `--scenario memory` runs one gated combo per seed, and the canary needs all eight caught.
 
-Each combination of a backend and a durability mode runs one session against an in-process mock model: `--turns` turns (default 60) of `--rounds` tool rounds (default 16), each tool result a seeded log-uniform size between `--min-bytes` and `--max-bytes`. `--size-profile` picks a mix: `mixed` (the default, 200 B to 64 KiB, about 3.5 KiB per message), `tools` (1 KiB to 64 KiB, coding-agent tool output) and `chat` (64 B to 2 KiB, where bookkeeping dominates and `M` is what the check tests). The durable store keeps its records on disk, so they do not count as session heap. A counting global allocator (`nanocode_sys::alloc::Counted`) gives live and peak bytes; after each turn the check records retained (live minus the baseline before the first turn) and transient (peak during the turn minus the larger of start and end). The report's `B/msg` column is retained minus history, per message. The mock keeps only one hash per message, and checks every request's message prefix against the previous request's.
+Each combination of a backend and a durability mode runs one session against an in-process mock model: `--turns` turns (default 60) of `--rounds` tool rounds (default 16), each tool result a seeded log-uniform size between `--min-bytes` and `--max-bytes`. `--size-profile` picks a mix: `mixed` (the default, 200 B to 64 KiB, about 3.5 KiB per message), `tools` (1 KiB to 64 KiB, coding-agent tool output) `chat` (64 B to 2 KiB, where bookkeeping dominates and `M` is what the check tests) and `thinking` (64 KiB to 1 MiB results, and every reply opens with a streamed thinking block of 64 KiB to 512 KiB and its signature, and streams a tool input of 16 KiB to 512 KiB through `input_json_delta`). The durable store keeps its records on disk, so they do not count as session heap. A counting global allocator (`nanocode_sys::alloc::Counted`) gives live and peak bytes; after each turn the check records retained (live minus the baseline before the first turn) and transient (peak during the turn minus the larger of start and end). The report's `B/msg` column is retained minus history, per message. The mock keeps only one hash per message, and checks every request's message prefix against the previous request's.
 
 Backends (`BACKENDS`): `claude`, `codex`. Modes (`MODES`):
 
@@ -69,6 +71,7 @@ Backends (`BACKENDS`): `claude`, `codex`. Modes (`MODES`):
 | `memo` | Store with `with_payload_memo()`; each turn reopens with `store.load` + `open_loaded_owned` (the standby / handoff path) |
 | `reload` | Each turn reopens the session with `open_session` (durable reload mid-session) |
 | `replay` | After each turn, reopen and resubmit the same request id: the completed step replays without a model call |
+| `log` | One live session over the turn log (`OneLog`, the host's legacy path) on a disk-backed log host with Cloudflare's row limit |
 
 There is no unpaged mode: every runtime has a durable store (the default is a home JSONL store), and Claude durable policies always page messages.
 

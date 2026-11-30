@@ -5,6 +5,8 @@
 # order, the maximum of 15 runs (release and fast profiles, 1 to 24 cores, rustc 1.100.0 and 1.100.1).
 # margin_bytes: six times the largest per-combo standard deviation of those runs (claude/paged, 1086 B).
 # A step whose peak passes peak_bytes + margin_bytes breaches PEAK.
+# A line may set its own turns=, rounds=, profile= and rule=index (retained <= M x messages + C).
+# A combo=report line is not run by nc-build check; run it with --memory --only '<line>'.
 claude/paged peak_bytes=6282500 margin_bytes=6518
 claude/reload peak_bytes=6916761 margin_bytes=6518
 claude/memo peak_bytes=7014020 margin_bytes=6518
@@ -13,3 +15,4 @@ codex/paged peak_bytes=22536513 margin_bytes=6518
 codex/reload peak_bytes=22447514 margin_bytes=6518
 codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/replay peak_bytes=22661256 margin_bytes=6518
+claude/log=report profile=thinking turns=45 rounds=10 rule=index peak_bytes=25165824 margin_bytes=0

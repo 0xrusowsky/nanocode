@@ -473,6 +473,10 @@ pub struct Fetched {
     pub calls: u64,
     pub decodes: u64,
     pub decoded: u64,
+    pub statements: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub micros: u64,
 }
 
 async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
@@ -483,16 +487,24 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
         host.meter.range_calls.load(Ordering::Relaxed),
     );
     let _ = nanocode_turnlog::sim::linked_decodes();
+    let before = host.meter.cost();
+    let started = std::time::Instant::now();
     sessions
         .load(memory::SESSION)
         .await
         .map_err(|error| format!("the session does not load: {error}"))?;
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let read = host.meter.cost().since(before, 0);
     let (decodes, decoded) = nanocode_turnlog::sim::linked_decodes();
     Ok(Fetched {
         fetches: nanocode_turnlog::sim::fetches() - fetches,
         calls: host.meter.range_calls.load(Ordering::Relaxed) - calls,
         decodes,
         decoded,
+        statements: read.calls,
+        rows: read.rows,
+        bytes: read.bytes,
+        micros,
     })
 }
 
@@ -1141,7 +1153,7 @@ enum Mode {
     Cells,
 }
 
-fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
+fn report(seed: u64, mode: Mode, turns: u64, loaded: bool) -> Result<Reopen, String> {
     let shape = Shape {
         turns,
         snapshot_rows: REPORT_SNAPSHOT_ROWS,
@@ -1151,7 +1163,7 @@ fn report(seed: u64, mode: Mode, turns: u64) -> Result<Reopen, String> {
     let clock = Clock::new();
     crate::host::entered(seed, &clock, || {
         let measured = match mode {
-            Mode::Agent => executed(seed, &clock, agent_reopen(seed, shape, false)),
+            Mode::Agent => executed(seed, &clock, agent_reopen(seed, shape, loaded)),
             Mode::Stored => executed(seed, &clock, stored_reopen(seed, shape, false)),
             Mode::Accumulated => executed(seed, &clock, stored_reopen(seed, shape, true)),
             Mode::Cells => executed(seed, &clock, cells::reopen(seed, shape)),
@@ -1222,8 +1234,9 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
     nanocode::claude::sim::release_formats(released);
     nanocode_turnlog::sim::release_segment_ends(released);
     nanocode_turnlog::sim::release_paged_root(released);
+    let loaded = args.iter().any(|arg| arg == "--load");
     for turns in args.iter().filter_map(|arg| arg.parse::<u64>().ok()) {
-        match report(1, mode, turns) {
+        match report(1, mode, turns, loaded) {
             Ok(Reopen {
                 root,
                 open,
@@ -1233,8 +1246,21 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 receipts,
                 conversation,
                 past_ends,
+                load,
                 ..
-            }) => println!(
+            }) => {
+                if loaded {
+                    println!(
+                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={}",
+                        load.micros as f64 / 1000.0,
+                        load.statements,
+                        load.rows,
+                        load.bytes,
+                        load.decodes,
+                        load.calls
+                    );
+                }
+                println!(
                 "WARM turns={turns} mode={mode:?} root={root} open_calls={} open_rows={} open_bytes={} open_resident={} restore_calls={} restore_rows={} restore_bytes={} restore_resident={} first_calls={} first_rows={} first_bytes={} first_resident={} first_heap={heap} first_receipt_pages={receipts} first_conversation_keys={} first_conversation_bytes={} first_rows_past_ends={past_ends}",
                 open.calls,
                 open.rows,
@@ -1250,7 +1276,8 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
                 first.resident,
                 conversation.keys,
                 conversation.bytes
-            ),
+            );
+            }
             Err(error) => {
                 println!("WARM turns={turns} mode={mode:?} failed: {error}");
                 return std::process::ExitCode::FAILURE;

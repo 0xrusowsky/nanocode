@@ -13,17 +13,29 @@ use std::{
 
 use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
-    claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    claude::{
+        sim::Mutation as ClaudeMutation,
+        transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    },
     durability::SessionStore,
+    turnlog::{OneLog, Policy},
 };
-use nanocode_durability_core::{KeyValue, KeyValueStore, StoreError, StoreFuture, Versioned};
-use nanocode_sync::Atom;
+use nanocode_durability_core::{
+    KeyValue, KeyValueStore, StateStore, StoreError, StoreFuture, Versioned,
+};
+use nanocode_sync::{Atom, StreamExt};
 use serde_json::{Value, json};
 
 use crate::{
     executor::{Clock, Executor, Task},
     rng::{FNV_OFFSET, Rng, fnv},
 };
+
+mod disklog;
+mod scan;
+mod thought;
+
+pub(crate) use thought::Thought;
 
 pub type Heap = nanocode_sys::alloc::Counted<std::alloc::System>;
 
@@ -43,21 +55,39 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MIB: f64 = 1_048_576.0;
 const RATIO_FLOOR_BYTES: usize = 1 << 20;
-const SIZE_PROFILES: &[(&str, usize, usize)] = &[
-    ("mixed", 200, 64 << 10),
-    ("tools", 1 << 10, 64 << 10),
-    ("chat", 64, 2 << 10),
+const OBSERVED_CHUNK_BYTES: usize = 64 << 10;
+const CLOUDFLARE_VALUE_BYTES: u64 = 8_388_608;
+const LOG_SCOPE: &str = "memory";
+const SEQ_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+const PROFILES: &[Profile] = &[
+    Profile {
+        name: "mixed",
+        results: (200, 64 << 10),
+        thought: None,
+    },
+    Profile {
+        name: "tools",
+        results: (1 << 10, 64 << 10),
+        thought: None,
+    },
+    Profile {
+        name: "chat",
+        results: (64, 2 << 10),
+        thought: None,
+    },
+    Profile {
+        name: "thinking",
+        results: (64 << 10, 1 << 20),
+        thought: Some(Thought {
+            thinking: (64 << 10, 512 << 10),
+            signature: (512, 4 << 10),
+            input: (16 << 10, 512 << 10),
+        }),
+    },
 ];
 const GATE: &str = include_str!("../memory-gate.txt");
-const PEAK_FIELD: &str = "peak_bytes=";
-const MARGIN_FIELD: &str = "margin_bytes=";
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 static STEP_TRANSIENT_BYTES: AtomicUsize = AtomicUsize::new(0);
-const CACHE_MARKS: &[&[u8]] = &[
-    b",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}",
-    b",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}",
-    b",\"cache_control\":{\"type\":\"ephemeral\"}",
-];
 
 type Opened<'a> = Pin<Box<dyn Future<Output = Result<nanocode::Agent, String>> + 'a>>;
 type Build = fn(&Arc<Model>, Option<SessionStore>, Tools) -> Result<Nanocode, String>;
@@ -83,7 +113,20 @@ pub struct Mode {
     pub name: &'static str,
     pub durable: bool,
     pub memo: bool,
+    pub log: bool,
     pub reopen: Reopen,
+}
+
+struct Profile {
+    name: &'static str,
+    results: (usize, usize),
+    thought: Option<Thought>,
+}
+
+impl Profile {
+    fn named(name: &str) -> Option<&'static Self> {
+        PROFILES.iter().find(|profile| profile.name == name)
+    }
 }
 
 pub const BACKENDS: &[Backend] = &[
@@ -110,25 +153,36 @@ pub const MODES: &[Mode] = &[
         name: "paged",
         durable: true,
         memo: false,
+        log: false,
         reopen: Reopen::Never,
     },
     Mode {
         name: "memo",
         durable: true,
         memo: true,
+        log: false,
         reopen: Reopen::Loaded,
     },
     Mode {
         name: "reload",
         durable: true,
         memo: false,
+        log: false,
         reopen: Reopen::Open,
     },
     Mode {
         name: "replay",
         durable: true,
         memo: false,
+        log: false,
         reopen: Reopen::Replay,
+    },
+    Mode {
+        name: "log",
+        durable: true,
+        memo: false,
+        log: true,
+        reopen: Reopen::Never,
     },
 ];
 
@@ -144,28 +198,57 @@ impl Peak {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Rule {
+    #[default]
+    History,
+    Index,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Full,
+    Retained,
+    Report,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Case {
+    turns: Option<u64>,
+    rounds: Option<u64>,
+    profile: Option<&'static Profile>,
+    rule: Rule,
+}
+
 #[derive(Clone)]
 struct Gated {
     combo: String,
-    retained: bool,
+    verdict: Verdict,
     peak: Option<Peak>,
+    case: Case,
 }
 
 impl Gated {
     fn parse(entry: &str) -> Option<Self> {
         let mut fields = entry.split_whitespace();
         let first = fields.next()?;
-        let (combo, retained) = match first.split_once('=') {
-            Some((combo, "retained")) => (combo, true),
+        let (combo, verdict) = match first.split_once('=') {
+            Some((combo, "retained")) => (combo, Verdict::Retained),
+            Some((combo, "report")) => (combo, Verdict::Report),
             Some(_) => return None,
-            None => (first, false),
+            None => (first, Verdict::Full),
         };
         let (mut measured, mut margin) = (None, None);
+        let mut case = Case::default();
         for field in fields {
-            if let Some(bytes) = field.strip_prefix(PEAK_FIELD) {
-                measured = Some(bytes.parse().ok()?);
-            } else {
-                margin = Some(field.strip_prefix(MARGIN_FIELD)?.parse().ok()?);
+            match field.split_once('=')? {
+                ("peak_bytes", bytes) => measured = Some(bytes.parse().ok()?),
+                ("margin_bytes", bytes) => margin = Some(bytes.parse().ok()?),
+                ("turns", turns) => case.turns = Some(turns.parse().ok()?),
+                ("rounds", rounds) => case.rounds = Some(rounds.parse().ok()?),
+                ("profile", name) => case.profile = Some(Profile::named(name)?),
+                ("rule", "index") => case.rule = Rule::Index,
+                _ => return None,
             }
         }
         let peak = match (measured, margin) {
@@ -175,8 +258,9 @@ impl Gated {
         };
         Some(Self {
             combo: combo.to_owned(),
-            retained,
+            verdict,
             peak,
+            case,
         })
     }
 
@@ -187,6 +271,12 @@ impl Gated {
             .map(|line| Self::parse(line).expect("memory-gate.txt lines parse"))
             .collect()
     }
+
+    fn thinking(&self) -> bool {
+        self.case
+            .profile
+            .is_some_and(|profile| profile.thought.is_some())
+    }
 }
 
 #[derive(Clone)]
@@ -195,32 +285,42 @@ struct Options {
     rounds: u64,
     min: usize,
     max: usize,
+    thought: Option<Thought>,
     seed: u64,
     only: Vec<Gated>,
     gate: bool,
     gate_transient: bool,
     step_transient: bool,
+    claude: ClaudeMutation,
+    stop_on_breach: bool,
     verbose: bool,
     retained_k: f64,
     retained_m: usize,
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Option<Self> {
-        let mut options = Self {
+    const fn defaults() -> Self {
+        Self {
             turns: 60,
             rounds: 16,
             min: 200,
             max: 64 << 10,
+            thought: None,
             seed: 1,
             only: Vec::new(),
             gate: false,
             gate_transient: true,
             step_transient: false,
+            claude: ClaudeMutation::None,
+            stop_on_breach: false,
             verbose: false,
             retained_k: RETAINED_PER_HISTORY_BYTE,
             retained_m: RETAINED_PER_MESSAGE_BYTES,
-        };
+        }
+    }
+
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut options = Self::defaults();
         let mut rest = args.iter();
         while let Some(flag) = rest.next() {
             match flag.as_str() {
@@ -237,14 +337,7 @@ impl Options {
                 "--seed" => options.seed = rest.next()?.parse().ok()?,
                 "--retained-k" => options.retained_k = rest.next()?.parse().ok()?,
                 "--retained-m" => options.retained_m = rest.next()?.parse().ok()?,
-                "--size-profile" => {
-                    let name = rest.next()?;
-                    let &(_, min, max) = SIZE_PROFILES
-                        .iter()
-                        .find(|(profile, _, _)| profile == name)?;
-                    options.min = min;
-                    options.max = max;
-                }
+                "--size-profile" => options.profiled(Profile::named(rest.next()?)?),
                 "--only" => {
                     for entry in rest.next()?.split(',') {
                         options.only.push(Gated::parse(entry)?);
@@ -259,34 +352,70 @@ impl Options {
         (options.min > 0 && options.min <= options.max && options.rounds > 0).then_some(options)
     }
 
+    fn profiled(&mut self, profile: &Profile) {
+        (self.min, self.max) = profile.results;
+        self.thought = profile.thought;
+        assert!(self.min > 0, "a profile's tool results have bytes");
+        assert!(self.min <= self.max, "a profile's size range is ordered");
+    }
+
+    fn applied(&self, case: Case) -> Self {
+        let mut options = self.clone();
+        options.turns = case.turns.unwrap_or(options.turns);
+        options.rounds = case.rounds.unwrap_or(options.rounds);
+        if let Some(profile) = case.profile {
+            options.profiled(profile);
+        }
+        if case.rule == Rule::Index {
+            options.retained_k = 0.0;
+        }
+        assert!(options.rounds > 0, "a case runs at least one round");
+        options
+    }
+
     fn wants(&self, combo: &str) -> bool {
-        self.only.is_empty()
-            || self
-                .only
-                .iter()
-                .any(|only| combo.contains(only.combo.as_str()))
+        self.only.is_empty() || self.entry(combo).is_some()
+    }
+
+    fn entry(&self, combo: &str) -> Option<&Gated> {
+        self.only
+            .iter()
+            .find(|only| combo.contains(only.combo.as_str()))
     }
 
     fn gates_transient(&self, combo: &str) -> bool {
         self.gate_transient
-            && !self
-                .only
-                .iter()
-                .any(|only| only.retained && combo.contains(only.combo.as_str()))
+            && self
+                .entry(combo)
+                .is_none_or(|only| only.verdict != Verdict::Retained)
     }
 
-    fn peak(&self, combo: &str) -> Option<Peak> {
-        self.only
-            .iter()
-            .filter(|only| combo.contains(only.combo.as_str()))
-            .find_map(|only| only.peak)
+    fn reports_only(&self, combo: &str) -> bool {
+        self.entry(combo)
+            .is_some_and(|only| only.verdict == Verdict::Report)
     }
+}
+
+fn verdict(options: &Options, combo: &str, report: &Report) -> bool {
+    let line = report.line(combo);
+    let breaches = report.breaches();
+    if breaches.is_empty() {
+        println!("{line}  PASS");
+        return false;
+    }
+    let breaches_text = breaches.join("+");
+    if options.reports_only(combo) {
+        println!("{line}  MEMORY {breaches_text} VIOLATION (report only)");
+        return false;
+    }
+    println!("{line}  MEMORY {breaches_text} VIOLATION");
+    options.gates_transient(combo) || breaches.iter().any(|breach| *breach != "TRANSIENT")
 }
 
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained] [peak_bytes=N margin_bytes=N]',...] [--mutation step_transient_alloc] [--turns N] [--rounds N] [--size-profile mixed|tools|chat] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]"
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=report] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index]',...] [--mutation step_transient_alloc] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|thinking] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]"
         );
         return ExitCode::FAILURE;
     };
@@ -326,20 +455,12 @@ pub fn main(args: &[String]) -> ExitCode {
             if !options.wants(&combo) {
                 continue;
             }
-            match measure(backend, mode, &options, options.peak(&combo)) {
+            let entry = options.entry(&combo);
+            let run = entry.map_or_else(|| options.clone(), |only| options.applied(only.case));
+            match measure(backend, mode, &run, entry.and_then(|only| only.peak)) {
                 Ok(report) => {
-                    let line = report.line(&combo);
                     broken += usize::from(report.unstable > 0);
-                    let breaches = report.breaches();
-                    if breaches.is_empty() {
-                        println!("{line}  PASS");
-                    } else {
-                        breached += usize::from(
-                            options.gates_transient(&combo)
-                                || breaches.iter().any(|breach| *breach != "TRANSIENT"),
-                        );
-                        println!("{line}  MEMORY {} VIOLATION", breaches.join("+"));
-                    }
+                    breached += usize::from(verdict(&options, &combo, &report));
                 }
                 Err(error) => {
                     failed += 1;
@@ -373,6 +494,20 @@ impl MemoryMutation {
         match self {
             Self::None => "none",
             Self::StepTransientAlloc => STEP_TRANSIENT_ALLOC,
+        }
+    }
+
+    fn judges(self, entry: &Gated) -> bool {
+        match self {
+            Self::None | Self::StepTransientAlloc => {
+                !entry.thinking() && entry.verdict != Verdict::Report
+            }
+        }
+    }
+
+    const fn claude(self) -> ClaudeMutation {
+        match self {
+            Self::None | Self::StepTransientAlloc => ClaudeMutation::None,
         }
     }
 
@@ -410,19 +545,27 @@ fn gated_combo(gated: &Gated) -> Option<(&'static Backend, &'static Mode)> {
 }
 
 fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Option<String> {
-    let gated = Gated::file();
-    assert!(!gated.is_empty(), "memory-gate.txt lists a combo");
+    let gated: Vec<Gated> = Gated::file()
+        .into_iter()
+        .filter(|entry| mutation.judges(entry))
+        .collect();
+    if gated.is_empty() {
+        return Some(format!(
+            "memory-gate.txt lists no combo that mutation {} judges",
+            mutation.name()
+        ));
+    }
     let at = usize::try_from(seed % gated.len() as u64).expect("a combo index fits");
     let entry = gated[at].clone();
     let Some((backend, mode)) = gated_combo(&entry) else {
         return Some(format!("memory-gate.txt names no combo {}", entry.combo));
     };
-    let Some(mut options) = Options::parse(&[]) else {
-        return Some("the memory defaults do not parse".to_owned());
-    };
+    let mut options = Options::defaults().applied(entry.case);
     options.gate = true;
-    options.gate_transient = !entry.retained;
+    options.gate_transient = entry.verdict == Verdict::Full;
     options.step_transient = mutation == MemoryMutation::StepTransientAlloc;
+    options.claude = mutation.claude();
+    options.stop_on_breach = mutation != MemoryMutation::None;
     options.only = vec![entry.clone()];
     Heap::start();
     let report = match measure(backend, mode, &options, entry.peak) {
@@ -433,10 +576,7 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     totals.turns += report.turns;
     totals.peak_bytes_max = totals.peak_bytes_max.max(report.peak as u64);
     let breaches = report.breaches();
-    let gating = breaches
-        .iter()
-        .any(|breach| options.gate_transient || *breach != "TRANSIENT");
-    gating.then(|| {
+    report.gating(options.gate_transient).then(|| {
         format!(
             "memory {}: {} breached: peak {} B past limit {}, transient {} B",
             entry.combo,
@@ -545,6 +685,12 @@ impl Report {
                 "broken"
             },
         )
+    }
+
+    fn gating(&self, gate_transient: bool) -> bool {
+        self.breaches()
+            .iter()
+            .any(|breach| gate_transient || *breach != "TRANSIENT")
     }
 
     fn breaches(&self) -> Vec<&'static str> {
@@ -657,10 +803,78 @@ async fn session(
         (true, None) => return Err(format!("{STEP_TRANSIENT_ALLOC} sizes from a peak limit")),
     };
     STEP_TRANSIENT_BYTES.store(transient, Ordering::Release);
+    nanocode::claude::sim::mutate(options.claude);
     let disk = Disk::create(backend.name, mode.name)?;
-    let outcome = run(backend, mode, options, &disk).await;
+    let outcome = run(backend, mode, options, &disk, peak).await;
     disk.remove();
+    nanocode::claude::sim::mutate(ClaudeMutation::None);
     outcome
+}
+
+struct Stores {
+    session: Option<SessionStore>,
+    log: Option<Arc<OneLog>>,
+}
+
+impl Stores {
+    async fn open(mode: &Mode, disk: &Disk) -> Result<Self, String> {
+        if !mode.durable {
+            return Ok(Self {
+                session: None,
+                log: None,
+            });
+        }
+        if mode.log {
+            let log = logged(disk).await?;
+            let session = nanocode::session_store(log.store())
+                .map_err(|error| format!("session store: {error}"))?;
+            return Ok(Self {
+                session: Some(session),
+                log: Some(log),
+            });
+        }
+        let store = nanocode::session_store(KeyValueStore::new(FileKv::new(disk.0.clone())))
+            .map_err(|error| format!("session store: {error}"))?;
+        let session = if mode.memo {
+            store.with_payload_memo()
+        } else {
+            store
+        };
+        Ok(Self {
+            session: Some(session),
+            log: None,
+        })
+    }
+
+    async fn flush(self) -> Result<(), String> {
+        drop(self.session);
+        let Some(log) = self.log else {
+            return Ok(());
+        };
+        let mut store = log.store();
+        store
+            .flush()
+            .await
+            .map_err(|error| format!("the log does not flush: {error}"))
+    }
+}
+
+async fn logged(disk: &Disk) -> Result<Arc<OneLog>, String> {
+    let key = LOG_SCOPE.len().max(nanocode::turnlog::CHILD_SCOPE_CHARS) + SEQ_DIGITS;
+    let limit = usize::try_from(CLOUDFLARE_VALUE_BYTES).expect("a row limit fits");
+    assert!(key < limit, "a row has room past its key");
+    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(disklog::DiskLog::new(
+        disk.0.join("log"),
+        CLOUDFLARE_VALUE_BYTES,
+    )?);
+    let policy = Policy {
+        max_row_bytes: Some(limit - key),
+        snapshot_ratio: 1,
+        ..Policy::default()
+    };
+    nanocode::turnlog::thread_scope_sim::open(host, LOG_SCOPE, policy)
+        .await
+        .map_err(|error| format!("the log does not open: {error}"))
 }
 
 async fn run(
@@ -668,42 +882,21 @@ async fn run(
     mode: &Mode,
     options: &Options,
     disk: &Disk,
+    peak: Option<Peak>,
 ) -> Result<Report, String> {
     let model = Arc::new(Model::new(backend, options));
-    let store = if mode.durable {
-        let store = nanocode::session_store(KeyValueStore::new(FileKv::new(disk.0.clone())))
-            .map_err(|error| format!("session store: {error}"))?;
-        Some(if mode.memo {
-            store.with_payload_memo()
-        } else {
-            store
-        })
-    } else {
-        None
-    };
-    let runtime = (backend.runtime)(&model, store.clone(), tools())?;
+    let stores = Stores::open(mode, disk).await?;
+    let runtime = (backend.runtime)(&model, stores.session.clone(), tools())?;
     let baseline = Heap::count().live;
-    let mut report = Report::default();
+    let mut report = Report {
+        peak_limit: peak.map(Peak::limit),
+        ..Report::default()
+    };
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     for turn in 0..options.turns {
         let start = Heap::reset_peak();
-        if turn > 0 && matches!(mode.reopen, Reopen::Open | Reopen::Loaded | Reopen::Replay) {
-            close(agent.take()).await;
-            agent = Some(reopen(&runtime, store.as_ref(), mode.reopen).await?);
-        }
-        model.begin(turn);
-        let current = agent.as_ref().ok_or("no agent")?;
-        prompt(current, turn).await?;
-        let held = Heap::count().live;
-        if mode.reopen == Reopen::Replay {
-            close(agent.take()).await;
-            let reopened = reopen(&runtime, store.as_ref(), Reopen::Open).await?;
-            model.replaying(true);
-            let replayed = prompt(&reopened, turn).await;
-            model.replaying(false);
-            replayed?;
-            agent = Some(reopened);
-        }
+        let session = stores.session.as_ref();
+        let held = turned(&runtime, session, mode, &model, &mut agent, turn).await?;
         let end = Heap::count();
         let retained = end.live.saturating_sub(baseline);
         let transient = end.peak.saturating_sub(start.max(end.live).max(held));
@@ -718,13 +911,44 @@ async fn run(
                 end.peak
             );
         }
+        if options.stop_on_breach && report.gating(options.gate_transient) {
+            break;
+        }
     }
     report.requests = model.requests.load(Ordering::Acquire);
     report.unstable = model.unstable.load(Ordering::Acquire);
     report.replayed_calls = model.replayed.load(Ordering::Acquire);
     close(agent.take()).await;
     drop(runtime.shutdown().await);
+    stores.flush().await?;
     Ok(report)
+}
+
+async fn turned(
+    runtime: &Nanocode,
+    store: Option<&SessionStore>,
+    mode: &Mode,
+    model: &Model,
+    agent: &mut Option<nanocode::Agent>,
+    turn: u64,
+) -> Result<usize, String> {
+    if turn > 0 && matches!(mode.reopen, Reopen::Open | Reopen::Loaded | Reopen::Replay) {
+        close(agent.take()).await;
+        *agent = Some(reopen(runtime, store, mode.reopen).await?);
+    }
+    model.begin(turn);
+    prompt(agent.as_ref().ok_or("no agent")?, turn).await?;
+    let held = Heap::count().live;
+    if mode.reopen == Reopen::Replay {
+        close(agent.take()).await;
+        let reopened = reopen(runtime, store, Reopen::Open).await?;
+        model.replaying(true);
+        let replayed = prompt(&reopened, turn).await;
+        model.replaying(false);
+        replayed?;
+        *agent = Some(reopened);
+    }
+    Ok(held)
 }
 
 pub(crate) async fn close(agent: Option<nanocode::Agent>) {
@@ -830,6 +1054,7 @@ pub struct Model {
     rounds: u64,
     min: usize,
     max: usize,
+    thought: Option<Thought>,
     seed: u64,
     compact_turns: Option<u64>,
     turn: AtomicU64,
@@ -845,9 +1070,30 @@ pub struct Model {
     lengths: Atom<Vec<usize>>,
 }
 
+#[derive(Clone, Copy)]
+struct Round {
+    turn: u64,
+    round: u64,
+}
+
 enum Reply {
-    Tool { id: String, input: Value },
-    Text(String),
+    Tool {
+        id: String,
+        input: Value,
+        at: Round,
+    },
+    Text {
+        text: String,
+        at: Round,
+    },
+}
+
+impl Reply {
+    const fn at(&self) -> Round {
+        match self {
+            Self::Tool { at, .. } | Self::Text { at, .. } => *at,
+        }
+    }
 }
 
 impl Model {
@@ -860,13 +1106,7 @@ impl Model {
                 min,
                 max,
                 seed,
-                only: Vec::new(),
-                gate: false,
-                gate_transient: false,
-                step_transient: false,
-                verbose: false,
-                retained_k: 0.0,
-                retained_m: 0,
+                ..Options::defaults()
             },
         )
     }
@@ -879,6 +1119,7 @@ impl Model {
             rounds: options.rounds,
             min: options.min,
             max: options.max,
+            thought: options.thought,
             seed: options.seed,
             compact_turns: None,
             turn: AtomicU64::new(0),
@@ -907,7 +1148,7 @@ impl Model {
 
     fn input_tokens(&self, reply: &Reply) -> u64 {
         let turn = self.turn.load(Ordering::Acquire);
-        let full = matches!(reply, Reply::Text(_))
+        let full = matches!(reply, Reply::Text { .. })
             && self
                 .compact_turns
                 .is_some_and(|turns| (turn + 1) % turns == 0);
@@ -939,40 +1180,98 @@ impl Model {
     }
 
     fn size(&self, turn: u64, round: u64) -> usize {
-        let mut rng = Rng::derive(self.seed, &format!("blob {turn} {round}"));
-        let span = (self.max as f64 / self.min as f64).ln();
-        let unit = rng.below(1_000_000) as f64 / 1_000_000.0;
-        ((self.min as f64) * (span * unit).exp()) as usize
+        self.log_uniform((self.min, self.max), &format!("blob {turn} {round}"))
     }
 
-    fn reply(&self, body: &[u8]) -> Reply {
+    fn log_uniform(&self, (min, max): (usize, usize), label: &str) -> usize {
+        assert!(min > 0, "a log-uniform size starts above zero");
+        assert!(min <= max, "a log-uniform range is ordered");
+        let mut rng = Rng::derive(self.seed, label);
+        let span = (max as f64 / min as f64).ln();
+        let unit = rng.below(1_000_000) as f64 / 1_000_000.0;
+        ((min as f64) * (span * unit).exp()) as usize
+    }
+
+    fn sizes(&self, Round { turn, round }: Round) -> Option<thought::Sizes> {
+        self.thought.map(|thought| thought::Sizes {
+            thinking: self.log_uniform(thought.thinking, &format!("thinking {turn} {round}")),
+            signature: self.log_uniform(thought.signature, &format!("signature {turn} {round}")),
+            input: self.log_uniform(thought.input, &format!("input {turn} {round}")),
+        })
+    }
+
+    fn reply(&self, scanned: Scanned) -> Reply {
         let number = self.requests.fetch_add(1, Ordering::AcqRel) + 1;
         if self.replaying.load(Ordering::Acquire) {
             self.replayed.fetch_add(1, Ordering::AcqRel);
         }
-        self.observe(body);
+        self.observe(scanned);
         let turn = self.turn.load(Ordering::Acquire);
         let round = self.round.fetch_add(1, Ordering::AcqRel);
+        let at = Round { turn, round };
         if round >= self.rounds {
-            return Reply::Text(format!("turn {turn} done"));
+            return Reply::Text {
+                text: format!("turn {turn} done"),
+                at,
+            };
         }
         Reply::Tool {
             id: format!("call_{number}"),
             input: json!({"bytes": self.size(turn, round), "turn": turn, "round": round}),
+            at,
         }
     }
 
-    fn observe(&self, body: &[u8]) {
-        if let Some(dump) = std::env::var_os("NANOCODE_SIM_MEMORY_DUMP") {
-            let number = self.requests.load(Ordering::Acquire);
-            drop(std::fs::create_dir_all(&dump));
-            drop(std::fs::write(
-                PathBuf::from(&dump).join(format!("{number:05}.json")),
-                body,
-            ));
+    fn dump(&self, chunk: &[u8]) {
+        let Some(dump) = std::env::var_os("NANOCODE_SIM_MEMORY_DUMP") else {
+            return;
+        };
+        let number = self.requests.load(Ordering::Acquire) + 1;
+        drop(std::fs::create_dir_all(&dump));
+        let path = PathBuf::from(&dump).join(format!("{number:05}.json"));
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            drop(std::io::Write::write_all(&mut file, chunk));
         }
-        let scan = Scan::of(body, self.array, self.volatile, self.edits);
-        self.body.fetch_max(body.len(), Ordering::AcqRel);
+    }
+
+    fn scanned_bytes(&self, body: &[u8]) -> Scanned {
+        let mut scanner = scan::Scanner::new(self.array, self.volatile, self.edits);
+        for chunk in body.chunks(OBSERVED_CHUNK_BYTES) {
+            self.dump(chunk);
+            scanner.feed(chunk);
+        }
+        Scanned {
+            scan: scanner.finish(),
+            bytes: body.len(),
+        }
+    }
+
+    async fn scanned(
+        &self,
+        body: &nanocode_http::layer::RequestBody,
+    ) -> Result<Scanned, nanocode_http::layer::Error> {
+        let mut scanner = scan::Scanner::new(self.array, self.volatile, self.edits);
+        let mut bytes = 0_usize;
+        let mut chunks = body.open();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            self.dump(&chunk);
+            scanner.feed(&chunk);
+            bytes += chunk.len();
+        }
+        assert_eq!(bytes as u64, body.length(), "a request body yields its length");
+        Ok(Scanned {
+            scan: scanner.finish(),
+            bytes,
+        })
+    }
+
+    fn observe(&self, Scanned { scan, bytes }: Scanned) {
+        self.body.fetch_max(bytes, Ordering::AcqRel);
         self.largest.fetch_max(scan.largest, Ordering::AcqRel);
         let mut lengths = self.lengths.read(Vec::clone);
         lengths.resize(lengths.len().max(scan.lengths.len()), 0);
@@ -998,110 +1297,41 @@ impl Model {
     }
 }
 
-struct Scan {
-    head: u64,
-    items: Vec<u64>,
-    edited: Vec<bool>,
-    lengths: Vec<usize>,
-    largest: usize,
-}
-
-impl Scan {
-    fn of(body: &[u8], array: &[u8], volatile: &[&[u8]], edits: &[&[u8]]) -> Self {
-        let mut scan = Self {
-            head: FNV_OFFSET,
-            items: Vec::new(),
-            edited: Vec::new(),
-            lengths: Vec::new(),
-            largest: 0,
-        };
-        let mut depth = 0_usize;
-        let mut quoted = false;
-        let mut escaped = false;
-        let mut key = (0_usize, 0_usize);
-        let mut string_start = 0_usize;
-        let mut inside = false;
-        let mut item: Option<(usize, u64)> = None;
-        let mut skipping = false;
-        let mut at = 0_usize;
-        while at < body.len() {
-            let byte = body[at];
-            if item.is_some()
-                && !quoted
-                && let Some(mark) = CACHE_MARKS.iter().find(|mark| body[at..].starts_with(mark))
-            {
-                at += mark.len();
-                continue;
-            }
-            if let Some((_, hash)) = item.as_mut() {
-                *hash = fnv(*hash, &[byte]);
-            } else if !skipping && (!inside || depth < 2) {
-                scan.head = fnv(scan.head, &[byte]);
-            }
-            if quoted {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    quoted = false;
-                    if depth == 1 {
-                        key = (string_start, at);
-                    }
-                }
-                at += 1;
-                continue;
-            }
-            if skipping && depth == 1 && matches!(byte, b',' | b'}') {
-                skipping = false;
-            }
-            match byte {
-                b':' if depth == 1 && volatile.contains(&&body[key.0..key.1]) => {
-                    skipping = true;
-                }
-                b'"' => {
-                    quoted = true;
-                    string_start = at + 1;
-                }
-                b'[' | b'{' => {
-                    depth += 1;
-                    if depth == 2 && byte == b'[' && &body[key.0..key.1] == array {
-                        inside = true;
-                    } else if inside && depth == 3 && item.is_none() {
-                        item = Some((at, fnv(FNV_OFFSET, &[byte])));
-                    }
-                }
-                b']' | b'}' => {
-                    if inside
-                        && depth == 3
-                        && let Some((start, hash)) = item.take()
-                    {
-                        let length = at + 1 - start;
-                        let slice = &body[start..=at];
-                        scan.edited.push(
-                            edits.iter().any(|edit| {
-                                slice.windows(edit.len()).any(|window| window == *edit)
-                            }),
-                        );
-                        scan.lengths.push(length);
-                        scan.largest = scan.largest.max(length);
-                        scan.items.push(hash);
-                    }
-                    if inside && depth == 2 {
-                        inside = false;
-                        key = (0, 0);
-                    }
-                    depth = depth.saturating_sub(1);
-                }
-                _ => {}
-            }
-            at += 1;
-        }
-        scan
-    }
+struct Scanned {
+    scan: scan::Scan,
+    bytes: usize,
 }
 
 struct ClaudeWire(Arc<Model>);
+
+impl ClaudeWire {
+    fn answer(&self, reply: Reply) -> HttpResponse {
+        let input_tokens = self.0.input_tokens(&reply);
+        let number = self.0.requests.load(Ordering::Acquire);
+        if let Some(sizes) = self.0.sizes(reply.at()) {
+            return thought_response(reply, number, input_tokens, sizes);
+        }
+        let (block, delta, stop) = match reply {
+            Reply::Tool { id, input, .. } => (
+                json!({"type": "tool_use", "id": format!("toolu_{id}"), "name": TOOL, "input": {}}),
+                json!({"type": "input_json_delta", "partial_json": input.to_string()}),
+                "tool_use",
+            ),
+            Reply::Text { text, .. } => (
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text_delta", "text": text}),
+                "end_turn",
+            ),
+        };
+        sse_response(crate::server::events_after(
+            CLAUDE_MODEL,
+            &format!("mem{number}"),
+            (&block, Some(delta)),
+            stop,
+            input_tokens,
+        ))
+    }
+}
 
 impl HttpTransport for ClaudeWire {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
@@ -1118,32 +1348,52 @@ impl HttpTransport for ClaudeWire {
                     "end_turn",
                 )));
             }
-            let reply = self.0.reply(request.body.as_bytes());
+            let reply = self.0.reply(self.0.scanned_bytes(request.body.as_bytes()));
             drop(request);
-            let input_tokens = self.0.input_tokens(&reply);
-            let number = self.0.requests.load(Ordering::Acquire);
-            let (block, delta, stop) = match reply {
-                Reply::Tool { id, input } => (
-                    json!({"type": "tool_use", "id": format!("toolu_{id}"), "name": TOOL, "input": {}}),
-                    json!({"type": "input_json_delta", "partial_json": input.to_string()}),
-                    "tool_use",
-                ),
-                Reply::Text(text) => (
-                    json!({"type": "text", "text": ""}),
-                    json!({"type": "text_delta", "text": text}),
-                    "end_turn",
-                ),
-            };
-            let sse = crate::server::events_after(
-                CLAUDE_MODEL,
-                &format!("mem{number}"),
-                (&block, Some(delta)),
-                stop,
-                input_tokens,
-            );
-            Ok(sse_response(sse))
+            Ok(self.answer(reply))
         })
     }
+
+    fn send(
+        &self,
+        request: nanocode_http::layer::Request,
+    ) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            if self.0.compact_turns.is_some() {
+                let body = request.body.collect().await?;
+                return self
+                    .post(HttpRequest {
+                        endpoint: request.url,
+                        headers: request.headers,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    })
+                    .await;
+            }
+            let reply = self.0.reply(self.0.scanned(&request.body).await?);
+            drop(request);
+            Ok(self.answer(reply))
+        })
+    }
+}
+
+fn thought_response(reply: Reply, number: u64, input_tokens: u64, sizes: thought::Sizes) -> HttpResponse {
+    let Round { turn, round } = reply.at();
+    let block = match reply {
+        Reply::Tool { id, input, .. } => thought::Block::Tool { id, input },
+        Reply::Text { text, .. } => thought::Block::Text(text),
+    };
+    let events = thought::Events::new(
+        format!("mem{number}"),
+        input_tokens,
+        sizes,
+        turn << 32 | round,
+        block,
+    );
+    HttpResponse::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::iter(events)),
+    )
 }
 
 pub(crate) fn sse_response(sse: String) -> HttpResponse {
@@ -1179,19 +1429,21 @@ impl nanocode::http::Layer for CodexWire {
     ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
     {
         Box::pin(async move {
-            let reply = self.0.reply(&request.body.collect().await?);
+            let reply = self.0.reply(self.0.scanned(&request.body).await?);
             drop(request);
             let number = self.0.requests.load(Ordering::Acquire);
             let id = format!("resp_mem{number}");
             let item = match reply {
-                Reply::Tool { id: call, input } => json!({
+                Reply::Tool {
+                    id: call, input, ..
+                } => json!({
                     "type": "function_call",
                     "id": format!("fc_{call}"),
                     "call_id": call,
                     "name": TOOL,
                     "arguments": input.to_string(),
                 }),
-                Reply::Text(text) => json!({
+                Reply::Text { text, .. } => json!({
                     "type": "message",
                     "id": format!("msg_{number}"),
                     "role": "assistant",

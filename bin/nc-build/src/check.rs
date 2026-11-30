@@ -716,6 +716,11 @@ fn memory_combos() -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|combo| !combo.ends_with("=report"))
+        })
         .map(str::to_owned)
         .collect()
 }
