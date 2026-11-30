@@ -35,7 +35,10 @@ pub const COMMANDS: [(&str, &str); 37] = [
         "answer an MPP service that asks for an email pass: /pass <email>, /pass <code>, or /pass alone to decline",
     ),
     ("/new", "start a new session"),
-    ("/rename", "name this session: /rename <title>"),
+    (
+        "/rename",
+        "name this session: /rename <title>, or /rename alone to name it from its latest messages",
+    ),
     (
         "/agents",
         "toggle the tree of active subagents; /agents all lists finished ones too",

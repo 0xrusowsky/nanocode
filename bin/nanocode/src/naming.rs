@@ -1,6 +1,14 @@
 use crate::app::{App, AppEvent};
 use nanocode::{Agent, NanocodeError, SessionTitle};
 
+const RENAME_PROMPT: &str = "Name this session so the user can pick it out of a long list of sessions. Name what the session is about now, judged by its most recent messages: the work may have moved away from where it started, and the title follows it there. Write a short noun phrase of two to five words in sentence case, in the language the user writes in. Lead with the most specific component, feature, file, function, error or concept being worked on, kept verbatim, and leave out request verbs such as fix, add, implement or investigate. Reply with the title alone on one line: no quotes, punctuation around it, or explanation.";
+
+fn unquote(text: &str) -> &str {
+    text.trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '*' | '“' | '”'))
+        .trim()
+}
+
 pub(crate) enum Naming {
     Reading {
         session: String,
@@ -110,19 +118,30 @@ impl App {
             self.flash("the agent is still starting");
             return;
         };
-        let title = title.trim();
-        if title.is_empty() {
-            self.flash("usage: /rename <title>");
+        let title = title.trim().to_owned();
+        if title.is_empty() && !self.session_started {
+            self.flash("nothing to name yet: /rename <title>");
             return;
         }
+        if title.is_empty() {
+            self.flash("naming the session…");
+        }
         let session = agent.session_id().to_owned();
-        let title = title.to_owned();
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
-            let result = agent
-                .set_title(SessionTitle::Chosen(title))
-                .await
-                .map_err(|error| error.to_string());
+            let title = if title.is_empty() {
+                agent
+                    .side_question(RENAME_PROMPT)
+                    .await
+                    .map(|answer| unquote(answer.text()).to_owned())
+            } else {
+                Ok(title)
+            };
+            let result = match title {
+                Ok(title) => agent.set_title(SessionTitle::Chosen(title)).await,
+                Err(error) => Err(error),
+            }
+            .map_err(|error| error.to_string());
             drop(tx.send(AppEvent::Title {
                 session,
                 update: TitleUpdate::Renamed(result),
