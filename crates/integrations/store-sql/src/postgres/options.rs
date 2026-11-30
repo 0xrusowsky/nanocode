@@ -11,6 +11,20 @@ const SERVING_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA_STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
 const SCHEMA_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_STATEMENT_TIMEOUT: Duration = Duration::from_secs(3600);
+const SETTING_FLAG: &str = "-c";
+pub(super) const SESSION: [(&str, &str); 4] = [
+    ("DateStyle", "ISO, MDY"),
+    ("client_encoding", "UTF8"),
+    ("TimeZone", "UTC"),
+    ("extra_float_digits", "2"),
+];
+const RESERVED: [&str; 5] = [
+    "user",
+    "database",
+    "application_name",
+    "options",
+    "replication",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TlsMode {
@@ -37,6 +51,7 @@ pub struct PgOptions {
     pub tls: TlsMode,
     pub root_certificate: Option<PathBuf>,
     pub application_name: Option<String>,
+    pub settings: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +170,36 @@ impl PgOptions {
             tls: TlsMode::default(),
             root_certificate: None,
             application_name: None,
+            settings: Vec::new(),
         }
+    }
+
+    pub fn startup(&self) -> Result<Vec<(&str, &str)>, PgError> {
+        let mut parameters = vec![
+            ("user", self.user.as_str()),
+            ("database", self.database.as_str()),
+        ];
+        parameters.extend(SESSION);
+        if let Some(name) = &self.application_name {
+            parameters.push(("application_name", name.as_str()));
+        }
+        if sim::mutated(sim::Mutation::StartupDropsSettings) {
+            return Ok(parameters);
+        }
+        for (name, value) in &self.settings {
+            if RESERVED.contains(&name.as_str())
+                || SESSION
+                    .iter()
+                    .any(|(fixed, _)| fixed.eq_ignore_ascii_case(name))
+                || parameters.iter().any(|(set, _)| *set == name.as_str())
+            {
+                return Err(PgError::Configuration(format!(
+                    "the startup setting {name} is the connection's own or named twice"
+                )));
+            }
+            parameters.push((name.as_str(), value.as_str()));
+        }
+        Ok(parameters)
     }
 
     pub fn parse(url: &str) -> Result<Self, PgError> {
@@ -210,6 +254,7 @@ impl PgOptions {
                 "user" => options.user = value,
                 "password" => options.password = Some(value),
                 "dbname" => options.database = value,
+                "options" => options.settings.extend(settings(&value)?),
                 _ => {
                     return Err(PgError::Configuration(format!(
                         "the Postgres URL parameter {key} is not supported"
@@ -243,6 +288,54 @@ fn split_port(address: &str) -> Result<(&str, Option<u16>), PgError> {
         address[..at].trim_start_matches('[').trim_end_matches(']'),
         Some(port),
     ))
+}
+
+fn settings(options: &str) -> Result<Vec<(String, String)>, PgError> {
+    let invalid = |what: &str| {
+        PgError::Configuration(format!(
+            "{what} in the Postgres URL's options, which take only -c name=value"
+        ))
+    };
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut letters = options.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            '\\' => word.push(
+                letters
+                    .next()
+                    .ok_or_else(|| invalid("a trailing backslash"))?,
+            ),
+            letter if letter.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            letter => word.push(letter),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    let mut settings = Vec::new();
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        let setting = match word.strip_prefix(SETTING_FLAG) {
+            Some("") => words
+                .next()
+                .ok_or_else(|| invalid("a -c without a setting"))?,
+            Some(setting) => setting.to_owned(),
+            None => return Err(invalid(&format!("{word:?}"))),
+        };
+        let (name, value) = setting
+            .split_once('=')
+            .ok_or_else(|| invalid("a setting without ="))?;
+        if name.is_empty() {
+            return Err(invalid("a setting without a name"));
+        }
+        settings.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(settings)
 }
 
 fn tls_mode(value: &str) -> Result<TlsMode, PgError> {

@@ -28,12 +28,6 @@ const COMMIT: &str = "COMMIT";
 const ROLLBACK: &str = "ROLLBACK";
 const BOUND_LOCAL: &str = "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $2, true), set_config('idle_in_transaction_session_timeout', $3, true)";
 pub(super) const BOUND_SESSION: &str = "SELECT set_config('statement_timeout', $1, false), set_config('lock_timeout', $2, false), set_config('idle_in_transaction_session_timeout', $3, false)";
-const SESSION: [(&str, &str); 4] = [
-    ("DateStyle", "ISO, MDY"),
-    ("client_encoding", "UTF8"),
-    ("TimeZone", "UTC"),
-    ("extra_float_digits", "2"),
-];
 
 #[derive(Default)]
 pub(super) struct Reuse {
@@ -126,14 +120,7 @@ impl PgConnection {
     }
 
     async fn start(&mut self, options: &PgOptions, reuse: &Reuse) -> Result<(), PgError> {
-        let mut parameters = vec![
-            ("user", options.user.as_str()),
-            ("database", options.database.as_str()),
-        ];
-        parameters.extend(SESSION);
-        if let Some(name) = &options.application_name {
-            parameters.push(("application_name", name));
-        }
+        let parameters = options.startup()?;
         self.out.clear();
         wire::startup(&mut self.out, &parameters)?;
         self.flush().await?;

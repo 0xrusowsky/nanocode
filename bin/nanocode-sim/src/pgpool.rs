@@ -5,7 +5,7 @@ use std::{
 
 use nanocode_durability_core::{Settle, SqlAccess, SqlRow, SqlStatement, StoreError};
 use nanocode_store_sql::{
-    Answering, Lending, Lent, PgBounds, PgError, PgLimits, answer_within,
+    Answering, Lending, Lent, PgBounds, PgError, PgLimits, PgOptions, answer_within,
     sim::{self as pool_sim, Mutation as Rule},
     unacquired,
 };
@@ -22,6 +22,9 @@ const REFUSED_PPM: u64 = 100_000;
 const CALLS_MAX: u64 = 8;
 const NEVER_PPM: u64 = 500_000;
 const ACCESSES: [SqlAccess; 3] = [SqlAccess::Read, SqlAccess::Write, SqlAccess::Schema];
+const SETTINGS_MAX: u64 = 4;
+const WORD_LETTERS_MAX: u64 = 8;
+const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PgPoolMutation {
@@ -29,14 +32,16 @@ pub enum PgPoolMutation {
     WaitsUnbounded,
     CallBoundSkipsCancel,
     UnacquiredReadBusy,
+    StartupDropsSettings,
 }
 
 impl PgPoolMutation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::None,
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
         Self::UnacquiredReadBusy,
+        Self::StartupDropsSettings,
     ];
 
     const fn rule(self) -> Rule {
@@ -45,6 +50,7 @@ impl PgPoolMutation {
             Self::WaitsUnbounded => Rule::WaitsUnbounded,
             Self::CallBoundSkipsCancel => Rule::CallBoundSkipsCancel,
             Self::UnacquiredReadBusy => Rule::UnacquiredReadBusy,
+            Self::StartupDropsSettings => Rule::StartupDropsSettings,
         }
     }
 
@@ -132,12 +138,98 @@ fn run_seed(seed: u64, mutation: PgPoolMutation) -> Outcome {
     let mut outcome = crate::host::entered(seed, &clock, || callers(seed, &clock));
     let clock = Clock::new();
     let calls = crate::host::entered(seed, &clock, || bound_calls(seed, &clock));
+    let startup = startup_settings(seed);
     pool_sim::mutate(Rule::None);
-    outcome.digest = fnv(outcome.digest, calls.shape.as_bytes());
-    outcome.wrong = outcome.wrong.or(calls.wrong);
-    outcome.stats.add(&calls.stats);
-    outcome.shape.push_str(&calls.shape);
+    for part in [calls, startup] {
+        outcome.digest = fnv(outcome.digest, part.shape.as_bytes());
+        outcome.wrong = outcome.wrong.or(part.wrong);
+        outcome.stats.add(&part.stats);
+        outcome.shape.push_str(&part.shape);
+    }
     outcome
+}
+
+fn word(rng: &mut Rng) -> String {
+    (0..rng.range(1, WORD_LETTERS_MAX + 1))
+        .map(|_| {
+            char::from(
+                LETTERS[usize::try_from(rng.below(LETTERS.len() as u64))
+                    .expect("a letter index fits in usize")],
+            )
+        })
+        .collect()
+}
+
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn startup_settings(seed: u64) -> Outcome {
+    let mut rng = Rng::derive(seed, "pg pool startup settings");
+    let settings: Vec<(String, String)> = (0..rng.range(1, SETTINGS_MAX + 1))
+        .map(|index| {
+            (
+                format!("nanocode.s{index}_{}", word(&mut rng)),
+                format!("{} {}", word(&mut rng), word(&mut rng)),
+            )
+        })
+        .collect();
+    let options = settings
+        .iter()
+        .map(|(name, value)| format!("-c {name}={}", value.replace(' ', "\\ ")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let url = format!("postgres://sim@localhost/sim?options={}", percent(&options));
+    let shape = format!(" settings={}", settings.len());
+    let wrong = match PgOptions::parse(&url) {
+        Err(error) => Some(format!(
+            "{url} naming startup settings didn't parse: {error}"
+        )),
+        Ok(parsed) if parsed.settings != settings => Some(format!(
+            "{url} parsed its settings as {:?}, not {settings:?}",
+            parsed.settings
+        )),
+        Ok(parsed) => match parsed.startup() {
+            Err(error) => Some(format!(
+                "settings {settings:?} were refused at startup: {error}"
+            )),
+            Ok(parameters) => settings
+                .iter()
+                .find(|setting| {
+                    parameters
+                        .iter()
+                        .filter(|(name, value)| {
+                            (*name, *value) == (setting.0.as_str(), setting.1.as_str())
+                        })
+                        .count()
+                        != 1
+                })
+                .map(|(name, _)| {
+                    format!("startup parameters {parameters:?} don't carry setting {name} once")
+                })
+                .or_else(|| {
+                    let mut clashing = parsed.clone();
+                    clashing.settings.push(("user".to_owned(), word(&mut rng)));
+                    clashing.startup().is_ok().then(|| {
+                        "a startup setting named user replaced the connection's own".to_owned()
+                    })
+                }),
+        },
+    };
+    Outcome {
+        digest: fnv(FNV_OFFSET, shape.as_bytes()),
+        wrong,
+        stats: PgPoolStats::default(),
+        shape,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

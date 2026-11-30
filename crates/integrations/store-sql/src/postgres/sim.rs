@@ -7,13 +7,15 @@ pub enum Mutation {
     WaitsUnbounded,
     CallBoundSkipsCancel,
     UnacquiredReadBusy,
+    StartupDropsSettings,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
         Self::UnacquiredReadBusy,
+        Self::StartupDropsSettings,
     ];
 
     #[must_use]
@@ -23,6 +25,7 @@ impl Mutation {
             Self::WaitsUnbounded => "waits_unbounded",
             Self::CallBoundSkipsCancel => "call_bound_skips_cancel",
             Self::UnacquiredReadBusy => "unacquired_read_busy",
+            Self::StartupDropsSettings => "startup_drops_settings",
         }
     }
 
