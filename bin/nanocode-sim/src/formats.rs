@@ -1,5 +1,6 @@
 mod durable;
 mod previous;
+mod sealhead;
 
 use std::{collections::BTreeSet, ops::Range, path::Path, process::ExitCode, sync::Arc};
 
@@ -54,10 +55,12 @@ pub enum FormatsMutation {
     PartsSnapshotted,
     RowTailUnreleasedDefault,
     ClaudeFormatUnreleasedDefault,
+    SealedInline,
+    ProbeSkipsNode,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -69,6 +72,8 @@ impl FormatsMutation {
         Self::PartsSnapshotted,
         Self::RowTailUnreleasedDefault,
         Self::ClaudeFormatUnreleasedDefault,
+        Self::SealedInline,
+        Self::ProbeSkipsNode,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -90,6 +95,8 @@ impl FormatsMutation {
             Self::PartsSnapshotted => "parts_snapshotted",
             Self::RowTailUnreleasedDefault => "row_tail_unreleased_default",
             Self::ClaudeFormatUnreleasedDefault => "claude_format_unreleased_default",
+            Self::SealedInline => "sealed_inline",
+            Self::ProbeSkipsNode => "probe_skips_node",
         }
     }
 
@@ -107,7 +114,9 @@ impl FormatsMutation {
             | Self::StateFormatUnreleasedDefault
             | Self::DefaultReadOnlyFormat
             | Self::RowTailUnreleasedDefault
-            | Self::ClaudeFormatUnreleasedDefault => Rule::None,
+            | Self::ClaudeFormatUnreleasedDefault
+            | Self::SealedInline
+            | Self::ProbeSkipsNode => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -129,7 +138,9 @@ impl FormatsMutation {
             | Self::SealUnverified
             | Self::PartsSnapshotted
             | Self::RowTailUnreleasedDefault
-            | Self::ClaudeFormatUnreleasedDefault => Gate::Deployed,
+            | Self::ClaudeFormatUnreleasedDefault
+            | Self::SealedInline
+            | Self::ProbeSkipsNode => Gate::Deployed,
         }
     }
 
@@ -148,6 +159,8 @@ impl FormatsMutation {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
             Self::RowTailUnreleasedDefault => durability_sim::Mutation::RowsTailUnreleasedDefault,
+            Self::SealedInline => durability_sim::Mutation::SealedInline,
+            Self::ProbeSkipsNode => durability_sim::Mutation::ProbeSkipsNode,
         }
     }
 
@@ -168,6 +181,8 @@ pub struct FormatsStats {
     pub refusals: u64,
     pub durable_operations: u64,
     pub durable_pages: u64,
+    pub paged_head_bytes: u64,
+    pub paged_probe_pages: u64,
 }
 
 impl FormatsStats {
@@ -179,6 +194,12 @@ impl FormatsStats {
         self.refusals += other.refusals;
         self.durable_operations += other.durable_operations;
         self.durable_pages += other.durable_pages;
+        if other.paged_head_bytes > self.paged_head_bytes {
+            self.paged_head_bytes = other.paged_head_bytes;
+        }
+        if other.paged_probe_pages > self.paged_probe_pages {
+            self.paged_probe_pages = other.paged_probe_pages;
+        }
     }
 }
 
@@ -770,7 +791,8 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
         .and_then(|()| corpus(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
         .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest))
-        .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest));
+        .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest))
+        .and_then(|digest| sealhead::sealed_head(seed, &mut rng, &mut stats).map(|()| digest));
     log_sim::mutate(Rule::None);
     durability_sim::mutate(durability_sim::Mutation::None);
     claude_sim::mutate(claude_sim::Mutation::None);
