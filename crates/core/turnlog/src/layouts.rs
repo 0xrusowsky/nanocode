@@ -6,10 +6,10 @@ use nanocode_sys::base64::{URL_SAFE_NO_PAD, encoded_length};
 use crate::formats::{Formats, Release};
 
 const CHILD_SCOPES_RELEASE: Release = Release::Unreleased;
-const COMPACTED_HISTORY_RELEASE: Release = Release::Unreleased;
-const SEGMENT_ENDS_RELEASE: Release = Release::Unreleased;
-const PAGED_ROOT_RELEASE: Release = Release::Unreleased;
-const FINISHED_INDEX_RELEASE: Release = Release::Unreleased;
+const COMPACTED_HISTORY_RELEASE: Release = Release::First("build-eebf5b4");
+const SEGMENT_ENDS_RELEASE: Release = Release::First("build-eebf5b4");
+const PAGED_ROOT_RELEASE: Release = Release::First("build-eebf5b4");
+const FINISHED_INDEX_RELEASE: Release = Release::First("build-eebf5b4");
 const CHILD_SCOPES_DEFAULT: Written = Written::Unwritten;
 const COMPACTED_HISTORY_DEFAULT: Written = Written::Unwritten;
 const SEGMENT_ENDS_DEFAULT: Written = Written::Unwritten;
