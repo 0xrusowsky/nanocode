@@ -4,7 +4,7 @@ use nanocode_durability_core::{
     Digest, Fact, FactSink, Marker, Snapshot, StoredFact, VALUE_INLINE_BYTES, Values,
 };
 use nanocode_sync::FutureExt;
-use nanocode_turnlog::{APPEND_BYTES_MAX, LogHost, Point, TurnLog};
+use nanocode_turnlog::{APPEND_BYTES_MAX, LogHost, Point, Record, TurnLog};
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
 const SCOPE: &str = "facts-ahead";
 const CACHED_STATE: &str = "ahead";
 const CACHED_FAMILY: &str = "sim-ahead";
+const OWNER_STATE: &str = "sim-ahead-owner";
 const STEPS_MIN: u64 = 6;
 const STEPS_MAX: u64 = 14;
 const SNAPSHOT_ROWS_MIN: u64 = 2;
@@ -39,10 +40,25 @@ pub struct AheadStats {
     pub appended_max: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Huge {
+    Blob,
+    Owner,
+}
+
+impl Huge {
+    const ALL: [Self; 2] = [Self::Blob, Self::Owner];
+}
+
+pub fn forced() -> Option<Huge> {
+    crate::facts::mutated(crate::facts::FactsMutation::AheadLinked).then_some(Huge::Owner)
+}
+
 pub struct Phase<'a> {
     pub rng: &'a mut Rng,
     pub faults: &'a Arc<AheadFaults>,
     pub big: bool,
+    pub forced: Option<Huge>,
     pub always_fault: bool,
 }
 
@@ -51,6 +67,7 @@ struct World<'a> {
     log: TurnLog,
     rows: usize,
     blobs: BTreeMap<Digest, Box<RawValue>>,
+    owners: BTreeMap<String, String>,
     cached: Option<Box<RawValue>>,
     stats: AheadStats,
 }
@@ -147,6 +164,20 @@ impl World<'_> {
         })
     }
 
+    fn owner(&mut self, bytes: usize) -> Result<(), String> {
+        let key = format!("{OWNER_STATE}\n{}", self.owners.len());
+        let value = to_raw_value(&text(self.phase.rng, bytes))
+            .map_err(|error| error.to_string())?
+            .get()
+            .to_owned();
+        self.owners.insert(key.clone(), value.clone());
+        self.commit(move |writing| {
+            writing
+                .push(Record::Stored { key, value })
+                .map_err(|error| format!("store an owner value: {error}"))
+        })
+    }
+
     fn cache(&mut self, bytes: usize) -> Result<(), String> {
         let state =
             to_raw_value(&text(self.phase.rng, bytes)).map_err(|error| error.to_string())?;
@@ -195,6 +226,14 @@ impl World<'_> {
                 self.stats.blobs + self.stats.cached
             ));
         }
+        let keys = self.owners.keys().cloned().collect::<Vec<_>>();
+        let values = ready(self.log.read_stored(&keys))
+            .map_err(|error| format!("read the owner values: {error}"))?;
+        for ((key, value), held) in self.owners.iter().zip(&values) {
+            if held.as_deref() != Some(value.as_str()) {
+                return Err(format!("owner value {key:?} reads back changed or missing"));
+            }
+        }
         if let Some(cached) = &self.cached {
             let held = ready(self.log.cached_state(CACHED_STATE))
                 .map_err(|error| format!("read the cached fold: {error}"))?;
@@ -215,11 +254,16 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
         log,
         rows,
         blobs: BTreeMap::new(),
+        owners: BTreeMap::new(),
         cached: None,
         stats: AheadStats::default(),
     };
     let steps = world.phase.rng.range(STEPS_MIN, STEPS_MAX);
     let big = world.phase.big.then(|| world.phase.rng.below(steps));
+    let huge = match world.phase.forced {
+        Some(huge) => huge,
+        None => Huge::ALL[world.phase.rng.below(Huge::ALL.len() as u64) as usize],
+    };
     let small = || VALUE_INLINE_BYTES as u64..=SMALL_BLOB_BYTES_MAX;
     for step in 0..steps {
         let bytes = if big == Some(step) {
@@ -230,7 +274,9 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
             usize::try_from(world.phase.rng.range(*range.start(), *range.end()))
                 .expect("a blob size fits")
         };
-        if world.stats.blobs > 0 && world.phase.rng.chance(CACHE_PPM) {
+        if big == Some(step) && huge == Huge::Owner {
+            world.owner(bytes)?;
+        } else if world.stats.blobs > 0 && world.phase.rng.chance(CACHE_PPM) {
             world.cache(bytes)?;
         } else {
             world.blob(bytes)?;

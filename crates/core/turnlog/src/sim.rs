@@ -93,6 +93,7 @@ pub enum Mutation {
     AheadUnskipped,
     StaleReadsUnfenced,
     AppendsIntoHoles,
+    AheadLinked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

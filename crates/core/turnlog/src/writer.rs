@@ -353,14 +353,80 @@ fn line(lines: &mut Vec<u8>, record: &Record) -> Result<(), StoreError> {
     crate::record::write(record, lines)
 }
 
-struct Placing {
+struct Link {
     keyframe: u64,
-    keys: BTreeSet<String>,
-    owners: Vec<(String, u64)>,
     plain: Vec<u8>,
+    state: nanocode_compression::xz::LzmaState,
+}
+
+struct Placing {
+    keys: BTreeSet<String>,
+    link: Option<Link>,
+    owners: Vec<(String, u64)>,
     rows: Vec<(u64, String)>,
     section: Section,
-    state: nanocode_compression::xz::LzmaState,
+}
+
+impl Placing {
+    fn placed(&self) -> Record {
+        Record::Placed {
+            chain: self.link.as_ref().map(|link| link.keyframe),
+            owners: self.owners.clone(),
+            row: self.section.row,
+            rows: self.section.rows,
+        }
+    }
+
+    fn overflows(&self, written_len: usize, limit: Option<usize>) -> bool {
+        if self.link.is_none()
+            || ahead_limit(None).is_none()
+            || crate::sim::mutated(crate::sim::Mutation::AheadLinked)
+        {
+            return false;
+        }
+        let linked = self.rows.iter().map(|(_, body)| body.len()).sum::<usize>();
+        let parts = limit.map_or(0, |limit| written_len.div_ceil(limit));
+        linked + written_len + stamp_bytes() + parts > APPEND_BYTES_MAX
+    }
+}
+
+fn stamp_bytes() -> usize {
+    let probe = RECORDS.to_string();
+    let stamped = formats::stamp_row(Stamp::new(u64::MAX, u64::MAX, u64::MAX), &probe);
+    assert!(stamped.len() > probe.len(), "a stamp heads the row it stamps");
+    stamped.len() - probe.len()
+}
+
+struct Placeable {
+    owners: Vec<(String, u64)>,
+    plain: Vec<u8>,
+}
+
+fn placing_apart(
+    spare: &mut codec::Spare,
+    fold: &Fold,
+    buffer: &[Record],
+    seq: u64,
+    limit: Option<usize>,
+) -> Result<Option<Placing>, StoreError> {
+    let Some(Placeable { owners, plain }) = placeable(fold, buffer)? else {
+        return Ok(None);
+    };
+    let body = codec::pack(spare, SECTION, &plain, &[])?;
+    drop(plain);
+    let rows = stored(seq, body, ahead_limit(limit))?;
+    assert!(!rows.is_empty(), "a placed section packs into rows");
+    let section = Section {
+        row: seq,
+        rows: rows.len() as u64,
+    };
+    Ok(Some(Placing {
+        keys: owners.iter().map(|(owner, _)| owner.clone()).collect(),
+        link: None,
+        owners,
+        rows,
+        section,
+    }))
 }
 
 fn placing(
@@ -371,6 +437,92 @@ fn placing(
     limit: Option<usize>,
     chain_bytes: Option<usize>,
 ) -> Result<Option<Placing>, StoreError> {
+    let Some(Placeable { owners, plain }) = placeable(fold, buffer)? else {
+        return Ok(None);
+    };
+    let keyframe = match history.keyframe() {
+        Some(_) if chain_bytes.is_some_and(|max| history.chain_bytes() >= max) => seq,
+        Some(keyframe) => keyframe,
+        None => seq,
+    };
+    let (body, state) = codec::link(history, keyframe, seq - keyframe, &plain)?;
+    let rows = stored(seq, body, limit)?;
+    let section = Section {
+        row: seq,
+        rows: rows.len() as u64,
+    };
+    Ok(Some(Placing {
+        keys: owners.iter().map(|(owner, _)| owner.clone()).collect(),
+        link: Some(Link {
+            keyframe,
+            plain,
+            state,
+        }),
+        owners,
+        rows,
+        section,
+    }))
+}
+
+fn frame_plain(plain: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(plain.len() + 1);
+    framed.push(b'\n');
+    framed.extend_from_slice(plain);
+    assert_eq!(framed.len(), plain.len() + 1, "a framed commit leads with one newline");
+    framed
+}
+
+fn commit_plain(
+    writer: &Writer,
+    floor: Option<&Record>,
+    placing: Option<&Placing>,
+) -> Result<Vec<u8>, StoreError> {
+    let placed = placing.map(Placing::placed);
+    let mut written = Vec::with_capacity(writer.buffer.len());
+    for record in &writer.buffer {
+        if let Record::Stored { key, .. } = record
+            && placing.is_some_and(|placing| placing.keys.contains(key))
+            && !crate::sim::mutated(crate::sim::Mutation::PlacedInline)
+        {
+            continue;
+        }
+        if let Record::Stored { key, .. } = record
+            && let Some(body) = writer.fold.ahead_body(key)
+        {
+            written.push(Cow::Owned(body.record(key)));
+            continue;
+        }
+        written.push(match record {
+            Record::Checkpoint {
+                payload,
+                revision,
+                state,
+            } => match writer.bases.get(state) {
+                Some(Some(base)) => crate::patch::diff(&base.payload, payload)?.map_or(
+                    Cow::Borrowed(record),
+                    |edits| {
+                        Cow::Owned(Record::Patched {
+                            base: base.revision,
+                            edits,
+                            revision: *revision,
+                            state: state.clone(),
+                        })
+                    },
+                ),
+                _ => Cow::Borrowed(record),
+            },
+            record => Cow::Borrowed(record),
+        });
+    }
+    crate::record::encode_all(
+        floor
+            .into_iter()
+            .chain(placed.iter())
+            .chain(written.iter().map(|record| &**record)),
+    )
+}
+
+fn placeable(fold: &Fold, buffer: &[Record]) -> Result<Option<Placeable>, StoreError> {
     let mut values = BTreeMap::new();
     for record in buffer {
         if let Record::Stored { key, value } = record
@@ -382,11 +534,6 @@ fn placing(
     if values.is_empty() {
         return Ok(None);
     }
-    let keyframe = match history.keyframe() {
-        Some(_) if chain_bytes.is_some_and(|max| history.chain_bytes() >= max) => seq,
-        Some(keyframe) => keyframe,
-        None => seq,
-    };
     let mut plain = Vec::new();
     let mut lines = Vec::new();
     let mut owners = Vec::with_capacity(values.len());
@@ -405,21 +552,8 @@ fn placing(
         plain.extend_from_slice(&lines);
         owners.push((key.to_owned(), lines.len() as u64));
     }
-    let (body, state) = codec::link(history, keyframe, seq - keyframe, &plain)?;
-    let rows = stored(seq, body, limit)?;
-    let section = Section {
-        row: seq,
-        rows: rows.len() as u64,
-    };
-    Ok(Some(Placing {
-        keyframe,
-        keys: owners.iter().map(|(owner, _)| owner.clone()).collect(),
-        owners,
-        plain,
-        rows,
-        section,
-        state,
-    }))
+    assert!(!owners.is_empty(), "a placeable buffer names an owner");
+    Ok(Some(Placeable { owners, plain }))
 }
 
 fn sections(
@@ -5859,66 +5993,10 @@ impl Writing {
             self.limit,
             self.chain_bytes,
         )?;
-        let placed = placing.as_ref().map(|placing| Record::Placed {
-            chain: Some(placing.keyframe),
-            owners: placing.owners.clone(),
-            row: placing.section.row,
-            rows: placing.section.rows,
-        });
-        let plain = {
-            let mut written = Vec::with_capacity(writer.buffer.len());
-            for record in &writer.buffer {
-                if let Record::Stored { key, .. } = record
-                    && placing
-                        .as_ref()
-                        .is_some_and(|placing| placing.keys.contains(key))
-                    && !crate::sim::mutated(crate::sim::Mutation::PlacedInline)
-                {
-                    continue;
-                }
-                if let Record::Stored { key, .. } = record
-                    && let Some(body) = writer.fold.ahead_body(key)
-                {
-                    written.push(Cow::Owned(body.record(key)));
-                    continue;
-                }
-                written.push(match record {
-                    Record::Checkpoint {
-                        payload,
-                        revision,
-                        state,
-                    } => match writer.bases.get(state) {
-                        Some(Some(base)) => crate::patch::diff(&base.payload, payload)?.map_or(
-                            Cow::Borrowed(record),
-                            |edits| {
-                                Cow::Owned(Record::Patched {
-                                    base: base.revision,
-                                    edits,
-                                    revision: *revision,
-                                    state: state.clone(),
-                                })
-                            },
-                        ),
-                        _ => Cow::Borrowed(record),
-                    },
-                    record => Cow::Borrowed(record),
-                });
-            }
-            crate::record::encode_all(
-                floor
-                    .iter()
-                    .chain(placed.iter())
-                    .chain(written.iter().map(|record| &**record)),
-            )?
-        };
+        let mut plain = commit_plain(writer, floor.as_ref(), placing.as_ref())?;
         let mut stream = Stream::new(&writer.history);
-        let framed = (self.rows.is_some() && recovered.is_empty() && writer.tail_row.is_some())
-            .then(|| {
-                let mut framed = Vec::with_capacity(plain.len() + 1);
-                framed.push(b'\n');
-                framed.extend_from_slice(&plain);
-                framed
-            });
+        let framing = self.rows.is_some() && recovered.is_empty() && writer.tail_row.is_some();
+        let mut framed = framing.then(|| frame_plain(&plain));
         let mut body = stream.pack(RECORDS, framed.as_deref().unwrap_or(&plain))?;
         let keep = writer
             .buffer
@@ -6183,6 +6261,35 @@ impl Writing {
                 boundary = Some(codec::pack(&mut spare, BOUNDARY, &plain, &[])?);
             }
         }
+        let commit_len = boundary.as_ref().map_or(body.len(), String::len);
+        if snapshot.is_none()
+            && placing
+                .as_ref()
+                .is_some_and(|placing| placing.overflows(commit_len, self.limit))
+        {
+            placing = placing_apart(
+                &mut spare,
+                &writer.fold,
+                &writer.buffer,
+                seq + ahead_rows,
+                self.limit,
+            )?;
+            assert!(
+                placing.as_ref().is_some_and(|placing| placing.link.is_none()),
+                "an overflowing placing goes ahead apart from its chain"
+            );
+            plain = commit_plain(writer, floor.as_ref(), placing.as_ref())?;
+            stream = Stream::new(&writer.history);
+            framed = framing.then(|| frame_plain(&plain));
+            body = stream.pack(RECORDS, framed.as_deref().unwrap_or(&plain))?;
+            if boundary.is_some() {
+                boundary = Some(codec::pack(&mut spare, BOUNDARY, &plain, &[])?);
+            }
+        }
+        let placed_ahead = placing
+            .as_ref()
+            .filter(|placing| placing.link.is_none())
+            .map_or(0, |placing| placing.section.rows);
         let seq = snapshot.as_ref().map_or_else(
             || seq + ahead_rows + placing.as_ref().map_or(0, |placing| placing.section.rows),
             |part| part.seq,
@@ -6190,7 +6297,12 @@ impl Writing {
         let past = if snapshot.is_some() {
             seq
         } else {
-            start + ahead_rows
+            start + ahead_rows + placed_ahead
+        };
+        let blob_row = if snapshot.is_some() {
+            seq - ahead_rows
+        } else {
+            start
         };
         let body_len = body.len();
         let written = match (&mut snapshot, &mut boundary) {
@@ -6263,14 +6375,25 @@ impl Writing {
             .iter()
             .map(|(_, body)| body.len() as u64)
             .sum::<u64>();
-        let (sectioned, mut written_ahead) = if snapshot.is_some() && ahead_limit(None).is_some() {
+        let ahead_sections =
+            (snapshot.is_some() && ahead_limit(None).is_some()) || placed_ahead > 0;
+        let (sectioned, mut written_ahead) = if ahead_sections {
             (Vec::new(), sectioned)
         } else {
             (sectioned, Vec::new())
         };
         if let Some(ahead) = ahead.take() {
-            written_ahead.extend(ahead.written(past - ahead_rows));
+            let blobs = ahead.written(blob_row);
+            written_ahead = if snapshot.is_some() {
+                written_ahead.into_iter().chain(blobs).collect()
+            } else {
+                blobs.into_iter().chain(written_ahead).collect()
+            };
         }
+        assert!(
+            written_ahead.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "rows written ahead go in seq order"
+        );
         let appended = if sectioned.is_empty() {
             Cow::Borrowed(stored.as_slice())
         } else {
@@ -6509,14 +6632,13 @@ impl Writing {
         writer.next = seq + rows as u64;
         writer.fold.committed(seq);
         if let Some(placing) = &placing {
-            writer
-                .fold
-                .place(placing.section, &placing.owners, placing.keyframe);
-            writer.history.link(placing.keyframe, &placing.plain);
-            writer
-                .history
-                .resume_chain(placing.keyframe, placing.state.clone());
-            writer.tail_rows += sectioned_rows as usize;
+            let chain = placing.link.as_ref().map(|link| link.keyframe);
+            writer.fold.place(placing.section, &placing.owners, chain);
+            if let Some(link) = &placing.link {
+                writer.history.link(link.keyframe, &link.plain);
+                writer.history.resume_chain(link.keyframe, link.state.clone());
+                writer.tail_rows += sectioned_rows as usize;
+            }
             writer.stats.sections += sectioned_rows;
             writer.stats.placed_bytes += sectioned_bytes;
         }

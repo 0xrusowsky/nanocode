@@ -2811,7 +2811,12 @@ impl Fold {
             )
     }
 
-    pub(crate) fn place(&mut self, section: Section, owners: &[(String, u64)], chain: u64) {
+    pub(crate) fn place(
+        &mut self,
+        section: Section,
+        owners: &[(String, u64)],
+        chain: Option<u64>,
+    ) {
         for (owner, bytes) in owners {
             let Some(Owner::Warm { delta, entry }) = self.owners.get_mut(owner) else {
                 panic!("turn log placed owner {owner} is not warm");
@@ -2837,7 +2842,7 @@ impl Fold {
                 run: 0,
             };
         }
-        self.place_group(section, owners.len() as u64, Some(chain));
+        self.place_group(section, owners.len() as u64, chain);
     }
 
     fn place_group(&mut self, section: Section, count: u64, chain: Option<u64>) {

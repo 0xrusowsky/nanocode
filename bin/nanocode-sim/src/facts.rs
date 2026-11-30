@@ -67,10 +67,11 @@ pub enum FactsMutation {
     ArchiveKeepsHead,
     AheadInline,
     AheadUnskipped,
+    AheadLinked,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -82,6 +83,7 @@ impl FactsMutation {
         Self::ArchiveKeepsHead,
         Self::AheadInline,
         Self::AheadUnskipped,
+        Self::AheadLinked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -98,6 +100,7 @@ impl FactsMutation {
             Self::ArchiveKeepsHead => "archive_keeps_head",
             Self::AheadInline => "ahead_inline",
             Self::AheadUnskipped => "ahead_unskipped",
+            Self::AheadLinked => "ahead_linked",
         }
     }
 
@@ -110,7 +113,7 @@ impl FactsMutation {
 
 static MUTATION: AtomicU8 = AtomicU8::new(FactsMutation::None as u8);
 
-fn mutated(mutation: FactsMutation) -> bool {
+pub(crate) fn mutated(mutation: FactsMutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
@@ -403,9 +406,13 @@ impl World {
         };
         let log = open(&faults, shape)?;
         let mut drawn = Rng::derive(seed, "facts-ahead");
-        let forced = mutated(FactsMutation::AheadInline) || mutated(FactsMutation::AheadUnskipped);
+        let huge = crate::factsahead::forced();
+        let forced = mutated(FactsMutation::AheadInline)
+            || mutated(FactsMutation::AheadUnskipped)
+            || huge.is_some();
         let released = forced || drawn.chance(AHEAD_PPM);
-        let big = released && (mutated(FactsMutation::AheadInline) || drawn.chance(BIG_PPM));
+        let big = released
+            && (mutated(FactsMutation::AheadInline) || huge.is_some() || drawn.chance(BIG_PPM));
         nanocode_turnlog::sim::release_written_ahead(released);
         let mut world = Self {
             rng,
@@ -916,6 +923,7 @@ fn run(seed: u64, verbose: bool) -> Result<u64, String> {
             rng: &mut world.rng,
             faults: &world.ahead.faults,
             big: world.ahead.big,
+            forced: crate::factsahead::forced(),
             always_fault: mutated(FactsMutation::AheadUnskipped),
         })?;
         world.stats.big += ahead.big;
@@ -956,6 +964,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::AheadUnskipped => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadUnskipped);
+        }
+        FactsMutation::AheadLinked => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadLinked);
         }
         _ => {}
     }
