@@ -1132,7 +1132,7 @@ impl ClaudeBuilder {
         restored: Option<Snapshot>,
     ) -> Result<Self> {
         if let (Some(configured), Some(stored)) = (&self.restored, &restored)
-            && configured != stored
+            && !configured.same_persisted(stored)
         {
             return Err(NanocodeError::InvalidCheckpoint(
                 "configured resume snapshot does not match the durability state".into(),

@@ -103,6 +103,7 @@ struct Assembly {
     thinking: Option<Thinking>,
     settings: Settings,
     workspace: Option<PathBuf>,
+    working_directory: Option<crate::router::WorkingDirectoryResolver>,
     memory_budget: Option<nanocode_sync::Budget>,
     max_subagents: Option<usize>,
     subagents_disabled: bool,
@@ -251,6 +252,15 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.data.workspace = Some(workspace.into());
+        self
+    }
+
+    #[must_use]
+    pub fn working_directory_resolver<F>(mut self, resolve: F) -> Self
+    where
+        F: Fn(&str) -> Result<Option<PathBuf>> + Send + Sync + 'static,
+    {
+        self.data.working_directory = Some(Arc::new(resolve));
         self
     }
 
@@ -483,7 +493,7 @@ fn assemble(
     for (_, recipe) in &mut recipes {
         *recipe = host_recipe(recipe.clone(), services.clone());
     }
-    let mut router = Harness::builder();
+    let mut router = Harness::builder().working_directory_resolver(data.working_directory);
     let remote = match (data.child_host, &subagents) {
         (None, _) => None,
         (Some(host), Some(delegates)) => Some(delegates.remote(host)),
@@ -805,6 +815,17 @@ impl RuntimeBackend for Registered {
                     registry.tools(handle.clone(), DelegationAuthority::Session)
                 }));
             }
+            let session_id = spec
+                .durable_state
+                .as_ref()
+                .map(|state| state.state_id())
+                .or_else(|| spec.checkpoint.as_ref().map(SessionCheckpoint::session_id))
+                .or(spec.options.session_id.as_deref());
+            let workspace = session_id
+                .map(|id| spec.spawn_factory.working_directory(id))
+                .transpose()?
+                .flatten()
+                .map_or(workspace, Arc::from);
             let request = crate::BackendRequest {
                 tools,
                 model: spec.model,

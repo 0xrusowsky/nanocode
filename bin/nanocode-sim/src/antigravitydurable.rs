@@ -4,6 +4,7 @@ mod defaults;
 mod delegation;
 mod notices;
 mod output;
+mod placement;
 mod workspace;
 
 use std::{
@@ -80,6 +81,7 @@ pub enum AntigravityMutation {
     CloseKeepsPolling,
     OwnerIsConversation,
     IgnoreWorkspaceOverride,
+    IgnorePlacementResolver,
     OutputKept,
     LogRewritten,
     DirectToolsIgnored,
@@ -92,7 +94,7 @@ pub enum AntigravityMutation {
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 33] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -116,6 +118,7 @@ impl AntigravityMutation {
         Self::CloseKeepsPolling,
         Self::OwnerIsConversation,
         Self::IgnoreWorkspaceOverride,
+        Self::IgnorePlacementResolver,
         Self::OutputKept,
         Self::LogRewritten,
         Self::DirectToolsIgnored,
@@ -158,6 +161,7 @@ impl AntigravityMutation {
             Self::CloseKeepsPolling => "antigravity_close_keeps_polling",
             Self::OwnerIsConversation => "antigravity_owner_is_conversation",
             Self::IgnoreWorkspaceOverride => "antigravity_ignore_workspace_override",
+            Self::IgnorePlacementResolver => "antigravity_ignore_placement_resolver",
             Self::OutputKept => "antigravity_output_kept",
             Self::LogRewritten => "antigravity_log_rewritten",
             Self::DirectToolsIgnored => "antigravity_direct_tools_ignored",
@@ -196,6 +200,7 @@ impl AntigravityMutation {
             Self::CloseSkipped => Production::CloseSkipped,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
+            | Self::IgnorePlacementResolver
             | Self::CloseEndsWholeShell
             | Self::CloseForgetsLateCommand
             | Self::FailedPollReleases
@@ -232,6 +237,7 @@ impl AntigravityMutation {
             | Self::CloseKeepsPolling
             | Self::OwnerIsConversation
             | Self::IgnoreWorkspaceOverride
+            | Self::IgnorePlacementResolver
             | Self::OutputKept
             | Self::LogRewritten
             | Self::DirectToolsIgnored
@@ -1168,6 +1174,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = workspace::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = placement::simulate(seed, mutation);
     stats.cases += 1;
     stats.epochs += 1;
     stats.model_calls += calls;

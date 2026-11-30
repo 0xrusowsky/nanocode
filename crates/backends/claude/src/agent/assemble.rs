@@ -33,6 +33,44 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         recipe,
         state: Atom::new(Weak::new()),
     });
+    if let Some(factory) = &builder.spawn_factory
+        && let Some(directory) = factory.working_directory(&session_id)?
+    {
+        builder.workspace = directory.into_os_string().into_string().map_err(|path| {
+            NanocodeError::WorkspaceNotUtf8 {
+                path: std::path::PathBuf::from(path),
+            }
+        })?;
+        builder.workspace_resolver = None;
+        builder.system_context = None;
+        if let Some(restored) = &mut builder.restored {
+            restored.context = None;
+            if builder.upstream_context && restored.has_conversation() {
+                let id = "placement-working-directory";
+                restored.developer_notices.retain(|(key, _)| key != id);
+                builder
+                    .initial_developer_notices
+                    .retain(|(key, _)| key != id);
+                builder.initial_developer_notices.push((
+                    id.to_owned(),
+                    format!(
+                        "# Environment update\n - Primary working directory: {}",
+                        builder.workspace
+                    ),
+                ));
+            }
+        }
+        if let Some(resolve) = builder.hand_environment.take() {
+            let directory = builder.workspace.clone();
+            builder.hand_environment = Some(Arc::new(move |session_id| {
+                resolve(session_id)
+                    .map(|environment| environment.working_directory(directory.clone()))
+            }));
+        }
+        if let Some(environment) = builder.environment.take() {
+            builder.environment = Some(environment.working_directory(builder.workspace.clone()));
+        }
+    }
     let selected_model = ModelSelection::new(HarnessFamily::Claude, builder.claude.model.clone());
     let mut handle = AgentHandle::new(
         Arc::<str>::from(session_id.as_str()),

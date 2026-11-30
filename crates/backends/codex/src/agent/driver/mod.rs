@@ -2852,6 +2852,9 @@ pub(super) fn agent_session_context(
         .map(|checkpoint| checkpoint.model().workspace().to_owned())
         .or_else(|| configured_workspace.map(str::to_owned))
         .map_or_else(|| context_source.resolve_workspace(None), Ok)?;
+    let workspace = context_source
+        .working_directory()
+        .map_or(workspace, str::to_owned);
     Ok(AgentSessionContext::from_backend(
         workspace,
         checkpoint.map_or_else(Vec::new, |checkpoint| checkpoint.model().snapshot_history()),

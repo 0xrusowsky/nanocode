@@ -411,7 +411,7 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn detected_execution_environment() -> ExecutionEnvironment {
+pub(crate) fn detected_execution_environment() -> ExecutionEnvironment {
     ExecutionEnvironment::local()
 }
 
@@ -476,7 +476,7 @@ fn indexed_timezone(link: &std::path::Path, tzdir: &str) -> Option<String> {
 use nanocode_platform::time_zone_name as system_timezone;
 
 #[cfg(target_family = "wasm")]
-fn detected_execution_environment() -> ExecutionEnvironment {
+pub(crate) fn detected_execution_environment() -> ExecutionEnvironment {
     ExecutionEnvironment::new(
         nanocode_platform::utc_date(nanocode_platform::system_time()),
         Arc::from("Etc/UTC"),
