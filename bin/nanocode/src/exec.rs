@@ -6,6 +6,7 @@ pub(super) fn exec(
     clients: ModelClients,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
+        let name = crate::naming::chosen_title(&args)?;
         let piped = match clients.answering() {
             Some(_) => None,
             None => piped_prompt().await?,
@@ -112,6 +113,11 @@ pub(super) fn exec(
             });
         }
         let outcome: Result<()> = async {
+            if let Some(title) = name {
+                agent
+                    .set_title(nanocode::SessionTitle::Chosen(title))
+                    .await?;
+            }
             for pending in pending {
                 eprintln!("nanocode: resuming interrupted turn {}", pending.id);
                 let turn = agent

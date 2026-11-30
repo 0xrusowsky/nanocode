@@ -87,7 +87,9 @@ pub(super) fn run(
             focus: None,
             views: HashMap::new(),
             panes: crate::side::Panes::default(),
-            naming: None,
+            naming: launch
+                .name
+                .map(|title| crate::naming::Naming::Chosen { title }),
             rewinds: Vec::new(),
             boundary: None,
         };

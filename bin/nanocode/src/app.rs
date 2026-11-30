@@ -269,6 +269,7 @@ pub struct Launch {
     pub tier: ServiceTier,
     pub resume: Option<String>,
     pub pick_session: bool,
+    pub name: Option<String>,
     pub prompt: Option<String>,
     pub history_path: Option<PathBuf>,
     pub home: PathBuf,
@@ -471,7 +472,10 @@ fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
                 (required || present).then(|| original.next()).flatten()
             })
             .flatten();
-        if matches!(definition.id(), "resume" | "continue_last" | "reload_state") {
+        if matches!(
+            definition.id(),
+            "resume" | "continue_last" | "name" | "reload_state"
+        ) {
             continue;
         }
         args.push(arg);

@@ -10,6 +10,9 @@ fn unquote(text: &str) -> &str {
 }
 
 pub(crate) enum Naming {
+    Chosen {
+        title: String,
+    },
     Reading {
         session: String,
         prompt: Option<String>,
@@ -36,14 +39,24 @@ pub(crate) enum TitleUpdate {
 }
 
 impl Naming {
-    fn session(&self) -> &str {
+    fn session(&self) -> Option<&str> {
         match self {
+            Self::Chosen { .. } => None,
             Self::Reading { session, .. }
             | Self::Untitled { session }
             | Self::Generating { session }
             | Self::Titled { session, .. }
-            | Self::Unsupported { session } => session,
+            | Self::Unsupported { session } => Some(session),
         }
+    }
+}
+
+pub(crate) fn chosen_title(args: &crate::cli::SessionArgs) -> crate::host::Result<Option<String>> {
+    match &args.name {
+        Some(title) if title.trim().is_empty() || title.chars().any(char::is_control) => {
+            Err("--name must be one non-empty line".into())
+        }
+        name => Ok(name.clone()),
     }
 }
 
@@ -57,21 +70,34 @@ impl App {
 
     pub(crate) fn read_title(&mut self, agent: &Agent) {
         let session = agent.session_id().to_owned();
-        if self
-            .naming
-            .as_ref()
-            .is_some_and(|naming| naming.session() == session)
-        {
-            return;
-        }
-        self.naming = Some(Naming::Reading {
-            session: session.clone(),
-            prompt: None,
-        });
+        let (naming, chosen) = match self.naming.take() {
+            Some(Naming::Chosen { title }) => (
+                Naming::Titled {
+                    session: session.clone(),
+                    title: title.clone(),
+                },
+                Some(title),
+            ),
+            Some(naming) if naming.session() == Some(session.as_str()) => {
+                self.naming = Some(naming);
+                return;
+            }
+            _ => (
+                Naming::Reading {
+                    session: session.clone(),
+                    prompt: None,
+                },
+                None,
+            ),
+        };
+        self.naming = Some(naming);
         let agent = agent.clone();
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
-            let result = agent.title().await;
+            let result = match chosen {
+                Some(title) => agent.set_title(SessionTitle::Chosen(title)).await,
+                None => agent.title().await,
+            };
             drop(tx.send(AppEvent::Title {
                 session,
                 update: TitleUpdate::Read(result),
@@ -153,7 +179,7 @@ impl App {
         if self
             .naming
             .as_ref()
-            .is_none_or(|naming| naming.session() != session)
+            .is_none_or(|naming| naming.session() != Some(session.as_str()))
         {
             return;
         }
@@ -193,7 +219,7 @@ impl App {
             }
         });
         if let (Some(prompt), Some(agent)) = (pending, self.agent.clone())
-            && agent.session_id() == self.naming.as_ref().map_or("", Naming::session)
+            && self.naming.as_ref().and_then(Naming::session) == Some(agent.session_id())
         {
             self.name_session(&agent, &prompt);
         }

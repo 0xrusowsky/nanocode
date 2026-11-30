@@ -406,6 +406,9 @@ const SESSION: Group = Group::new(&[
         .short('c')
         .long("continue")
         .help("Resume the most recent session in this workspace"),
+    Argument::value("name", "TITLE", Parser::NonEmptyText)
+        .long("name")
+        .help("Title for the session this run starts or resumes, kept instead of a generated one"),
     Argument::flag("ephemeral")
         .long("ephemeral")
         .help("Keep the session in memory only; nothing is saved"),
@@ -961,6 +964,7 @@ pub struct SessionArgs {
     pub resume: Option<String>,
     pub reload_state: Option<PathBuf>,
     pub continue_last: bool,
+    pub name: Option<String>,
     pub ephemeral: bool,
     pub home: Option<PathBuf>,
     pub no_mouse: bool,
@@ -1133,6 +1137,7 @@ impl SessionArgs {
             resume: matches.text("resume"),
             reload_state: matches.path("reload_state"),
             continue_last: matches.flag("continue_last"),
+            name: matches.text("name"),
             ephemeral: matches.flag("ephemeral"),
             home: matches.path("home"),
             no_mouse: matches.flag("no_mouse"),
@@ -1182,6 +1187,7 @@ impl SessionArgs {
             resume: self.resume.or(root.resume),
             reload_state: self.reload_state.or(root.reload_state),
             continue_last: self.continue_last || root.continue_last,
+            name: self.name.or(root.name),
             ephemeral: self.ephemeral || root.ephemeral,
             home: self.home.or(root.home),
             no_mouse: self.no_mouse || root.no_mouse,

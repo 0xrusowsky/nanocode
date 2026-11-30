@@ -6,6 +6,7 @@ pub(super) fn interactive(
     clients: ModelClients,
 ) -> nanocode_sync::future::LocalBoxFuture<'static, Result<()>> {
     Box::pin(async move {
+        let name = crate::naming::chosen_title(&args)?;
         let reload = match &args.reload_state {
             Some(path) => Some(app::reload::read(path).await?),
             None => None,
@@ -83,6 +84,7 @@ pub(super) fn interactive(
                 tier: prepared.tier,
                 resume,
                 pick_session,
+                name,
                 prompt: args.prompt,
                 history_path: Some(prepared.home.join("history.jsonl")),
                 home: prepared.home.clone(),
