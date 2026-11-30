@@ -876,6 +876,7 @@ const PLAIN_BYTES_MAX: usize = codec::WINDOW * SECTIONS_PER_CALL * SECTIONS_PER_
 struct Plains {
     budget: Budget,
     bytes: usize,
+    counted: Arc<AtomicU64>,
     held: Option<Reservation>,
     kept: VecDeque<u64>,
     rows: BTreeMap<u64, (u64, String)>,
@@ -900,11 +901,15 @@ impl Plains {
     }
 
     fn clear(&mut self) {
-        crate::sim::kept_plains(self.bytes, 0);
         self.bytes = 0;
         self.held = None;
         self.kept.clear();
         self.rows.clear();
+        self.count();
+    }
+
+    fn count(&self) {
+        self.counted.store(self.bytes as u64, Ordering::Release);
     }
 
     fn keep(&mut self, seq: u64, keyframe: u64, plain: &str) {
@@ -923,10 +928,10 @@ impl Plains {
         if !self.reserve(plain.len()) {
             return;
         }
-        crate::sim::kept_plains(self.bytes, self.bytes + plain.len());
         self.bytes += plain.len();
         self.kept.push_back(seq);
         self.rows.insert(seq, (keyframe, plain.to_owned()));
+        self.count();
         assert!(
             !capped || self.bytes <= PLAIN_BYTES_MAX,
             "kept plain rows stay under their cap without a budget"
@@ -959,19 +964,13 @@ impl Plains {
             return false;
         };
         if let Some((_, dropped)) = self.rows.remove(&oldest) {
-            crate::sim::kept_plains(self.bytes, self.bytes - dropped.len());
             self.bytes -= dropped.len();
+            self.count();
         }
         if let Some(held) = &mut self.held {
             held.shrink(self.bytes as u64);
         }
         true
-    }
-}
-
-impl Drop for Plains {
-    fn drop(&mut self) {
-        crate::sim::kept_plains(self.bytes, 0);
     }
 }
 
@@ -2675,6 +2674,7 @@ impl Follower {
         let queued = Arc::new(AtomicU32::new(0));
         let queue_depth_max = Arc::new(AtomicU32::new(0));
         let finished = Arc::new(AtomicU64::new(0));
+        let kept_plain_bytes = Arc::clone(&writer.chains.plains.counted);
         let host = crate::bound::counted(&raw, within, &finished);
         let writing = Writing {
             deferred: false,
@@ -2701,6 +2701,7 @@ impl Follower {
         nanocode_platform::spawn_local(serving);
         Ok(TurnLog {
             fenced,
+            kept_plain_bytes,
             letters,
             queued,
             queue_depth_max,
@@ -2977,6 +2978,7 @@ async fn next_job(
 
 pub struct TurnLog {
     fenced: Arc<AtomicBool>,
+    kept_plain_bytes: Arc<AtomicU64>,
     letters: mpsc::UnboundedSender<Job>,
     queued: Arc<AtomicU32>,
     queue_depth_max: Arc<AtomicU32>,
@@ -3193,6 +3195,11 @@ impl TurnLog {
             Box::pin(std::future::ready(()))
         });
         answered(self.served(posted.replied).await);
+    }
+
+    #[must_use]
+    pub fn kept_plain_bytes(&self) -> u64 {
+        self.kept_plain_bytes.load(Ordering::Acquire)
     }
 
     #[must_use]

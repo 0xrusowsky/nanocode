@@ -469,7 +469,7 @@ pub struct Reopen {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fetched {
-    pub kept: usize,
+    pub kept: u64,
     pub fetches: u64,
     pub calls: u64,
     pub decodes: u64,
@@ -490,7 +490,6 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
         host.meter.range_calls.load(Ordering::Relaxed),
     );
     let _ = nanocode_turnlog::sim::linked_decodes();
-    let kept = nanocode_turnlog::sim::kept_plain_bytes();
     let before = host.meter.cost();
     let started = std::time::Instant::now();
     sessions
@@ -510,7 +509,10 @@ async fn session_load(host: &Host, shape: Shape) -> Result<Fetched, String> {
             .map_err(|error| format!("the session does not load: {error}"))?;
         idle.push((log, sessions));
     }
-    let kept = nanocode_turnlog::sim::kept_plain_bytes().saturating_sub(kept);
+    let kept = idle
+        .iter()
+        .map(|(log, _)| nanocode::turnlog::thread_scope_sim::kept_plain_bytes(log))
+        .sum();
     drop(idle);
     Ok(Fetched {
         kept,

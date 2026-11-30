@@ -816,6 +816,10 @@ impl OneLog {
         !self.handed() && !self.superseded()
     }
 
+    pub(crate) fn kept_plain_bytes(&self) -> u64 {
+        self.log.kept_plain_bytes()
+    }
+
     pub(crate) fn owner_tokens(&self) -> Vec<(String, OwnerToken)> {
         self.owners.read(|owners| {
             owners

@@ -207,6 +207,11 @@ pub fn serves(log: &crate::one_log::OneLog) -> bool {
     log.serves()
 }
 
+#[must_use]
+pub fn kept_plain_bytes(log: &crate::one_log::OneLog) -> u64 {
+    log.kept_plain_bytes()
+}
+
 pub(crate) fn claim_landed(sealed: bool) {
     if sealed {
         SEALED_CLAIMS.fetch_add(1, Ordering::SeqCst);
