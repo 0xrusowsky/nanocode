@@ -330,6 +330,11 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
+        None
+    }
+
+    #[doc(hidden)]
     fn load_sequence(
         &self,
         _sequence: nanocode_durability::Sequence,

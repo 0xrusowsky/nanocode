@@ -536,7 +536,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         steer_preempts_model: builder.steer_preempts_model,
         wire_cache: {
             let cache = crate::WireCache::default();
-            if builder.plan_request_bodies {
+            let budgeted = builder
+                .policy
+                .as_deref()
+                .and_then(crate::execution::ClaudeExecutionPolicy::memory_budget)
+                .is_some_and(|budget| budget.is_bounded());
+            if builder.plan_request_bodies || budgeted {
                 cache.plan_bodies(None);
             }
             cache

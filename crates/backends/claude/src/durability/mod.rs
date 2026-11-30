@@ -1599,6 +1599,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         self.session.holds_back_formats()
     }
 
+    fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
+        Some(self.session.memory_budget())
+    }
+
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
             self.session.pool(payload).await.map_err(agent_error)?;
