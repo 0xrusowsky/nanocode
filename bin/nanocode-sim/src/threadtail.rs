@@ -26,6 +26,7 @@ const RETAIN_FINISHED: usize = 16;
 const RETIRED_MAX: usize = 1_000_000;
 const SNAPSHOT_RATIO: usize = 2;
 const SNAPSHOTS_SLACK: u64 = 16;
+const BEYOND_RETAINED: Range<u64> = 1..17;
 
 #[derive(Clone, Copy)]
 struct Shape {
@@ -98,11 +99,11 @@ fn policy(bound: Option<usize>) -> Policy {
     }
 }
 
-async fn open(host: &Arc<MemoryLog>, bound: Option<usize>) -> Result<Opened, StoreError> {
+async fn open(host: &Arc<MemoryLog>, policy: Policy) -> Result<Opened, StoreError> {
     let log = nanocode::turnlog::thread_scope_sim::open(
         Arc::clone(host) as Arc<dyn LogHost>,
         SCOPE,
-        policy(bound),
+        policy,
     )
     .await?;
     let mut store = log.store();
@@ -199,11 +200,11 @@ async fn tail(host: &Arc<MemoryLog>) -> Result<Tail, StoreError> {
     })
 }
 
-async fn resumed(host: &Arc<MemoryLog>, bound: Option<usize>) -> Result<Resumed, StoreError> {
+async fn resumed(host: &Arc<MemoryLog>, policy: Policy) -> Result<Resumed, StoreError> {
     let log = nanocode::turnlog::thread_scope_sim::open(
         Arc::clone(host) as Arc<dyn LogHost>,
         SCOPE,
-        policy(bound),
+        policy,
     )
     .await?;
     let mut store = log.store();
@@ -269,8 +270,12 @@ fn agree(
     bound: usize,
     at: usize,
 ) -> bool {
-    let left = driven(world, "a bounded resume", resumed(sides.0, Some(bound)));
-    let right = driven(world, "an unbounded resume", resumed(sides.1, None));
+    let left = driven(
+        world,
+        "a bounded resume",
+        resumed(sides.0, policy(Some(bound))),
+    );
+    let right = driven(world, "an unbounded resume", resumed(sides.1, policy(None)));
     match (left, right) {
         (Some(Ok(left)), Some(Ok(right))) if left == right => true,
         (Some(Ok(_)), Some(Ok(_))) => {
@@ -293,8 +298,8 @@ fn agree(
     }
 }
 
-fn opened(world: &World, host: &Arc<MemoryLog>, bound: Option<usize>) -> Option<Opened> {
-    match driven(world, "a turn log open", open(host, bound))? {
+fn opened(world: &World, host: &Arc<MemoryLog>, policy: Policy) -> Option<Opened> {
+    match driven(world, "a turn log open", open(host, policy))? {
         Ok(opened) => Some(opened),
         Err(error) => {
             flag(&world.wrong, format!("tail: the log opens: {error}"));
@@ -319,8 +324,8 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     let reopen = rng.range(REOPEN_EVERY.start, REOPEN_EVERY.end);
     let (left, right) = (Arc::new(MemoryLog::new()), Arc::new(MemoryLog::new()));
     let (Some(mut bounded_log), Some(mut unbounded_log)) = (
-        opened(world, &left, Some(bound)),
-        opened(world, &right, None),
+        opened(world, &left, policy(Some(bound))),
+        opened(world, &right, policy(None)),
     ) else {
         return;
     };
@@ -328,8 +333,8 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
     for at in 0..turns {
         if at % reopen == 0 {
             let (Some(reopened), Some(other)) = (
-                opened(world, &left, Some(bound)),
-                opened(world, &right, None),
+                opened(world, &left, policy(Some(bound))),
+                opened(world, &right, policy(None)),
             ) else {
                 return;
             };
@@ -363,4 +368,150 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
             ),
         );
     }
+}
+
+struct Defaults {
+    retain: usize,
+    tail: usize,
+    row: usize,
+}
+
+fn kept(world: &World, opened: &Opened, defaults: &Defaults, at: usize) -> bool {
+    let Some(turns) = driven(
+        world,
+        "a default log's turns",
+        opened.log.read(|fold| fold.turns().len()),
+    ) else {
+        return false;
+    };
+    if turns > defaults.retain {
+        flag(
+            &world.wrong,
+            format!(
+                "defaults: after turn {at} a reopened default log holds {turns} turns, past its retention {}",
+                defaults.retain
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+fn capped(world: &World, host: &Arc<MemoryLog>, defaults: &Defaults, at: usize) -> bool {
+    let Some(loaded) = driven(world, "a default log's rows", host.load(SCOPE)) else {
+        return false;
+    };
+    let widest = match loaded {
+        Ok(stored) => stored.iter().map(|(_, body)| body.len()).max().unwrap_or(0),
+        Err(error) => {
+            flag(&world.wrong, format!("defaults: the log loads: {error}"));
+            return false;
+        }
+    };
+    if widest > defaults.row {
+        flag(
+            &world.wrong,
+            format!(
+                "defaults: after turn {at} a default log stores a {widest} byte row, past its row bound {}",
+                defaults.row
+            ),
+        );
+        return false;
+    }
+    bounded(world, host, defaults.tail, at)
+}
+
+fn same(world: &World, sides: (&Arc<MemoryLog>, &Arc<MemoryLog>), at: usize) -> bool {
+    let left = driven(world, "a default resume", resumed(sides.0, Policy::default()));
+    let right = driven(
+        world,
+        "an unbounded resume",
+        resumed(sides.1, Policy::unbounded()),
+    );
+    match (left, right) {
+        (Some(Ok((state, reached, (retired, kept)))), Some(Ok((other, others, (_, all)))))
+            if state == other && reached == others && retired + kept == all =>
+        {
+            true
+        }
+        (Some(Ok(_)), Some(Ok(_))) => {
+            flag(
+                &world.wrong,
+                format!(
+                    "defaults: after turn {at} the default log resumes another state or loses turns the unbounded one keeps"
+                ),
+            );
+            false
+        }
+        (Some(Err(error)), _) | (_, Some(Err(error))) => {
+            flag(
+                &world.wrong,
+                format!("defaults: after turn {at} a resume fails: {error}"),
+            );
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn defaults(rng: &mut Rng, world: &World) {
+    let defaults = Defaults {
+        retain: Policy::RETAIN_FINISHED,
+        tail: Policy::MAX_TAIL_BYTES,
+        row: Policy::MAX_ROW_BYTES,
+    };
+    let shape = Shape {
+        body: usize::try_from(rng.range(BODY_BYTES.start, BODY_BYTES.end))
+            .expect("a byte count fits"),
+        message: usize::try_from(rng.range(MESSAGE_BYTES.start, MESSAGE_BYTES.end))
+            .expect("a byte count fits"),
+        page: usize::try_from(rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end))
+            .expect("a page size fits"),
+    };
+    let beyond = usize::try_from(rng.range(BEYOND_RETAINED.start, BEYOND_RETAINED.end))
+        .expect("a turn count fits");
+    let turns = defaults.retain + beyond;
+    let reopen = rng.range(REOPEN_EVERY.start, REOPEN_EVERY.end);
+    let (left, right) = (Arc::new(MemoryLog::new()), Arc::new(MemoryLog::new()));
+    let (Some(mut bounded_log), Some(mut unbounded_log)) = (
+        opened(world, &left, Policy::default()),
+        opened(world, &right, Policy::unbounded()),
+    ) else {
+        return;
+    };
+    for at in 0..turns {
+        let step = u64::try_from(at).expect("a turn fits");
+        if step % reopen == 0 {
+            let (Some(reopened), Some(other)) = (
+                opened(world, &left, Policy::default()),
+                opened(world, &right, Policy::unbounded()),
+            ) else {
+                return;
+            };
+            if !kept(world, &reopened, &defaults, at) {
+                return;
+            }
+            (bounded_log, unbounded_log) = (reopened, other);
+        }
+        for (side, log) in [
+            ("default", &mut bounded_log),
+            ("unbounded", &mut unbounded_log),
+        ] {
+            match driven(world, "a turn", turn(log, shape, at)) {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    flag(&world.wrong, format!("defaults: the {side} log: {error}"));
+                    return;
+                }
+                None => return,
+            }
+        }
+        if !capped(world, &left, &defaults, at) || !same(world, (&left, &right), at) {
+            return;
+        }
+    }
+    let Some(reopened) = opened(world, &left, Policy::default()) else {
+        return;
+    };
+    kept(world, &reopened, &defaults, turns);
 }

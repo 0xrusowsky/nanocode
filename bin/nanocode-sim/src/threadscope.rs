@@ -2229,6 +2229,13 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
             flag(&world.wrong, wrong);
         }
     }
+    if world.wrong.read(Option::is_none) {
+        let defaults = self::world(&mut rng, time);
+        crate::threadtail::defaults(&mut rng, &defaults);
+        if let Some(wrong) = defaults.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
     if !twice && world.wrong.read(Option::is_none) {
         let warm = self::world(&mut rng, time);
         crate::threadwarm::run(&mut rng, &warm);

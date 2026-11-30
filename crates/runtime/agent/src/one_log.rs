@@ -83,8 +83,13 @@ pub struct Policy {
     pub wakes_max: Option<usize>,
 }
 
-impl Default for Policy {
-    fn default() -> Self {
+impl Policy {
+    pub const RETAIN_FINISHED: usize = 16;
+    pub const MAX_TAIL_BYTES: usize = 1 << 24;
+    pub const MAX_ROW_BYTES: usize = 1 << 20;
+
+    #[must_use]
+    pub fn unbounded() -> Self {
         Self {
             chain_bytes_max: None,
             effects: Effects::default(),
@@ -97,6 +102,20 @@ impl Default for Policy {
             snapshot_ratio: nanocode_turnlog::SNAPSHOT_RATIO,
             snapshot_rows: None,
             wakes_max: None,
+        }
+    }
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        if thread_scope_sim::mutated(thread_scope_sim::Mutation::DefaultUnbounded) {
+            return Self::unbounded();
+        }
+        Self {
+            max_row_bytes: Some(Self::MAX_ROW_BYTES),
+            max_tail_bytes: Some(Self::MAX_TAIL_BYTES),
+            retain_finished: Some(Self::RETAIN_FINISHED),
+            ..Self::unbounded()
         }
     }
 }

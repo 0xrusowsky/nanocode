@@ -62,10 +62,11 @@ pub enum Mutation {
     FilterFixedSize,
     PagesResident,
     AdoptionLeavesOldWriters,
+    DefaultUnbounded,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -108,6 +109,7 @@ impl Mutation {
         Self::FilterFixedSize,
         Self::PagesResident,
         Self::AdoptionLeavesOldWriters,
+        Self::DefaultUnbounded,
     ];
 
     #[must_use]
@@ -170,6 +172,7 @@ impl Mutation {
             Self::FilterFixedSize => "filter_fixed_size",
             Self::PagesResident => "pages_resident",
             Self::AdoptionLeavesOldWriters => "adoption_leaves_old_writers",
+            Self::DefaultUnbounded => "default_unbounded",
         }
     }
 

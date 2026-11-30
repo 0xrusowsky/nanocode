@@ -624,6 +624,7 @@ default_table='
 1 canary_thread_scope_store_skips_fence canary:16 --scenario thread_scope --mutation store_skips_fence
 1 canary_thread_scope_journal_loads_finished canary:16 --scenario thread_scope --mutation journal_loads_finished
 1 canary_thread_scope_tail_unbounded canary:16 --scenario thread_scope --mutation tail_unbounded
+1 canary_thread_scope_default_unbounded canary:16 --scenario thread_scope --mutation default_unbounded
 1 canary_thread_scope_warm_loads_history canary:16 --scenario thread_scope --mutation warm_loads_history
 1 canary_thread_scope_read_keeps_warm canary:16 --scenario thread_scope --mutation read_keeps_warm
 1 canary_thread_scope_reads_per_job canary:16 --scenario thread_scope --mutation reads_per_job
