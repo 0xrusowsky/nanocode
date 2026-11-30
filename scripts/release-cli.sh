@@ -78,8 +78,8 @@ cli() {
 cua_app() {
   driver=$1
   zip=$2
+  team="${NANOCODE_APPLE_TEAM_ID:?release-cli.sh: set NANOCODE_APPLE_TEAM_ID to the Apple team that signs the computer use app}"
   "$driver" requirement > /dev/null
-  team="$(tr -d '[:space:]' < crates/integrations/computer/team-id)"
   identity="$(security find-identity -v -p codesigning | awk -v team="($team)\"" 'index($0, "\"Developer ID Application: ") && index($0, team) { print $2 }')"
   if [ "$(printf '%s\n' "$identity" | grep -c .)" != 1 ]; then
     echo "release-cli.sh: the keychain needs exactly one Developer ID Application identity for team $team to sign the computer use app" >&2
@@ -129,7 +129,7 @@ lane() {
       cp "$work/nanocode" "$dest/nanocode-$triple"
       hash="$(digest "$python")"
       cp "$python" "$dest/nanocode-python-$hash"
-      ckey="$(key nanocode-cua-driver "$triple")"
+      ckey="$(key nanocode-cua-driver "$triple" "team ${NANOCODE_APPLE_TEAM_ID:-}")"
       if ! restore "$ckey" "$dest/nanocode-cua-driver-$triple"; then
         built="$(scripts/build-cli.sh nanocode-cua-driver nanocode-cua-driver "$triple")"
         cp "$built" "$dest/nanocode-cua-driver-$triple"

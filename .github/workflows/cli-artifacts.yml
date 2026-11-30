@@ -123,6 +123,7 @@ jobs:
       - name: Set up Apple signing
         if: runner.os == 'macOS'
         env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
           NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
@@ -130,7 +131,7 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
         run: |
           set -euo pipefail
-          for name in DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
+          for name in TEAM_ID DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
             [ -n "${!name}" ] || { echo "the APPLE_$name secret is required to sign the computer use app" >&2; exit 1; }
           done
           keychain="$RUNNER_TEMP/nanocode-signing.keychain-db"
@@ -146,6 +147,7 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
           {
+            echo "NANOCODE_APPLE_TEAM_ID=$TEAM_ID"
             echo "NANOCODE_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
             echo "NANOCODE_NOTARY_KEY_ID=$NOTARY_KEY_ID"
             echo "NANOCODE_NOTARY_ISSUER=$NOTARY_ISSUER"

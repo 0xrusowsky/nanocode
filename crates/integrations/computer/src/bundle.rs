@@ -75,11 +75,11 @@ pub enum Signature {
 }
 
 fn team() -> Option<&'static str> {
-    Some(include_str!("../team-id").trim()).filter(|team| !team.is_empty())
+    option_env!("NANOCODE_APPLE_TEAM_ID").filter(|team| !team.is_empty())
 }
 
 pub fn requirement() -> Result<String, String> {
-    let team = team().ok_or("crates/integrations/computer/team-id names no Apple team, so no build can carry a release signature for the computer use app")?;
+    let team = team().ok_or("this nanocode was built without NANOCODE_APPLE_TEAM_ID, so it accepts no release signature for the computer use app")?;
     Ok(format!(
         "anchor apple generic and identifier \"{IDENTIFIER}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team}\""
     ))
