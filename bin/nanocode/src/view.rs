@@ -4,7 +4,7 @@ use nanocode::subagents::AgentId;
 use nanocode_observability::TUI_TARGET;
 use nanocode_tui::{
     keybindings,
-    spinner::{self, SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
+    spinner::{self, LABEL_TICK, SPINNER_SLOT, elapsed_label, elapsed_label_deadline},
     terminal::Canvas,
     theme::Theme,
     transcript::Transcript,
@@ -678,6 +678,50 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
         );
     }
     match &app.turn {
+        TurnState::Running { .. } | TurnState::Starting(_) | TurnState::External(_)
+            if let Some(retry) = app.mapper.retry() =>
+        {
+            let wait = retry.at.saturating_duration_since(now);
+            let when = if wait.is_zero() {
+                "retrying now".to_owned()
+            } else {
+                let whole = Duration::from_secs(wait.as_secs());
+                let shown = if whole == wait {
+                    whole
+                } else {
+                    whole + LABEL_TICK
+                };
+                animation.until(Some(now + wait - (shown - LABEL_TICK)));
+                format!("retrying in {}", elapsed_label(shown))
+            };
+            let attempt = match retry.attempts {
+                Some(attempts) => format!("attempt {} of {attempts}", retry.attempt),
+                None => format!("attempt {}", retry.attempt),
+            };
+            let reason = match retry.reason.chars().next() {
+                Some(first) => format!(
+                    "{}{}",
+                    first.to_uppercase(),
+                    &retry.reason[first.len_utf8()..]
+                ),
+                None => "Request failed".to_owned(),
+            };
+            spinning(
+                Style::default().fg(theme.thinking_high()),
+                [
+                    Span::styled(
+                        reason,
+                        Style::default()
+                            .fg(theme.text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" ({when} · {attempt} · esc esc to interrupt)"),
+                        Style::default().fg(theme.muted()),
+                    ),
+                ],
+            )
+        }
         TurnState::Running { since, .. }
         | TurnState::Starting(since)
         | TurnState::External(since) => {
