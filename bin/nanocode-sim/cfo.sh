@@ -518,6 +518,7 @@ default_table='
 1 formats_twice pass --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_state_format_unreleased_default canary:8 --scenario formats --mutation state_format_unreleased_default
+1 canary_formats_row_tail_unreleased_default canary:8 --scenario formats --mutation row_tail_unreleased_default
 1 canary_formats_default_read_only_format canary:8 --scenario formats --mutation default_read_only_format
 1 canary_formats_opt_in_ignored canary:8 --scenario formats --mutation opt_in_ignored
 1 canary_formats_unwritten_layout_accepted canary:8 --scenario formats --mutation unwritten_layout_accepted

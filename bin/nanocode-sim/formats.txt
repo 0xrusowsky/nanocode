@@ -24,6 +24,8 @@ durability_state 8 read build-de300ce
 durability_state 9 read build-a0221eb
 durability_state 10 read build-b9cf33f deployed 2026-11-28
 durability_state 11 read build-4de86a6
+row_tail 1 read build-b9cf33f deployed 2026-11-28
+row_tail 2 unreleased
 session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
 jsonl_archive 2 read build-d5b21f1 deployed 2026-11-28
 antigravity_state antigravity.v1 read build-3274348 deployed 2026-11-28
@@ -37,6 +39,7 @@ default paged_blobs unwritten
 default response_parts unwritten
 default model_out_refs unwritten
 default durability_state 10
+default row_tail 1
 default session_checkpoint nanocode-session-checkpoint/1
 default jsonl_archive 2
 default antigravity_state antigravity.v1

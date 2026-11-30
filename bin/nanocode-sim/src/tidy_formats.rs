@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use nanocode_digest::blake3;
-use nanocode_durability_core::{EncodedPayload, JournalState, Transition};
+use nanocode_durability_core::{EncodedPayload, JournalState, Tail, Transition};
 use nanocode_turnlog::{Format, Formats, Layout, Release};
 
 pub const FORMATS: &str = "bin/nanocode-sim/formats.txt";
@@ -14,6 +14,7 @@ const COMMAND: &str = "nanocode-sim --formats-corpus";
 const DEFAULT: &str = "default";
 const ROW_FORMAT: &str = "row_format";
 const DURABILITY_STATE: &str = "durability_state";
+const ROW_TAIL: &str = "row_tail";
 const WRITTEN: &str = "written";
 const UNWRITTEN: &str = "unwritten";
 const PROBE: &str = "probe";
@@ -177,6 +178,9 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
     for (format, release) in JournalState::state_formats() {
         text.push_str(&format!("{DURABILITY_STATE} {format} {}\n", state(release)));
     }
+    for (format, release) in Tail::releases() {
+        text.push_str(&format!("{ROW_TAIL} {format} {}\n", state(release)));
+    }
     for format in &DECLARED {
         for (value, release) in format.released {
             text.push_str(&format!(
@@ -204,6 +208,10 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
     }
     let state = durability_default().map_err(invalid)?;
     text.push_str(&format!("{DEFAULT} {DURABILITY_STATE} {state}\n"));
+    text.push_str(&format!(
+        "{DEFAULT} {ROW_TAIL} {}\n",
+        Tail::writable().format()
+    ));
     for format in &DECLARED {
         text.push_str(&format!(
             "{DEFAULT} {} {}\n",
