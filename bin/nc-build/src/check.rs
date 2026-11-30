@@ -719,7 +719,7 @@ fn memory_combos() -> Vec<String> {
         .filter(|line| {
             line.split_whitespace()
                 .next()
-                .is_some_and(|combo| !combo.ends_with("=report"))
+                .is_some_and(|combo| !combo.ends_with("=report") && !combo.ends_with("=measure"))
         })
         .map(str::to_owned)
         .collect()

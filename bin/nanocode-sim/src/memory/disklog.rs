@@ -4,6 +4,10 @@ use std::{
     ops::Range,
     os::unix::fs::FileExt,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nanocode::turnlog::{Compaction, Extension, LogHost, tagged_row};
@@ -42,6 +46,7 @@ struct Files {
 pub(crate) struct DiskLog {
     root: PathBuf,
     row_bytes_max: u64,
+    largest: Arc<AtomicU64>,
     tails: Atom<BTreeMap<String, Tail>>,
 }
 
@@ -163,12 +168,17 @@ impl Files {
 }
 
 impl DiskLog {
-    pub(crate) fn new(root: PathBuf, row_bytes_max: u64) -> Result<Self, String> {
+    pub(crate) fn new(
+        root: PathBuf,
+        row_bytes_max: u64,
+        largest: Arc<AtomicU64>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(&root).map_err(|error| format!("disk log dir: {error}"))?;
         assert!(row_bytes_max > 0, "a row holds bytes");
         Ok(Self {
             root,
             row_bytes_max,
+            largest,
             tails: Atom::new(BTreeMap::new()),
         })
     }
@@ -225,6 +235,7 @@ impl DiskLog {
             }
         }
         for (seq, body) in rows.iter().chain(compaction.archived) {
+            self.largest.fetch_max(body.len() as u64, Ordering::AcqRel);
             files.write(&mut tail, *seq, body)?;
         }
         let mut removed_snapshot = false;
@@ -266,6 +277,7 @@ impl DiskLog {
         body.push_str(extension.tail);
         files.clear(extension.row..extension.row + 1)?;
         let moved_snapshot = tail.snapshot == Some(extension.row);
+        self.largest.fetch_max(body.len() as u64, Ordering::AcqRel);
         files.write(&mut tail, extension.seq, &body)?;
         if moved_snapshot {
             tail.snapshot = files.latest_snapshot(tail.end)?;
