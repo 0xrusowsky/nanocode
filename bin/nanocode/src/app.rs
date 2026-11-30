@@ -2271,18 +2271,35 @@ impl App {
             KeyCode::Char('l') if control => drop(terminal.clear()),
             KeyCode::Char('v') if control => self.paste_image(),
             KeyCode::F(1) => self.overlay = Some(Overlay::Help(0)),
-            KeyCode::PageUp => {
+            KeyCode::PageUp if !self.composer.overflows() => {
                 let transcript = self.active_transcript();
                 transcript.scroll_up(transcript.page());
             }
-            KeyCode::PageDown => {
+            KeyCode::PageDown if !self.composer.overflows() => {
                 let transcript = self.active_transcript();
                 transcript.scroll_down(transcript.page());
             }
-            KeyCode::Home if control => self.active_transcript().scroll_to_top(),
-            KeyCode::End if control => self.active_transcript().scroll_to_bottom(),
+            KeyCode::Home if control && self.composer.is_empty() => {
+                self.active_transcript().scroll_to_top();
+            }
+            KeyCode::End if control && self.composer.is_empty() => {
+                self.active_transcript().scroll_to_bottom();
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if let Some(text) = self.composer.selection() {
+                    self.pending_copy =
+                        Some((text.to_owned(), "copied the selection to the clipboard"));
+                }
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if let Some(text) = self.composer.cut() {
+                    self.pending_copy = Some((text, "cut the selection to the clipboard"));
+                    self.command_choice = None;
+                    self.update_finder();
+                }
+            }
             KeyCode::F(2) => self.cycle_focus(),
-            KeyCode::Up if alt => self.recall_queued(),
+            KeyCode::Up if alt && self.composer.is_empty() => self.recall_queued(),
             KeyCode::Char('u') if alt => self.recall_queued(),
             KeyCode::Tab
                 if self.composer.is_empty()
