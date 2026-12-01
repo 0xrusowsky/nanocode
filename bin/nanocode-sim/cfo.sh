@@ -629,6 +629,7 @@ default_table='
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2
 1 retention_seed_3 pass --scenario retention --seed 3
+1 retention_seed_23 pass --scenario retention --seed 23
 1 retention_seed_27 pass --scenario retention --seed 27
 1 retention_seed_59 pass --scenario retention --seed 59
 1 canary_retention_compaction_skips_drop canary:4 --scenario retention --mutation compaction_skips_drop

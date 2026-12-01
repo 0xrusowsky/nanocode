@@ -357,6 +357,14 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
             && records.iter().all(|record| {
                 matches!(record, Record::Stored { key, .. } if key.starts_with(RETIRED_PAGE_PREFIX))
                     || matches!(record, Record::Host { key, .. } if key == RETIRED_RUN_KEY)
+                    || matches!(
+                        record,
+                        Record::Owner { .. }
+                            | Record::Index { .. }
+                            | Record::Groups { .. }
+                            | Record::Interior { .. }
+                            | Record::Leaf { .. }
+                    )
             })
         {
             paged += 1;
