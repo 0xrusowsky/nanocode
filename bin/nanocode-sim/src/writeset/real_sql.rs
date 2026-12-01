@@ -2,7 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use nanocode_durability_core::{Sql, SqlRow, SqlStatement, StoreError, StoreFuture};
+use nanocode_durability_core::{
+    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
+    StoreFuture,
+};
 use nanocode_gatelog::{self as gatelog, GateStore};
 use nanocode_sync::{Slot, block_on};
 
@@ -48,11 +51,14 @@ impl Mutation {
 const SESSION: &str = "write_set";
 const FAULT_ODDS: u64 = 4;
 const PROBE_ODDS: u64 = 3;
+const BINARY_ODDS: u64 = 2;
 const FAULTS: [Fault; 3] = [
     Fault::Uncertain(Side::Before),
     Fault::Uncertain(Side::After),
     Fault::Duplicate,
 ];
+const HEX_PREFIX: &str = "\\x";
+const HEX_ELEMENT: &str = "\"\\\\x";
 
 #[derive(Default)]
 struct Calls {
@@ -71,6 +77,20 @@ struct SimPg {
     calls: Calls,
 }
 
+struct BinaryPg(Arc<SimPg>);
+
+#[derive(Clone, Copy)]
+enum Params<'p> {
+    Text(&'p [&'p str]),
+    Typed(&'p [SqlParam<'p>]),
+}
+
+enum Cell {
+    Int(u64),
+    Bytes(Vec<u8>),
+    Null,
+}
+
 fn unhex(text: &str) -> Vec<u8> {
     text.as_bytes()
         .as_chunks::<2>()
@@ -87,22 +107,80 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn param(statement: &SqlStatement<'_>, at: usize) -> u64 {
-    let value: i64 = statement.params[at]
-        .parse()
-        .expect("SqlGates sends integers");
-    u64::from_ne_bytes(value.to_ne_bytes())
+impl Params<'_> {
+    fn int(self, at: usize) -> u64 {
+        let value = match self {
+            Self::Text(params) => params[at].parse().expect("SqlGates sends integers"),
+            Self::Typed(params) => match params[at] {
+                SqlParam::Int(value) => value,
+                other => panic!("SqlGates sent {other:?} for an integer"),
+            },
+        };
+        u64::from_ne_bytes(value.to_ne_bytes())
+    }
+
+    fn bytes(self, at: usize) -> Vec<u8> {
+        match self {
+            Self::Text(params) => unhex(
+                params[at]
+                    .strip_prefix(HEX_PREFIX)
+                    .expect("SqlGates sends bytea as hex"),
+            ),
+            Self::Typed(params) => match params[at] {
+                SqlParam::Bytes(bytes) => bytes.to_vec(),
+                other => panic!("SqlGates sent {other:?} for a bytea"),
+            },
+        }
+    }
+
+    fn bytes_array(self, at: usize) -> Vec<Vec<u8>> {
+        match self {
+            Self::Text(params) => params[at]
+                .strip_prefix('{')
+                .and_then(|text| text.strip_suffix('}'))
+                .expect("SqlGates sends a bytea array")
+                .split(',')
+                .filter(|element| !element.is_empty())
+                .map(|element| {
+                    unhex(
+                        element
+                            .strip_prefix(HEX_ELEMENT)
+                            .and_then(|element| element.strip_suffix('"'))
+                            .expect("SqlGates sends quoted hex elements"),
+                    )
+                })
+                .collect(),
+            Self::Typed(params) => match params[at] {
+                SqlParam::BytesArray(values) => values.iter().map(|value| value.to_vec()).collect(),
+                other => panic!("SqlGates sent {other:?} for a bytea array"),
+            },
+        }
+    }
 }
 
-fn signed(value: u64) -> String {
-    i64::from_ne_bytes(value.to_ne_bytes()).to_string()
+impl Cell {
+    fn text(&self) -> Option<String> {
+        match self {
+            Self::Int(value) => Some(i64::from_ne_bytes(value.to_ne_bytes()).to_string()),
+            Self::Bytes(bytes) => Some(format!("{HEX_PREFIX}{}", hex(bytes))),
+            Self::Null => None,
+        }
+    }
+
+    fn binary(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Int(value) => Some(value.to_be_bytes().to_vec()),
+            Self::Bytes(bytes) => Some(bytes.clone()),
+            Self::Null => None,
+        }
+    }
 }
 
-fn head_row(head: Head) -> Vec<Option<String>> {
+fn head_row(head: Head) -> Vec<Cell> {
     vec![
-        Some(head.epoch.to_string()),
-        Some(head.last.to_string()),
-        Some(head.root.to_string()),
+        Cell::Int(head.epoch),
+        Cell::Int(head.last),
+        Cell::Int(head.root),
     ]
 }
 
@@ -112,15 +190,49 @@ impl SimPg {
         StoreError::Backend("the sim Postgres crashed".to_owned())
     }
 
-    fn answer(
-        &self,
-        operation: &str,
-        statements: &[SqlStatement<'_>],
-    ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    fn count(&self, operation: &str, statements: usize) {
+        if operation == "mws_gate" {
+            self.calls.gates.fetch_add(1, Ordering::SeqCst);
+            self.calls
+                .gate_statements
+                .fetch_add(statements as u64, Ordering::SeqCst);
+        } else {
+            self.calls.other.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn format(&self, statements: &[SqlStatement<'_>]) -> Vec<Vec<SqlRow>> {
+        statements
+            .iter()
+            .map(|statement| {
+                if statement
+                    .sql
+                    .starts_with("SELECT CAST(version AS TEXT) FROM nanocode_formats")
+                {
+                    let version = self.calls.version.load(Ordering::SeqCst);
+                    if version == 0 {
+                        Vec::new()
+                    } else {
+                        vec![vec![Some(version.to_string())]]
+                    }
+                } else {
+                    if statement.sql.starts_with("INSERT INTO nanocode_formats") {
+                        self.calls.version.store(
+                            statement.params[1].parse().expect("a version"),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
+    fn answer(&self, operation: &str, params: Params<'_>) -> Result<Vec<Vec<Cell>>, StoreError> {
         let mut store = self.store.take().ok_or_else(|| {
             StoreError::Backend("no store is lent to the sim Postgres".to_owned())
         })?;
-        let answer = self.on(&mut store, operation, statements);
+        let answer = self.on(&mut store, operation, params);
         self.store.put(store);
         answer
     }
@@ -129,50 +241,18 @@ impl SimPg {
         &self,
         store: &mut PgStore,
         operation: &str,
-        statements: &[SqlStatement<'_>],
-    ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-        if operation == "mws_gate" {
-            self.calls.gates.fetch_add(1, Ordering::SeqCst);
-            self.calls
-                .gate_statements
-                .fetch_add(statements.len() as u64, Ordering::SeqCst);
-        } else {
-            self.calls.other.fetch_add(1, Ordering::SeqCst);
-        }
+        params: Params<'_>,
+    ) -> Result<Vec<Vec<Cell>>, StoreError> {
         match operation {
-            "format" => Ok(statements
-                .iter()
-                .map(|statement| {
-                    if statement
-                        .sql
-                        .starts_with("SELECT CAST(version AS TEXT) FROM nanocode_formats")
-                    {
-                        let version = self.calls.version.load(Ordering::SeqCst);
-                        if version == 0 {
-                            Vec::new()
-                        } else {
-                            vec![vec![Some(version.to_string())]]
-                        }
-                    } else {
-                        if statement.sql.starts_with("INSERT INTO nanocode_formats") {
-                            self.calls.version.store(
-                                statement.params[1].parse().expect("a version"),
-                                Ordering::SeqCst,
-                            );
-                        }
-                        Vec::new()
-                    }
-                })
-                .collect()),
-            "mws_days" => Ok(vec![vec![vec![Some("1".to_owned())]]]),
+            "mws_days" => Ok(vec![vec![Cell::Int(1)]]),
             "mws_claim" => match store.claim() {
-                Ok(head) => Ok(vec![vec![head_row(head)]]),
+                Ok(head) => Ok(vec![head_row(head)]),
                 Err(Crashed) => Err(self.crashed()),
             },
             "mws_tip" => {
                 let head = store.head().map_err(|Crashed| self.crashed())?;
                 let Some(head) = head else {
-                    return Ok(vec![Vec::new()]);
+                    return Ok(Vec::new());
                 };
                 let mut last = None;
                 let mut fork = store.fork();
@@ -182,43 +262,34 @@ impl SimPg {
                     }
                 });
                 let mut row = head_row(head);
-                row.push(Some(signed(last.unwrap_or_default())));
-                Ok(vec![vec![row]])
+                row.push(Cell::Int(last.unwrap_or_default()));
+                Ok(vec![row])
             }
             "mws_gate" => {
-                let statement = &statements[0];
-                let epoch = param(statement, 1);
-                let seq = param(statement, 2);
-                let root = statement.params[4] == "1";
-                let body = unhex(statement.params[5]);
-                let hashes: Vec<&str> = statement.params[6]
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let bodies: Vec<&str> = statement.params[7]
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let chunks: Vec<Chunk> = hashes
-                    .iter()
-                    .zip(&bodies)
+                let epoch = params.int(1);
+                let seq = params.int(2);
+                let root = params.int(4) == 1;
+                let body = params.bytes(5);
+                let chunks: Vec<Chunk> = params
+                    .bytes_array(6)
+                    .into_iter()
+                    .zip(params.bytes_array(7))
                     .map(|(hash, body)| Chunk {
-                        hash: unhex(hash).try_into().expect("a chunk hash"),
-                        body: unhex(body),
+                        hash: hash.try_into().expect("a chunk hash"),
+                        body,
                     })
                     .collect();
                 let written = store.meter().written;
                 match store.append(epoch, seq, root, &body, &chunks) {
-                    Ok(Appended::Durable) => Ok(vec![vec![vec![
-                        Some("1".to_owned()),
-                        Some(chunks.len().to_string()),
-                    ]]]),
+                    Ok(Appended::Durable) => {
+                        Ok(vec![vec![Cell::Int(1), Cell::Int(chunks.len() as u64)]])
+                    }
                     Ok(Appended::Fenced) => {
                         self.calls.fenced.fetch_add(1, Ordering::SeqCst);
                         if store.meter().written != written {
                             self.calls.fenced_wrote.fetch_add(1, Ordering::SeqCst);
                         }
-                        Ok(vec![vec![vec![Some("0".to_owned()), Some("0".to_owned())]]])
+                        Ok(vec![vec![Cell::Int(0), Cell::Int(0)]])
                     }
                     Ok(Appended::Uncertain) => Err(StoreError::Backend(
                         "the connection closed after the gate was sent".to_owned(),
@@ -229,26 +300,26 @@ impl SimPg {
             "mws_live" => {
                 let mut gates = Vec::new();
                 let head = store
-                    .live(&mut |seq, bytes| gates.push((seq, hex(bytes))))
+                    .live(&mut |seq, bytes| gates.push((seq, bytes.to_vec())))
                     .map_err(|Crashed| self.crashed())?;
                 if head.epoch == 0 {
-                    return Ok(vec![Vec::new()]);
+                    return Ok(Vec::new());
                 }
-                let mut rows: Vec<SqlRow> = gates
+                let mut rows: Vec<Vec<Cell>> = gates
                     .into_iter()
                     .map(|(seq, body)| {
                         let mut row = head_row(head);
-                        row.push(Some(seq.to_string()));
-                        row.push(Some(body));
+                        row.push(Cell::Int(seq));
+                        row.push(Cell::Bytes(body));
                         row
                     })
                     .collect();
                 if rows.is_empty() {
                     let mut row = head_row(head);
-                    row.extend([None, None]);
+                    row.extend([Cell::Null, Cell::Null]);
                     rows.push(row);
                 }
-                Ok(vec![rows])
+                Ok(rows)
             }
             other => Err(StoreError::Backend(format!(
                 "the sim Postgres has no {other} statement"
@@ -257,13 +328,30 @@ impl SimPg {
     }
 }
 
+fn first<'s, T>(statements: &'s [T]) -> Result<&'s T, StoreError> {
+    statements
+        .first()
+        .ok_or_else(|| StoreError::Backend("SqlGates sent no statement".to_owned()))
+}
+
 impl Sql for SimPg {
     fn transaction<'a>(
         &'a self,
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        Box::pin(async move { self.answer(operation, statements) })
+        Box::pin(async move {
+            self.count(operation, statements.len());
+            if operation == "format" {
+                return Ok(self.format(statements));
+            }
+            let rows = self.answer(operation, Params::Text(&first(statements)?.params))?;
+            Ok(vec![
+                rows.iter()
+                    .map(|row| row.iter().map(Cell::text).collect())
+                    .collect(),
+            ])
+        })
     }
 
     fn call_bound(&self) -> Option<Duration> {
@@ -275,10 +363,55 @@ impl Sql for SimPg {
     }
 }
 
+impl Sql for BinaryPg {
+    fn transaction<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        self.0.transaction(operation, statements)
+    }
+
+    fn call_bound(&self) -> Option<Duration> {
+        None
+    }
+
+    fn dialect(&self) -> nanocode_durability_core::SqlDialect {
+        nanocode_durability_core::SqlDialect::Postgres
+    }
+
+    fn binary_rows(&self) -> bool {
+        true
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _access: SqlAccess,
+        _settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.0.count(operation, statements.len());
+            let rows = self
+                .0
+                .answer(operation, Params::Typed(&first(statements)?.params))?;
+            for row in rows {
+                let cells: Vec<Option<Vec<u8>>> = row.iter().map(Cell::binary).collect();
+                let columns: Vec<Option<&[u8]>> = cells.iter().map(Option::as_deref).collect();
+                sink.row(0, &columns)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 struct RealSql {
     store: Option<PgStore>,
     host: Arc<SimPg>,
-    gates: gatelog::SqlGates<SimPg>,
+    gates: gatelog::SqlGates<dyn Sql>,
+    binary: bool,
     session: gatelog::Session,
     rng: Rng,
     appends: u64,
@@ -293,13 +426,20 @@ impl RealSql {
         let host = Arc::new(SimPg::default());
         host.store
             .put(PgStore::new(Disk::new(seed, mutation), mutation));
-        let gates = block_on(gatelog::SqlGates::open(Arc::clone(&host), 0))
+        let binary = Rng::derive(seed, "write_set_sql_rows").below(BINARY_ODDS) == 0;
+        let sql: Arc<dyn Sql> = if binary {
+            Arc::new(BinaryPg(Arc::clone(&host)))
+        } else {
+            Arc::clone(&host) as Arc<dyn Sql>
+        };
+        let gates = block_on(gatelog::SqlGates::open(sql, 0))
             .expect("the sim Postgres takes the gate log schema");
         let store = host.store.take();
         Self {
             store,
             host,
             gates,
+            binary,
             session: gatelog::Session::new(SESSION),
             rng: Rng::derive(seed, "write_set_sql"),
             appends: 0,
@@ -318,7 +458,7 @@ impl RealSql {
 
     fn lend<T>(
         &mut self,
-        call: impl AsyncFnOnce(&gatelog::SqlGates<SimPg>, &gatelog::Session) -> T,
+        call: impl AsyncFnOnce(&gatelog::SqlGates<dyn Sql>, &gatelog::Session) -> T,
     ) -> Result<T, Crashed> {
         let store = self
             .store
@@ -565,6 +705,7 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     run.count("sql_gates", store.appends);
     run.count("sql_probes", store.probes);
     run.count("sql_uncertain", store.resolved);
+    run.count("sql_binary", u64::from(store.binary));
     run.count(
         "sql_other_statements",
         store.host.calls.other.load(Ordering::SeqCst),

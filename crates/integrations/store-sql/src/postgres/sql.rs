@@ -433,6 +433,10 @@ impl Sql for PgSql {
         self.reads.connections()
     }
 
+    fn binary_rows(&self) -> bool {
+        true
+    }
+
     fn stream<'a>(
         &'a self,
         access: SqlAccess,

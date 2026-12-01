@@ -172,6 +172,10 @@ pub trait Sql: MaybeSend + MaybeSync {
         1
     }
 
+    fn binary_rows(&self) -> bool {
+        false
+    }
+
     fn stream<'a>(
         &'a self,
         access: SqlAccess,

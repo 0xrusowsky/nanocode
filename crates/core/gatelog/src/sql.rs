@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    Migration, Settle, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement, StoreError, StoreFuture,
-    migrate_format,
+    Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
+    StoreFuture, migrate_format,
 };
 
 use crate::formats::FAMILY;
@@ -29,46 +30,31 @@ const MIGRATIONS: [Migration; 1] = [Migration {
     adopt: None,
 }];
 
-const DAYS: &str = "SELECT CAST(mws_days(CAST(floor(extract(epoch FROM statement_timestamp()) / 86400) AS integer), CAST($1::text AS integer)) AS TEXT)";
+const DAYS: &str = "SELECT CAST(mws_days(CAST(floor(extract(epoch FROM statement_timestamp()) / 86400) AS integer), CAST($1::bigint AS integer)) AS bigint)";
 
-const CLAIM: &str = "INSERT INTO mws_head (session, epoch, last, root, root_day, checksum, id) VALUES (CAST($1::text AS BIGINT), 1, 0, 0, CAST(floor(extract(epoch FROM statement_timestamp()) / 86400) AS integer), 0, $2::text) ON CONFLICT (session) DO UPDATE SET epoch = mws_head.epoch + 1 WHERE mws_head.id = excluded.id RETURNING CAST(epoch AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT)";
+const CLAIM: &str = "INSERT INTO mws_head (session, epoch, last, root, root_day, checksum, id) VALUES ($1::bigint, 1, 0, 0, CAST(floor(extract(epoch FROM statement_timestamp()) / 86400) AS integer), 0, $2::text) ON CONFLICT (session) DO UPDATE SET epoch = mws_head.epoch + 1 WHERE mws_head.id = excluded.id RETURNING epoch, last, root";
 
-const TIP: &str = "SELECT CAST(epoch AS TEXT), CAST(last AS TEXT), CAST(root AS TEXT), CAST(checksum AS TEXT) FROM mws_head WHERE session = CAST($1::text AS BIGINT)";
+const TIP: &str = "SELECT epoch, last, root, checksum FROM mws_head WHERE session = $1::bigint";
 
-const GATE: &str = "WITH d AS (SELECT CAST(floor(extract(epoch FROM statement_timestamp()) / 86400) AS integer) AS day), h AS (UPDATE mws_head SET last = CAST($3::text AS BIGINT), checksum = CAST($4::text AS BIGINT), root = CASE WHEN $5::text = '1' THEN CAST($3::text AS BIGINT) ELSE mws_head.root END, root_day = CASE WHEN $5::text = '1' THEN d.day ELSE mws_head.root_day END FROM d WHERE mws_head.session = CAST($1::text AS BIGINT) AND mws_head.epoch = CAST($2::text AS BIGINT) AND mws_head.last = CAST($3::text AS BIGINT) - 1 RETURNING mws_head.session, d.day), g AS (INSERT INTO mws_gate (session, seq, day, body) SELECT h.session, CAST($3::text AS BIGINT), h.day, decode($6::text, 'hex') FROM h RETURNING 1), c AS (INSERT INTO mws_chunk (session, seq, ord, day, hash, body) SELECT h.session, CAST($3::text AS BIGINT), CAST(u.ord AS integer) - 1, h.day, decode(u.hash, 'hex'), decode(u.body, 'hex') FROM h, unnest(string_to_array($7::text, ','), string_to_array($8::text, ',')) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1) SELECT CAST((SELECT count(*) FROM g) AS TEXT), CAST((SELECT count(*) FROM c) AS TEXT)";
+const GATE: &str = "WITH d AS (SELECT CAST(floor(extract(epoch FROM statement_timestamp()) / 86400) AS integer) AS day), h AS (UPDATE mws_head SET last = $3::bigint, checksum = $4::bigint, root = CASE WHEN $5::bigint = 1 THEN $3::bigint ELSE mws_head.root END, root_day = CASE WHEN $5::bigint = 1 THEN d.day ELSE mws_head.root_day END FROM d WHERE mws_head.session = $1::bigint AND mws_head.epoch = $2::bigint AND mws_head.last = $3::bigint - 1 RETURNING mws_head.session, d.day), g AS (INSERT INTO mws_gate (session, seq, day, body) SELECT h.session, $3::bigint, h.day, $6::bytea FROM h RETURNING 1), c AS (INSERT INTO mws_chunk (session, seq, ord, day, hash, body) SELECT h.session, $3::bigint, CAST(u.ord AS integer) - 1, h.day, u.hash, u.body FROM h, unnest($7::bytea[], $8::bytea[]) WITH ORDINALITY AS u(hash, body, ord) RETURNING 1) SELECT (SELECT count(*) FROM g), (SELECT count(*) FROM c)";
 
-const LIVE: &str = "SELECT CAST(h.epoch AS TEXT), CAST(h.last AS TEXT), CAST(h.root AS TEXT), CAST(g.seq AS TEXT), encode(g.body, 'hex') FROM mws_head h LEFT JOIN LATERAL (SELECT mws_gate.seq, mws_gate.body FROM mws_gate WHERE mws_gate.session = h.session AND mws_gate.seq >= greatest(h.root, 1) AND mws_gate.seq <= h.last AND mws_gate.day >= h.root_day ORDER BY mws_gate.seq) g ON true WHERE h.session = CAST($1::text AS BIGINT)";
+const LIVE: &str = "SELECT h.epoch, h.last, h.root, g.seq, g.body FROM mws_head h LEFT JOIN LATERAL (SELECT mws_gate.seq, mws_gate.body FROM mws_gate WHERE mws_gate.session = h.session AND mws_gate.seq >= greatest(h.root, 1) AND mws_gate.seq <= h.last AND mws_gate.day >= h.root_day ORDER BY mws_gate.seq) g ON true WHERE h.session = $1::bigint";
 
-const CHUNKS: &str = "SELECT CAST(k.at AS TEXT), encode(c.hash, 'hex'), encode(c.body, 'hex') FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) WITH ORDINALITY AS k(seq, ord, at) JOIN mws_chunk c ON c.session = CAST($1::text AS BIGINT) AND c.seq = k.seq AND c.ord = k.ord AND c.day >= (SELECT root_day FROM mws_head WHERE session = CAST($1::text AS BIGINT)) ORDER BY k.at";
+const CHUNKS: &str = "SELECT k.at, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) WITH ORDINALITY AS k(seq, ord, at) JOIN mws_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND c.ord = k.ord AND c.day >= (SELECT root_day FROM mws_head WHERE session = $1::bigint) ORDER BY k.at";
 
-const TEMPLATE: &str =
-    "SELECT encode(body, 'hex') FROM mws_template WHERE digest = decode($1::text, 'hex')";
+const TEMPLATE: &str = "SELECT body FROM mws_template WHERE digest = $1::bytea";
 
-const PUT_TEMPLATE: &str = "INSERT INTO mws_template (digest, body) VALUES (decode($1::text, 'hex'), decode($2::text, 'hex')) ON CONFLICT (digest) DO NOTHING";
+const PUT_TEMPLATE: &str = "INSERT INTO mws_template (digest, body) VALUES ($1::bytea, $2::bytea) ON CONFLICT (digest) DO NOTHING";
 
 const REBASE: &str =
-    "SELECT id FROM mws_head WHERE root_day < CAST($1::text AS integer) ORDER BY session";
+    "SELECT id FROM mws_head WHERE root_day < CAST($1::bigint AS integer) ORDER BY session";
 
-const RETIRE: &str = "SELECT CAST(mws_retire(CAST($1::text AS integer)) AS TEXT)";
+const RETIRE: &str = "SELECT CAST(mws_retire(CAST($1::bigint AS integer)) AS bigint)";
 
 const FORGET: &str =
-    "DELETE FROM mws_head WHERE session = CAST($1::text AS BIGINT) AND id = $2::text RETURNING 1";
+    "DELETE FROM mws_head WHERE session = $1::bigint AND id = $2::text RETURNING 1";
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
-fn hex_into(text: &mut String, bytes: &[u8]) {
-    text.reserve(bytes.len() * 2);
-    for byte in bytes {
-        text.push(char::from(HEX[usize::from(byte >> 4)]));
-        text.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut text = String::new();
-    hex_into(&mut text, bytes);
-    text
-}
+const HEX_PREFIX: &[u8] = b"\\x";
 
 fn nibble(digit: u8) -> Result<u8, StoreError> {
     match digit {
@@ -79,8 +65,7 @@ fn nibble(digit: u8) -> Result<u8, StoreError> {
     }
 }
 
-fn unhex(text: &str) -> Result<Vec<u8>, StoreError> {
-    let digits = text.as_bytes();
+fn unhex(digits: &[u8]) -> Result<Vec<u8>, StoreError> {
     if !digits.len().is_multiple_of(2) {
         return Err(invalid("a bytea column has an odd number of hex digits"));
     }
@@ -104,44 +89,55 @@ const fn unsigned(value: i64) -> u64 {
     u64::from_ne_bytes(value.to_ne_bytes())
 }
 
-fn column(row: &SqlRow, at: usize) -> Result<Option<&str>, StoreError> {
-    row.get(at)
-        .map(Option::as_deref)
-        .ok_or_else(|| invalid(format!("a mws row has no column {at}")))
+fn present<'c>(columns: &[Option<&'c [u8]>], at: usize) -> Result<&'c [u8], StoreError> {
+    columns
+        .get(at)
+        .ok_or_else(|| invalid(format!("a mws row has no column {at}")))?
+        .ok_or_else(|| invalid(format!("a mws row's column {at} is NULL")))
 }
 
-fn present(row: &SqlRow, at: usize) -> Result<&str, StoreError> {
-    column(row, at)?.ok_or_else(|| invalid(format!("a mws row's column {at} is NULL")))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rows {
+    Text,
+    Binary,
 }
 
-fn number(row: &SqlRow, at: usize) -> Result<u64, StoreError> {
-    present(row, at)?
-        .parse::<u64>()
-        .map_err(|error| invalid(format!("a mws row's column {at}: {error}")))
-}
+impl Rows {
+    fn int(self, columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
+        let bytes = present(columns, at)?;
+        match self {
+            Self::Binary => <[u8; 8]>::try_from(bytes)
+                .map(i64::from_be_bytes)
+                .map_err(|_| invalid(format!("a mws row's column {at} is not an int8"))),
+            Self::Text => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| invalid(format!("a mws row's column {at} is not an integer"))),
+        }
+    }
 
-fn signed_number(row: &SqlRow, at: usize) -> Result<i64, StoreError> {
-    present(row, at)?
-        .parse::<i64>()
-        .map_err(|error| invalid(format!("a mws row's column {at}: {error}")))
-}
+    fn bytes<'c>(
+        self,
+        columns: &[Option<&'c [u8]>],
+        at: usize,
+    ) -> Result<Cow<'c, [u8]>, StoreError> {
+        let bytes = present(columns, at)?;
+        match self {
+            Self::Binary => Ok(Cow::Borrowed(bytes)),
+            Self::Text => bytes
+                .strip_prefix(HEX_PREFIX)
+                .ok_or_else(|| invalid(format!("a mws row's column {at} is not hex bytea")))
+                .and_then(unhex)
+                .map(Cow::Owned),
+        }
+    }
 
-fn head_of(row: &SqlRow) -> Result<Head, StoreError> {
-    Ok(Head {
-        epoch: number(row, 0)?,
-        last: number(row, 1)?,
-        root: number(row, 2)?,
-    })
-}
-
-fn one(results: Vec<Vec<SqlRow>>) -> Result<Vec<SqlRow>, StoreError> {
-    let count = results.len();
-    let mut results = results.into_iter();
-    match (results.next(), results.next()) {
-        (Some(rows), None) => Ok(rows),
-        _ => Err(invalid(format!(
-            "a mws statement answered {count} result sets"
-        ))),
+    fn head(self, columns: &[Option<&[u8]>]) -> Result<Head, StoreError> {
+        Ok(Head {
+            epoch: unsigned(self.int(columns, 0)?),
+            last: unsigned(self.int(columns, 1)?),
+            root: unsigned(self.int(columns, 2)?),
+        })
     }
 }
 
@@ -152,6 +148,7 @@ pub struct Retire {
 }
 
 pub struct SqlGates<H: ?Sized> {
+    rows: Rows,
     host: Arc<H>,
 }
 
@@ -161,7 +158,12 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             return Err(invalid("the gate log's SQL store runs only on Postgres"));
         }
         migrate_format(host.as_ref(), FAMILY, &MIGRATIONS).await?;
-        let gates = Self { host };
+        let rows = if host.binary_rows() {
+            Rows::Binary
+        } else {
+            Rows::Text
+        };
+        let gates = Self { rows, host };
         gates.days(days_ahead).await?;
         Ok(gates)
     }
@@ -169,82 +171,122 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     pub async fn days(&self, ahead: u32) -> Result<(), StoreError> {
         let count = ahead
             .checked_add(1)
-            .ok_or_else(|| invalid("a day count past u32"))?
-            .to_string();
-        self.statement(SqlAccess::Schema, "mws_days", DAYS, vec![&count])
-            .await
-            .map(drop)
+            .ok_or_else(|| invalid("a day count past u32"))?;
+        self.ints::<1>(
+            SqlAccess::Schema,
+            "mws_days",
+            DAYS,
+            vec![SqlParam::Int(i64::from(count))],
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn rebase_plan(&self, before_day: u32) -> Result<Retire, StoreError> {
-        let day = before_day.to_string();
-        let rows = self
-            .statement(SqlAccess::Read, "mws_rebase", REBASE, vec![&day])
-            .await?;
-        let rebase = rows
-            .iter()
-            .map(|row| present(row, 0).map(str::to_owned))
-            .collect::<Result<_, _>>()?;
+        let mut rebase = Vec::new();
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            let id = std::str::from_utf8(present(columns, 0)?)
+                .map_err(|_| invalid("a session id is not UTF-8"))?;
+            rebase.push(id.to_owned());
+            Ok(())
+        };
+        self.query(
+            SqlAccess::Read,
+            "mws_rebase",
+            REBASE,
+            vec![SqlParam::Int(i64::from(before_day))],
+            &mut sink,
+        )
+        .await?;
         Ok(Retire { before_day, rebase })
     }
 
     pub async fn retire(&self, before_day: u32) -> Result<u64, StoreError> {
-        let day = before_day.to_string();
-        let rows = self
-            .statement(SqlAccess::Schema, "mws_retire", RETIRE, vec![&day])
-            .await?;
-        match rows.first() {
-            Some(row) => number(row, 0),
+        match self
+            .ints::<1>(
+                SqlAccess::Schema,
+                "mws_retire",
+                RETIRE,
+                vec![SqlParam::Int(i64::from(before_day))],
+            )
+            .await?
+        {
+            Some([dropped]) => Ok(unsigned(dropped)),
             None => Err(invalid("mws_retire answered no row")),
         }
     }
 
     pub async fn forget(&self, session: &Session) -> Result<bool, StoreError> {
-        let key = signed(session.key()).to_string();
-        let rows = self
-            .statement(
-                SqlAccess::Write,
-                "mws_forget",
-                FORGET,
-                vec![&key, session.id()],
-            )
-            .await?;
-        Ok(!rows.is_empty())
+        self.ints::<1>(
+            SqlAccess::Write,
+            "mws_forget",
+            FORGET,
+            vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Text(session.id()),
+            ],
+        )
+        .await
+        .map(|row| row.is_some())
     }
 
-    async fn statement(
+    async fn query(
         &self,
         access: SqlAccess,
         operation: &'static str,
         sql: &'static str,
-        params: Vec<&str>,
-    ) -> Result<Vec<SqlRow>, StoreError> {
-        let statements = [SqlStatement { sql, params }];
-        let results = match access {
-            SqlAccess::Write => {
-                self.host
-                    .write(Settle::Durable, operation, &statements)
-                    .await?
+        params: Vec<SqlParam<'_>>,
+        sink: &mut dyn SqlSink,
+    ) -> Result<(), StoreError> {
+        let statements = [SqlQuery { sql, params }];
+        self.host
+            .stream(access, Settle::Durable, operation, &statements, sink)
+            .await
+    }
+
+    async fn ints<const N: usize>(
+        &self,
+        access: SqlAccess,
+        operation: &'static str,
+        sql: &'static str,
+        params: Vec<SqlParam<'_>>,
+    ) -> Result<Option<[i64; N]>, StoreError> {
+        let rows = self.rows;
+        let mut read = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if read.is_some() {
+                return Err(invalid(format!("{operation} answered more than one row")));
             }
-            SqlAccess::Read | SqlAccess::Schema | SqlAccess::Autocommit => {
-                self.host.run(access, operation, &statements).await?
+            let mut values = [0; N];
+            for (at, value) in values.iter_mut().enumerate() {
+                *value = rows.int(columns, at)?;
             }
+            read = Some(values);
+            Ok(())
         };
-        one(results)
+        self.query(access, operation, sql, params, &mut sink)
+            .await?;
+        Ok(read)
     }
 
     async fn claim_now(&self, session: &Session) -> Result<Head, StoreError> {
-        let key = signed(session.key()).to_string();
-        let rows = self
-            .statement(
+        match self
+            .ints::<3>(
                 SqlAccess::Write,
                 "mws_claim",
                 CLAIM,
-                vec![&key, session.id()],
+                vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                ],
             )
-            .await?;
-        match rows.first() {
-            Some(row) => head_of(row),
+            .await?
+        {
+            Some([epoch, last, root]) => Ok(Head {
+                epoch: unsigned(epoch),
+                last: unsigned(last),
+                root: unsigned(root),
+            }),
             None => Err(StoreError::NotCommitted(format!(
                 "session {} shares its key with another session",
                 session.id()
@@ -253,17 +295,23 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     async fn tip_now(&self, session: &Session) -> Result<Option<Tip>, StoreError> {
-        let key = signed(session.key()).to_string();
-        let rows = self
-            .statement(SqlAccess::Read, "mws_tip", TIP, vec![&key])
-            .await?;
-        let Some(row) = rows.first() else {
+        let Some([epoch, last, root, checksum]) = self
+            .ints::<4>(
+                SqlAccess::Read,
+                "mws_tip",
+                TIP,
+                vec![SqlParam::Int(signed(session.key()))],
+            )
+            .await?
+        else {
             return Ok(None);
         };
-        let head = head_of(row)?;
-        let check = (head.last > 0)
-            .then(|| signed_number(row, 3).map(unsigned))
-            .transpose()?;
+        let head = Head {
+            epoch: unsigned(epoch),
+            last: unsigned(last),
+            root: unsigned(root),
+        };
+        let check = (head.last > 0).then_some(unsigned(checksum));
         Ok(Some(Tip { head, check }))
     }
 
@@ -282,51 +330,43 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }
         let checksum = check(&gate.bytes)
             .ok_or_else(|| GateError::Backend(invalid("a gate shorter than its check")))?;
-        let key = signed(session.key()).to_string();
-        let epoch = signed(head.epoch).to_string();
-        let at = signed(seq).to_string();
-        let checksum = signed(checksum).to_string();
-        let compaction = if gate.header.kind == Kind::Compaction {
-            "1"
-        } else {
-            "0"
+        let hashes: Vec<&[u8]> = gate.chunks.iter().map(|row| row.hash.as_slice()).collect();
+        let bodies: Vec<&[u8]> = gate.chunks.iter().map(|row| row.body.as_slice()).collect();
+        let params = vec![
+            SqlParam::Int(signed(session.key())),
+            SqlParam::Int(signed(head.epoch)),
+            SqlParam::Int(signed(seq)),
+            SqlParam::Int(signed(checksum)),
+            SqlParam::Int(i64::from(gate.header.kind == Kind::Compaction)),
+            SqlParam::Bytes(&gate.bytes),
+            SqlParam::BytesArray(&hashes),
+            SqlParam::BytesArray(&bodies),
+        ];
+        let rows = self.rows;
+        let mut answer = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            answer = Some(rows.int(columns, 0).and_then(|gates| {
+                rows.int(columns, 1)
+                    .map(|chunks| (unsigned(gates), unsigned(chunks)))
+            }));
+            Ok(())
         };
-        let body = hex(&gate.bytes);
-        let mut hashes = String::new();
-        let mut bodies = String::new();
-        for (at, row) in gate.chunks.iter().enumerate() {
-            if at > 0 {
-                hashes.push(',');
-                bodies.push(',');
-            }
-            hex_into(&mut hashes, &row.hash);
-            hex_into(&mut bodies, &row.body);
-        }
-        let statements = [SqlStatement {
-            sql: GATE,
-            params: vec![
-                &key, &epoch, &at, &checksum, compaction, &body, &hashes, &bodies,
-            ],
-        }];
-        let results = match self
-            .host
-            .write(Settle::Durable, "mws_gate", &statements)
+        match self
+            .query(SqlAccess::Write, "mws_gate", GATE, params, &mut sink)
             .await
         {
-            Ok(results) => results,
+            Ok(()) => {}
             Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
                 return Err(GateError::Backend(StoreError::NotCommitted(
                     "the gate was never sent".to_owned(),
                 )));
             }
             Err(_) => return Err(GateError::Uncertain),
-        };
-        let rows = one(results).map_err(GateError::Backend)?;
-        let row = rows
-            .first()
-            .ok_or_else(|| GateError::Backend(invalid("the gate statement answered no row")))?;
-        let gates = number(row, 0).map_err(GateError::Backend)?;
-        let chunks = number(row, 1).map_err(GateError::Backend)?;
+        }
+        let (gates, chunks) = answer
+            .ok_or_else(|| invalid("the gate statement answered no row"))
+            .flatten()
+            .map_err(GateError::Backend)?;
         match gates {
             1 if chunks == gate.chunks.len() as u64 => Ok(head.after(gate.header.kind, seq)),
             1 => Err(GateError::Backend(invalid(format!(
@@ -374,33 +414,43 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
-        let key = signed(session.key()).to_string();
-        let rows = self
-            .statement(SqlAccess::Read, "mws_live", LIVE, vec![&key])
-            .await?;
-        let Some(first) = rows.first() else {
-            return Err(StoreError::NotCommitted(
-                "the session was never claimed".to_owned(),
-            ));
-        };
-        let head = head_of(first)?;
-        sink.head(head)?;
-        let mut expected = head.first();
-        for row in &rows {
-            let Some(seq) = column(row, 3)? else {
-                continue;
+        let rows = self.rows;
+        let mut read: Option<(Head, u64)> = None;
+        let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
+            let (_, expected) = match read.as_mut() {
+                Some(read) => read,
+                None => {
+                    let head = rows.head(columns)?;
+                    sink.head(head)?;
+                    read.insert((head, head.first()))
+                }
             };
-            let seq = seq
-                .parse::<u64>()
-                .map_err(|error| invalid(format!("a gate seq: {error}")))?;
-            if seq != expected {
+            if columns.get(3).copied().flatten().is_none() {
+                return Ok(());
+            }
+            let seq = unsigned(rows.int(columns, 3)?);
+            if seq != *expected {
                 return Err(invalid(format!(
                     "the live gates skip from {expected} to {seq}"
                 )));
             }
-            sink.gate(seq, &unhex(present(row, 4)?)?)?;
-            expected += 1;
-        }
+            sink.gate(seq, &rows.bytes(columns, 4)?)?;
+            *expected += 1;
+            Ok(())
+        };
+        self.query(
+            SqlAccess::Read,
+            "mws_live",
+            LIVE,
+            vec![SqlParam::Int(signed(session.key()))],
+            &mut gates,
+        )
+        .await?;
+        let Some((head, expected)) = read else {
+            return Err(StoreError::NotCommitted(
+                "the session was never claimed".to_owned(),
+            ));
+        };
         if expected != head.last + 1 && head.last > 0 {
             return Err(invalid(format!(
                 "the live gates end at {} below the head's {}",
@@ -420,7 +470,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if keys.is_empty() {
             return Ok(());
         }
-        let key = signed(session.key()).to_string();
         let seqs = keys
             .iter()
             .map(|chunk| chunk.seq.to_string())
@@ -431,57 +480,80 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             .map(|chunk| chunk.ord.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let rows = self
-            .statement(
-                SqlAccess::Read,
-                "mws_chunks",
-                CHUNKS,
-                vec![&key, &seqs, &ords],
-            )
-            .await?;
-        if rows.len() != keys.len() {
-            return Err(StoreError::NotCommitted(format!(
-                "{} of {} chunk rows are missing",
-                keys.len() - rows.len(),
-                keys.len()
-            )));
-        }
-        for (at, (row, chunk)) in rows.iter().zip(keys).enumerate() {
-            if number(row, 0)? != at as u64 + 1 {
-                return Err(StoreError::NotCommitted(
-                    "a chunk row is missing".to_owned(),
-                ));
-            }
-            let stored: Hash = unhex(present(row, 1)?)?
+        let rows = self.rows;
+        let mut read = 0;
+        let mut chunks = |_: usize, columns: &[Option<&[u8]>]| {
+            let at = unsigned(rows.int(columns, 0)?);
+            let chunk = usize::try_from(at)
+                .ok()
+                .filter(|&at| at == read + 1)
+                .and_then(|at| keys.get(at - 1))
+                .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
+            let stored: Hash = rows
+                .bytes(columns, 1)?
+                .as_ref()
                 .try_into()
                 .map_err(|_| invalid(format!("a chunk hash is not {HASH_BYTES} bytes")))?;
             if stored != chunk.hash {
                 return Err(invalid("a chunk row holds another hash"));
             }
-            sink.chunk(*chunk, &unhex(present(row, 2)?)?)?;
+            sink.chunk(*chunk, &rows.bytes(columns, 2)?)?;
+            read += 1;
+            Ok(())
+        };
+        self.query(
+            SqlAccess::Read,
+            "mws_chunks",
+            CHUNKS,
+            vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Text(&seqs),
+                SqlParam::Text(&ords),
+            ],
+            &mut chunks,
+        )
+        .await?;
+        if read != keys.len() {
+            return Err(StoreError::NotCommitted(format!(
+                "{} of {} chunk rows are missing",
+                keys.len() - read,
+                keys.len()
+            )));
         }
         Ok(())
     }
 
     async fn template_now(&self, digest: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let digest = hex(digest);
-        let rows = self
-            .statement(SqlAccess::Read, "mws_template", TEMPLATE, vec![&digest])
-            .await?;
-        rows.first().map(|row| unhex(present(row, 0)?)).transpose()
+        let rows = self.rows;
+        let mut body = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if body.is_some() {
+                return Err(invalid("mws_template answered more than one row"));
+            }
+            body = Some(rows.bytes(columns, 0)?.into_owned());
+            Ok(())
+        };
+        self.query(
+            SqlAccess::Read,
+            "mws_template",
+            TEMPLATE,
+            vec![SqlParam::Bytes(digest)],
+            &mut sink,
+        )
+        .await?;
+        Ok(body)
     }
 
     async fn put_template_now(&self, digest: &Hash, body: &[u8]) -> Result<(), StoreError> {
-        let digest = hex(digest);
-        let body = hex(body);
-        self.statement(
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.query(
             SqlAccess::Write,
             "mws_put_template",
             PUT_TEMPLATE,
-            vec![&digest, &body],
+            vec![SqlParam::Bytes(digest), SqlParam::Bytes(body)],
+            &mut sink,
         )
         .await
-        .map(drop)
     }
 }
 
