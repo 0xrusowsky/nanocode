@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Invariant, Run, WriteSetMutation, record, render,
+    Invariant, Run, WriteSetMutation,
+    record::{self, Content, Entry},
+    render,
     resume::{self, Live},
-    store::{Appended, Chunk, Store},
+    store::{Appended, Chunk, Crashed, Store},
 };
 use crate::rng::{PPM, Rng};
 
@@ -25,6 +27,12 @@ pub const COVERAGE: &[&str] = &[
     "power_after_ack",
     "power_dropped",
     "power_torn",
+    "power_reordered",
+    "content_inline",
+    "content_whole_new",
+    "content_same",
+    "content_chunks",
+    "chunk_known",
 ];
 
 impl Mutation {
@@ -254,6 +262,31 @@ pub struct Append<'a> {
     pub chunks: &'a [Chunk],
 }
 
+pub fn bodies(store: &mut dyn Store, live: &mut Live) -> Result<(), Crashed> {
+    let hashes: Vec<_> = live
+        .entries
+        .iter()
+        .flat_map(|(_, entry)| match entry {
+            Entry::Input { content, .. }
+            | Entry::Result { content, .. }
+            | Entry::Summary { content } => match content {
+                Content::Chunks { refs, .. } => refs.iter().map(|(hash, _)| *hash).collect(),
+                Content::Inline(_) | Content::Same { .. } | Content::Workspace { .. } => Vec::new(),
+            },
+            _ => Vec::new(),
+        })
+        .collect();
+    for hash in hashes {
+        if live.chunks.contains_key(&hash) {
+            continue;
+        }
+        if let Some(body) = store.chunk(&hash)? {
+            live.chunks.insert(hash, body);
+        }
+    }
+    Ok(())
+}
+
 pub fn power(run: &mut Run, store: &dyn Store, live: &Live, append: &Append<'_>) {
     let Some(gate) = record::decode(append.gate, run.key) else {
         return;
@@ -284,19 +317,31 @@ pub fn power(run: &mut Run, store: &dyn Store, live: &Live, append: &Append<'_>)
     if loss.torn {
         run.cover("power_torn");
     }
+    if loss.reordered {
+        run.cover("power_reordered");
+    }
     run.count("power_losses", 1);
-    let Ok(resumed) = resume::resume(fork.as_mut(), run) else {
+    let Ok(mut resumed) = resume::resume(fork.as_mut(), run) else {
         run.fail(
             Invariant::D10,
             "a resume after power loss crashed with no fault armed".to_owned(),
         );
         return;
     };
+    let _ = bodies(fork.as_mut(), &mut resumed.live);
     let got = render::bare(run, &resumed.live);
-    let mut next = live.clone();
+    let mut before = live.clone();
+    let _ = bodies(fork.as_mut(), &mut before);
+    let mut next = before.clone();
     next.apply(append.seq, gate);
+    next.chunks.extend(
+        append
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.hash, chunk.body.clone())),
+    );
     let kept = resumed.head.last == append.seq && got == render::bare(run, &next);
-    let lost = resumed.head.last + 1 == append.seq && got == render::bare(run, live);
+    let lost = resumed.head.last + 1 == append.seq && got == render::bare(run, &before);
     if resumed.torn > 0 {
         run.fail(
             Invariant::D10,

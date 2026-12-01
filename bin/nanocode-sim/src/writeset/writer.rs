@@ -8,7 +8,7 @@ use super::{
     record::{self, Block, Content, Entry, Gate, HASH_BYTES, ID_BYTES, InputClass, Kind, Status},
     render,
     resume::{self, Live},
-    store::{self, Appended, Crashed, Head, Store},
+    store::{self, Appended, Chunk, Crashed, Head, Store},
     workload::{Call, Effect, Turn, Workload},
     world::{Owed, Recovery, World},
 };
@@ -142,6 +142,7 @@ pub struct Writer {
     unacked: Vec<[u8; ID_BYTES]>,
     last: Option<Kind>,
     dispatched: bool,
+    chunks: Vec<Chunk>,
 }
 
 fn blocks(call: &Call) -> (Vec<Block>, usize) {
@@ -195,6 +196,7 @@ impl Writer {
             unacked: Vec::new(),
             last: None,
             dispatched: false,
+            chunks: Vec::new(),
         }
     }
 
@@ -281,7 +283,8 @@ impl Writer {
             entries,
         };
         let bytes = record::encode(&gate, run.key);
-        run.meter.gate(&gate, bytes.len(), 0);
+        let chunks = std::mem::take(&mut self.chunks);
+        run.meter.gate(&gate, bytes.len(), chunks.len());
         run.mix(&bytes);
         let compaction = kind == Kind::Compaction;
         disk::power(
@@ -293,14 +296,14 @@ impl Writer {
                 seq,
                 root: compaction,
                 gate: &bytes,
-                chunks: &[],
+                chunks: &chunks,
             },
         );
         loop {
             let appended = if world.due(store) {
                 Err(Crashed)
             } else {
-                store.append(self.epoch, seq, compaction, &bytes, &[])
+                store.append(self.epoch, seq, compaction, &bytes, &chunks)
             };
             let Ok(appended) = appended else {
                 self.crashed(run, kind);
@@ -342,6 +345,9 @@ impl Writer {
         self.last = Some(kind);
         self.dispatched = false;
         self.live.apply(seq, gate);
+        self.live
+            .chunks
+            .extend(chunks.into_iter().map(|chunk| (chunk.hash, chunk.body)));
         render::check(run, store, &mut self.live, &bytes, &world.workspace);
         Ok(seq)
     }
@@ -560,7 +566,7 @@ impl Writer {
                 call: at as u64,
                 block: block as u64,
                 status: Status::Ok,
-                content: output,
+                content: record::settle(run, &self.live, output, &mut self.chunks),
             });
         }
         Ok(())
@@ -649,10 +655,15 @@ impl Writer {
                                 call: call as u64,
                                 block: (first + at) as u64,
                                 status: Status::Ok,
-                                content: render::content(
-                                    &mut world.workspace,
-                                    tool,
-                                    tool.output.clone(),
+                                content: record::settle(
+                                    run,
+                                    &self.live,
+                                    render::content(
+                                        &mut world.workspace,
+                                        tool,
+                                        tool.output.clone(),
+                                    ),
+                                    &mut self.chunks,
                                 ),
                             });
                         }
@@ -771,7 +782,7 @@ impl Writer {
                     call: call as u64,
                     block: block as u64,
                     status,
-                    content: Content::Inline(bytes),
+                    content: record::place(run, &self.live, bytes, &mut self.chunks),
                 });
             }
         }
@@ -870,7 +881,8 @@ fn open(run: &mut Run, store: &mut dyn Store, world: &mut World) -> Result<Write
     if world.due(store) {
         return Err(Opened::Live);
     }
-    let resumed = resume::resume(store, run).map_err(|_| Opened::Live)?;
+    let mut resumed = resume::resume(store, run).map_err(|_| Opened::Live)?;
+    disk::bodies(store, &mut resumed.live).map_err(|_| Opened::Live)?;
     run.count("resume_torn", resumed.torn);
     Ok(Writer::new(
         Head {

@@ -2,7 +2,7 @@ use nanocode_digest::blake3;
 use nanocode_gatelog as gatelog;
 
 use super::{
-    Invariant, Run,
+    Invariant, Run, disk,
     record::{self, HASH_BYTES, ID_BYTES, InputClass},
     render,
     resume::Live,
@@ -196,6 +196,9 @@ impl Core {
         }
         self.writer.committed(head.after(gate.header.kind, seq))?;
         self.mirror.apply(seq, decoded);
+        self.mirror
+            .chunks
+            .extend(chunks.into_iter().map(|chunk| (chunk.hash, chunk.body)));
         render::check(
             run,
             store,
@@ -345,6 +348,7 @@ fn open(run: &mut Run, store: &mut dyn Store) -> Result<Core, Stop> {
             mirror.apply(seq, gate);
         }
     })?;
+    disk::bodies(store, &mut mirror)?;
     if let Some(seq) = failed {
         run.fail(
             Invariant::D10,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Invariant, Run,
-    record::{ID_BYTES, InputClass},
+    record::{self, ID_BYTES, InputClass},
     scale,
 };
 use crate::rng::Rng;
@@ -141,7 +141,7 @@ pub fn turns(run: &mut Run) -> Workload {
     let compact_at = rng.range(COMPACT_AT.0, COMPACT_AT.1);
     let seen_window =
         usize::try_from(rng.range(SEEN_WINDOW.0, SEEN_WINDOW.1)).expect("a small window fits");
-    let turns = (0..usize::try_from(count).expect("a turn count fits"))
+    let mut turns = (0..usize::try_from(count).expect("a turn count fits"))
         .map(|turn| {
             let calls = rng.range(CALLS.0, CALLS.1);
             Turn {
@@ -178,6 +178,7 @@ pub fn turns(run: &mut Run) -> Workload {
         .collect::<Vec<_>>();
     let sends = sends(run, &turns, seen_window);
     cover(run, &turns, &sends);
+    record::reread(&mut run.rng, &mut turns);
     Workload {
         turns,
         sends,

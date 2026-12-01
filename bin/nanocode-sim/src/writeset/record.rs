@@ -1,6 +1,7 @@
-use nanocode_digest::xxh64;
+use nanocode_digest::{blake3, xxh64};
 
-use super::Invariant;
+use super::{Invariant, Run, resume::Live, store::Chunk, workload::Turn};
+use crate::rng::{PPM, Rng};
 
 pub const VERSION: u8 = 1;
 pub const ID_BYTES: usize = 16;
@@ -574,4 +575,179 @@ pub fn decode(bytes: &[u8], key: u64) -> Option<Gate> {
         turn,
         entries,
     })
+}
+
+pub const INLINE_MAX: usize = 1 << 10;
+pub const WHOLE_MAX: usize = 16 << 10;
+pub const CDC_MIN: usize = 4 << 10;
+pub const CDC_AVG: usize = 16 << 10;
+pub const CDC_MAX: usize = 64 << 10;
+const CDC_NORMALIZATION: u32 = 2;
+const GEAR_LABEL: &str = "write_set fastcdc gear";
+const BYTE_VALUES: usize = 1 << u8::BITS;
+const HASH_BITS: u32 = u64::BITS;
+
+fn top_bits(count: u32) -> u64 {
+    !0_u64 << (HASH_BITS - count)
+}
+
+fn gear() -> [u64; BYTE_VALUES] {
+    let mut rng = Rng::derive(u64::from(VERSION), GEAR_LABEL);
+    std::array::from_fn(|_| rng.draw())
+}
+
+fn cut(bytes: &[u8], gear: &[u64; BYTE_VALUES]) -> usize {
+    if bytes.len() <= CDC_MIN {
+        return bytes.len();
+    }
+    let bits = CDC_AVG.trailing_zeros();
+    let (small, large) = (
+        top_bits(bits + CDC_NORMALIZATION),
+        top_bits(bits - CDC_NORMALIZATION),
+    );
+    let normal = bytes.len().min(CDC_AVG);
+    let end = bytes.len().min(CDC_MAX);
+    let mut hash = 0_u64;
+    for (at, byte) in bytes.iter().enumerate().take(end).skip(CDC_MIN) {
+        hash = (hash << 1).wrapping_add(gear[usize::from(*byte)]);
+        let mask = if at < normal { small } else { large };
+        if hash & mask == 0 {
+            return at + 1;
+        }
+    }
+    end
+}
+
+pub fn chunk(bytes: &[u8]) -> Vec<&[u8]> {
+    let gear = gear();
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at(cut(rest, &gear));
+        out.push(head);
+        rest = tail;
+    }
+    out
+}
+
+fn same(live: &Live, bytes: &[u8]) -> Option<Content> {
+    let digest = blake3(bytes);
+    let mut at = None;
+    let mut index = 0_u64;
+    for (seq, entry) in &live.entries {
+        if at != Some(*seq) {
+            at = Some(*seq);
+            index = 0;
+        }
+        if let Entry::Input {
+            content: Content::Inline(found),
+            ..
+        }
+        | Entry::Result {
+            content: Content::Inline(found),
+            ..
+        } = entry
+            && found.len() == bytes.len()
+            && blake3(found) == digest
+        {
+            return Some(Content::Same {
+                seq: *seq,
+                entry: index,
+            });
+        }
+        index += 1;
+    }
+    None
+}
+
+fn known(live: &Live, chunks: &[Chunk], hash: &[u8; HASH_BYTES]) -> bool {
+    chunks.iter().any(|chunk| &chunk.hash == hash)
+        || live.entries.iter().any(|(_, entry)| match entry {
+            Entry::Input { content, .. }
+            | Entry::Result { content, .. }
+            | Entry::Summary { content } => match content {
+                Content::Chunks { refs, .. } => refs.iter().any(|(at, _)| at == hash),
+                Content::Inline(_) | Content::Same { .. } | Content::Workspace { .. } => false,
+            },
+            _ => false,
+        })
+}
+
+pub fn settle(run: &mut Run, live: &Live, content: Content, chunks: &mut Vec<Chunk>) -> Content {
+    match content {
+        Content::Inline(bytes) => place(run, live, bytes, chunks),
+        Content::Chunks { .. } | Content::Same { .. } | Content::Workspace { .. } => content,
+    }
+}
+
+pub fn place(run: &mut Run, live: &Live, bytes: Vec<u8>, chunks: &mut Vec<Chunk>) -> Content {
+    if bytes.len() < INLINE_MAX {
+        run.cover("content_inline");
+        return Content::Inline(bytes);
+    }
+    if bytes.len() < WHOLE_MAX {
+        if let Some(found) = same(live, &bytes) {
+            run.cover("content_same");
+            return found;
+        }
+        run.cover("content_whole_new");
+        return Content::Inline(bytes);
+    }
+    run.cover("content_chunks");
+    let mut refs = Vec::new();
+    for piece in chunk(&bytes) {
+        let hash = *blake3(piece).as_bytes();
+        if known(live, chunks, &hash) {
+            run.cover("chunk_known");
+        } else {
+            chunks.push(Chunk {
+                hash,
+                body: piece.to_vec(),
+            });
+        }
+        refs.push((hash, piece.len() as u64));
+    }
+    Content::Chunks {
+        total: bytes.len() as u64,
+        refs,
+    }
+}
+
+const REREAD_PPM: u64 = PPM / 8;
+const LARGE_PPM: u64 = PPM / 16;
+const TOOL_RESULT_TOKENS: u64 = 25_000;
+const BYTES_PER_TOKEN: u64 = 4;
+const LARGE_BYTES: (u64, u64) = (WHOLE_MAX as u64, TOOL_RESULT_TOKENS * BYTES_PER_TOKEN);
+const EDIT_BYTES: usize = CDC_MIN;
+
+fn noise(rng: &mut Rng, count: u64) -> Vec<u8> {
+    (0..count).map(|_| rng.draw().to_le_bytes()[0]).collect()
+}
+
+pub fn reread(rng: &mut Rng, turns: &mut [Turn]) {
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut large: Option<Vec<u8>> = None;
+    for tool in turns
+        .iter_mut()
+        .flat_map(|turn| turn.calls.iter_mut())
+        .flat_map(|call| call.tools.iter_mut())
+    {
+        if rng.chance(LARGE_PPM) {
+            let mut output = match &large {
+                Some(before) if rng.chance(REREAD_PPM) => before.clone(),
+                _ => {
+                    let count = rng.range(LARGE_BYTES.0, LARGE_BYTES.1);
+                    noise(rng, count)
+                }
+            };
+            let at = rng.pick(output.len() - EDIT_BYTES);
+            let edit = noise(rng, EDIT_BYTES as u64);
+            output[at..at + EDIT_BYTES].copy_from_slice(&edit);
+            large = Some(output.clone());
+            tool.output = output;
+        } else if !seen.is_empty() && rng.chance(REREAD_PPM) {
+            tool.output = seen[rng.pick(seen.len())].clone();
+        }
+        seen.push(tool.output.clone());
+    }
 }
