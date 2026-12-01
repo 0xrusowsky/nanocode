@@ -615,6 +615,8 @@ default_table='
 1 canary_memory_build_from_executable canary:1:1 --scenario memory --mutation build_from_executable
 1 canary_memory_facts_resident canary:8:8 --scenario memory --mutation facts_resident
 1 canary_memory_first_turn_rehydrates canary:2:2 --scenario memory --mutation first_turn_rehydrates
+1 canary_memory_estimate_per_commit_pages canary:8:8 --scenario memory --mutation estimate_per_commit_pages
+1 canary_memory_decline_keeps_commit_size canary:8:8 --scenario memory --mutation decline_keeps_commit_size
 1 canary_memory_response_typed_kept canary:2:2 --scenario memory --mutation response_typed_kept
 1 canary_memory_chunks_copied canary:2:2 --scenario memory --mutation chunks_copied
 1 canary_memory_event_payload_copied canary:2:2 --scenario memory --mutation event_payload_copied

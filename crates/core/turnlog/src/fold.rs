@@ -2673,14 +2673,16 @@ impl Fold {
     }
 
     pub(crate) fn touched_pages(&self) -> usize {
-        let shelved = self.shelved.values().flat_map(|shelf| {
+        let placed = !crate::sim::mutated(crate::sim::Mutation::EstimatePerCommitPages);
+        let shelved = self.shelved.values().filter(|_| placed).flat_map(|shelf| {
             (0..shelf.ends.len())
                 .filter_map(|index| self.page_of(&shelf.key(index)).map(|(first, _)| first))
         });
+        let unindexed = self.unindexed().filter(|_| placed).map(String::as_str);
         let pages = self
             .writes()
             .into_iter()
-            .chain(self.unindexed().map(String::as_str))
+            .chain(unindexed)
             .filter_map(|owner| self.page_of(owner).map(|(first, _)| first))
             .chain(shelved)
             .collect::<BTreeSet<_>>();

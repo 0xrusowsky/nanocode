@@ -54,8 +54,8 @@ pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
-const HOST_LIMITS: [&str; 9] = [
-    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE",
+const HOST_LIMITS: [&str; 10] = [
+    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE", "TAIL",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -611,7 +611,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         .map(|(turn, heap)| format!("{turn}={heap}"))
         .collect();
     println!(
-        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, {}{:016x}",
+        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, tail past due {} B, {}{:016x}",
         report.write_max,
         report.write_limit,
         report
@@ -625,6 +625,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         } else {
             reopens.join(" ")
         },
+        report.tail_past,
         rebuilt::DIGEST_MARK,
         report.written
     );
@@ -747,10 +748,12 @@ pub enum MemoryMutation {
     AdmittedBaseKept,
     CommittedKeysOwned,
     ShelvedKeysWhole,
+    EstimatePerCommitPages,
+    DeclineKeepsCommitSize,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 30] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -779,6 +782,8 @@ impl MemoryMutation {
         Self::AdmittedBaseKept,
         Self::CommittedKeysOwned,
         Self::ShelvedKeysWhole,
+        Self::EstimatePerCommitPages,
+        Self::DeclineKeepsCommitSize,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -817,6 +822,8 @@ impl MemoryMutation {
             Self::AdmittedBaseKept => "admitted_base_kept",
             Self::CommittedKeysOwned => "committed_keys_owned",
             Self::ShelvedKeysWhole => "shelved_keys_whole",
+            Self::EstimatePerCommitPages => "estimate_per_commit_pages",
+            Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
         }
     }
 
@@ -836,6 +843,9 @@ impl MemoryMutation {
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
             Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
+            Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
+                entry.case.reopen.is_some() && entry.gated()
+            }
             Self::RowsUnsplit => entry.case.row_bytes.is_some(),
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
@@ -894,7 +904,11 @@ impl MemoryMutation {
     const fn longest(self) -> bool {
         matches!(
             self,
-            Self::FactsResident | Self::FirstTurnRehydrates | Self::AdmittedBaseKept
+            Self::FactsResident
+                | Self::FirstTurnRehydrates
+                | Self::AdmittedBaseKept
+                | Self::EstimatePerCommitPages
+                | Self::DeclineKeepsCommitSize
         )
     }
 
@@ -911,6 +925,7 @@ impl MemoryMutation {
             Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
                 &["REOPEN", "FLAT", "BUDGET"]
             }
+            Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => &["TAIL"],
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -942,7 +957,9 @@ impl MemoryMutation {
             | Self::BatchReadsDropped
             | Self::MergedResident
             | Self::CommittedKeysOwned
-            | Self::ShelvedKeysWhole => ClaudeMutation::None,
+            | Self::ShelvedKeysWhole
+            | Self::EstimatePerCommitPages
+            | Self::DeclineKeepsCommitSize => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -966,6 +983,8 @@ impl MemoryMutation {
             Self::ReadRowsHeld => TurnLogMutation::ReadRowsHeld,
             Self::PlainsUnshared => TurnLogMutation::PlainsUnshared,
             Self::BatchReadsDropped => TurnLogMutation::BatchReadsDropped,
+            Self::EstimatePerCommitPages => TurnLogMutation::EstimatePerCommitPages,
+            Self::DeclineKeepsCommitSize => TurnLogMutation::DeclineKeepsCommitSize,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc
@@ -1206,6 +1225,7 @@ struct Report {
     rebuilt_differs: bool,
     reads_max: u64,
     reads_limit: Option<u64>,
+    tail_past: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1350,6 +1370,9 @@ impl Report {
             && self.slope_ppm().is_some_and(|ppm| ppm > limit)
         {
             breaches.push("SLOPE");
+        }
+        if self.tail_past > 0 {
+            breaches.push("TAIL");
         }
         breaches
     }
@@ -1631,6 +1654,7 @@ async fn run(
     let marks = marks(mode, options.turns);
     let total = options.turns + u64::from(matches!(mode.reopen, Reopen::Marks | Reopen::Every));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
+    let _ = nanocode_turnlog::sim::tail_past();
     for turn in 0..total {
         let start = Heap::reset_peak();
         let reads = stores.reads();
@@ -1645,6 +1669,7 @@ async fn run(
         report.write_max = stores.largest_write();
         let reads = stores.reads() - reads;
         report.reads_max = report.reads_max.max(reads);
+        report.tail_past = report.tail_past.max(nanocode_turnlog::sim::tail_past());
         let end = Heap::count();
         let retained = end.live.saturating_sub(baseline);
         let transient = end.peak.saturating_sub(start.max(end.live).max(held));

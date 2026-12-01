@@ -114,6 +114,8 @@ pub enum Mutation {
     LinkerFlushesLines,
     ShelvedKeysWhole,
     UnindexedInteriorsUnloaded,
+    EstimatePerCommitPages,
+    DeclineKeepsCommitSize,
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +157,7 @@ thread_local! {
     static CACHES_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FACTS_PLAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TAIL_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
@@ -311,6 +314,21 @@ pub(crate) fn archived(suffix_bytes: usize, bound_bytes: usize) {
 #[must_use]
 pub fn archived_past() -> (u64, u64) {
     (ARCHIVES.replace(0), ARCHIVED_PAST.replace(0))
+}
+
+pub(crate) fn snapshot_ended(tail: usize, due: usize) {
+    let past = tail.saturating_sub(due) as u64;
+    assert!(due > 0, "a snapshot falls due past an empty tail");
+    TAIL_PAST.set(TAIL_PAST.get().max(past));
+    assert!(
+        TAIL_PAST.get() >= past,
+        "the longest tail past its due point holds this one"
+    );
+}
+
+#[must_use]
+pub fn tail_past() -> u64 {
+    TAIL_PAST.replace(0)
 }
 
 #[must_use]

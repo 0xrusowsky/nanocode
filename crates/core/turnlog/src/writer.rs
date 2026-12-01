@@ -3595,6 +3595,7 @@ pub struct Follower {
     state: usize,
     stats: Stats,
     tail: usize,
+    tail_body_max: usize,
     tail_plain: usize,
     within: Option<Duration>,
     orphaned: Option<u64>,
@@ -3625,6 +3626,7 @@ impl Follower {
             state: 0,
             stats: Stats::default(),
             tail: 0,
+            tail_body_max: 0,
             tail_plain: 0,
             within,
             orphaned: None,
@@ -3794,6 +3796,7 @@ impl Follower {
                     histogram.nc.turnlog.opened_snapshot_plain_bytes = u64::try_from(row.plain.len()).unwrap_or(u64::MAX)
                 });
                 self.tail = 0;
+                self.tail_body_max = 0;
                 self.tail_plain = 0;
             } else {
                 if row.boundary {
@@ -3809,6 +3812,7 @@ impl Follower {
                     self.history.clear();
                 }
                 self.tail += row.bytes;
+                self.tail_body_max = self.tail_body_max.max(row.bytes);
                 self.tail_plain += row.plain.len();
             }
             self.fold.hand(std::mem::take(&mut hand));
@@ -3911,6 +3915,7 @@ impl Follower {
             state: self.state,
             stats,
             tail: self.tail,
+            tail_body_max: self.tail_body_max,
             tail_plain: self.tail_plain,
             tail_row,
             tail_rows,
@@ -4122,7 +4127,11 @@ impl Writer {
         if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite && tail >= paid {
             return true;
         }
-        let size = later;
+        let size = if crate::sim::mutated(crate::sim::Mutation::DeclineKeepsCommitSize) {
+            size
+        } else {
+            later
+        };
         let paid = cost.map_or(0, |cost| cost * size);
         let due = (ratio * size).saturating_sub(self.snapshot);
         let projected = match self.tried {
@@ -4207,6 +4216,7 @@ impl Writer {
             histogram.nc.turnlog.snapshot_plain_bytes = u64::try_from(self.state).unwrap_or(u64::MAX)
         });
         self.tail = 0;
+        self.tail_body_max = 0;
         self.tail_plain = 0;
         self.tail_rows = rows - 1;
         self.tried = None;
@@ -4265,6 +4275,7 @@ struct Writer {
     state: usize,
     stats: Stats,
     tail: usize,
+    tail_body_max: usize,
     tail_plain: usize,
     tail_row: Option<TailRow>,
     tail_rows: usize,
@@ -7844,6 +7855,8 @@ impl Writing {
                     ahead_rows,
                     orphaned,
                 };
+                let due = writer.snapshot.max(self.ratio * (bytes + part.rewrite));
+                crate::sim::snapshot_ended(writer.tail, due + writer.tail_body_max);
                 writer.snapshotted(part, &sealing);
                 if let Some(first) = writer.fold.resident_first() {
                     fact_row_landed(&self.scope, &mut writer.fold, (seq, rows, first), true);
@@ -7877,6 +7890,7 @@ impl Writing {
                     );
                 }
                 writer.tail += added;
+                writer.tail_body_max = writer.tail_body_max.max(added);
                 writer.tail_plain += plain.len();
                 writer.tail_rows += rows;
                 writer.stats.row_bytes += added as u64;
