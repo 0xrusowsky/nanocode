@@ -247,7 +247,7 @@ fn stored_records(scope: &str, keys: &[String]) -> Vec<Record> {
     keys.iter()
         .map(|key| Record::Stored {
             key: key.clone(),
-            value: crate::turnlog::padding(&format!("{scope} {key}"), VALUE_BYTES),
+            value: crate::turnlog::padding(&format!("{scope} {key}"), VALUE_BYTES).into(),
         })
         .collect()
 }

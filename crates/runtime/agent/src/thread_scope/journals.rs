@@ -123,7 +123,7 @@ fn staged_update(staged: &mut Staged, update: &CellJournalUpdate) -> Result<bool
         if staged.state().stored(&key).is_none() {
             staged.push(Record::Stored {
                 key,
-                value: catalog,
+                value: catalog.into(),
             })?;
         }
         header.tools = [json!({ (TOOLS_MARK): digest })].into();
@@ -133,7 +133,10 @@ fn staged_update(staged: &mut Staged, update: &CellJournalUpdate) -> Result<bool
             for (key, value) in shared.values {
                 let key = stored_key(&update.session_id, &key);
                 if staged.state().stored(&key) != Some(&*value) {
-                    staged.push(Record::Stored { key, value })?;
+                    staged.push(Record::Stored {
+                        key,
+                        value: value.into(),
+                    })?;
                 }
             }
             shared.update
@@ -569,7 +572,7 @@ impl CellJournalSink for ThreadJournals {
                         log.job_staged(move |staged| {
                             staged.push(Record::Stored {
                                 key: key.as_ref().to_owned(),
-                                value: stored.as_ref().to_owned(),
+                                value: Arc::clone(&stored),
                             })
                         })
                         .await

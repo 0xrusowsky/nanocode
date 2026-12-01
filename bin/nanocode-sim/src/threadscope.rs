@@ -832,7 +832,7 @@ pub(crate) fn command(
         83..87 => ThreadCommand::Write {
             records: vec![Record::Stored {
                 key: format!("k{}", rng.below(4)),
-                value: format!("v{}", rng.below(1_000)),
+                value: format!("v{}", rng.below(1_000)).into(),
             }],
         },
         87..90 => ThreadCommand::Write {

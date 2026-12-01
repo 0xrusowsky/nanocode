@@ -127,7 +127,7 @@ let records = records.as_slice();
                 .into_iter()
                 .map(|(record, value)| Record::Stored {
                     key: stored_key(state_id, &record.key),
-                    value,
+                    value: value.into(),
                 })
                 .collect::<Vec<_>>();
             for record in unsaved {

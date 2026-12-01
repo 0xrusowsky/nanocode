@@ -80,7 +80,10 @@ impl ThreadStore {
                     return Ok(Ok(imported));
                 }
                 for (key, value) in unsaved {
-                    staged.push(Record::Stored { key, value })?;
+                    staged.push(Record::Stored {
+                        key,
+                        value: value.into(),
+                    })?;
                 }
                 staged.push(Record::Checkpoint {
                     payload: payload.clone(),

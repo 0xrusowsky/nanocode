@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::{Bound, Range},
+    sync::Arc,
 };
 
 use nanocode_durability_core::{
@@ -571,7 +572,8 @@ pub(crate) fn body_value(
     if Digest::of(value.as_bytes()) != *digest || value.len() as u64 != body.bytes {
         return Err(FoldError::CorruptBlob { digest: *digest }.into());
     }
-    RawValue::from_string(value).map_err(|_| FoldError::CorruptBlob { digest: *digest }.into())
+    RawValue::from_string(value.to_string())
+        .map_err(|_| FoldError::CorruptBlob { digest: *digest }.into())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -776,7 +778,7 @@ pub struct Fold {
     chains: BTreeMap<u64, u64>,
     cells: BTreeMap<(String, u64), Vec<Box<RawValue>>>,
     checkpoints: BTreeMap<String, Checkpoint>,
-    dead: BTreeMap<String, String>,
+    dead: BTreeMap<String, Arc<str>>,
     ends: u64,
     events: Vec<Event>,
     facts: Vec<StoredFact>,
@@ -829,7 +831,7 @@ pub struct Fold {
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
-    stored: BTreeMap<String, String>,
+    stored: BTreeMap<String, Arc<str>>,
     bodies: BTreeMap<String, Body>,
     ahead: BTreeMap<String, Body>,
     on_hand: BTreeMap<u64, String>,
@@ -882,7 +884,7 @@ fn legacy_owner_of(record: &Record) -> Option<&str> {
 pub(crate) fn legacy_name(key: &str) -> Option<String> {
     let record = Record::Stored {
         key: key.to_owned(),
-        value: String::new(),
+        value: Arc::from(""),
     };
     legacy_owner_of(&record)
         .filter(|owner| *owner != key)
@@ -2985,10 +2987,10 @@ impl Fold {
             }
             Some(Owner::Warm { delta, .. }) => {
                 for key in &delta.keys {
-                    if let Some(value) = self.stored(key) {
+                    if let Some(value) = self.stored_shared(key) {
                         take(Record::Stored {
                             key: key.clone(),
-                            value: value.to_owned(),
+                            value: Arc::clone(value),
                         })?;
                     }
                 }
@@ -3029,10 +3031,10 @@ impl Fold {
         mut take: impl FnMut(Record) -> Result<(), StoreError>,
     ) -> Result<bool, StoreError> {
         if owner.contains('\n') {
-            if let Some(value) = self.stored(owner) {
+            if let Some(value) = self.stored_shared(owner) {
                 take(Record::Stored {
                     key: owner.to_owned(),
-                    value: value.to_owned(),
+                    value: Arc::clone(value),
                 })?;
             }
             return Ok(false);
@@ -3251,15 +3253,15 @@ impl Fold {
             fences.push(format!("{:032x}", chunk[0].0));
             records.push(Record::Stored {
                 key: run.leaf_key(leaf),
-                value: retired_value_of(chunk.iter().map(|(id, retired)| (id, retired)))?
-                    .get()
-                    .to_owned(),
+                value: Arc::from(
+                    retired_value_of(chunk.iter().map(|(id, retired)| (id, retired)))?.get(),
+                ),
             });
         }
         if run.2 > 1 {
             records.push(Record::Stored {
                 key: run.fence_key(),
-                value: serde_json::to_string(&fences).map_err(invalid)?,
+                value: serde_json::to_string(&fences).map_err(invalid)?.into(),
             });
         }
         records.push(Record::Host {
@@ -3363,7 +3365,8 @@ impl Fold {
             value: blob_rows(
                 &self.values.digests()[first..end],
                 &self.blob_seqs[first..end],
-            ),
+            )
+            .into(),
         })
     }
 
@@ -3662,7 +3665,9 @@ impl Fold {
             {
                 return Ok(Some(Record::Stored {
                     key: segment_page_key(run, 0, first.first),
-                    value: serde_json::to_string(&self.tail_paged(run)).map_err(invalid)?,
+                    value: serde_json::to_string(&self.tail_paged(run))
+                        .map_err(invalid)?
+                        .into(),
                 }));
             }
             for (level, spans) in self.segment_pages.levels(run).iter().enumerate() {
@@ -3671,7 +3676,7 @@ impl Fold {
                 }
                 return Ok(Some(Record::Stored {
                     key: segment_page_key(run, level + 1, spans[0].0),
-                    value: serde_json::to_string(spans).map_err(invalid)?,
+                    value: serde_json::to_string(spans).map_err(invalid)?.into(),
                 }));
             }
         }
@@ -4233,7 +4238,7 @@ impl Fold {
                 && collectable(state)
             {
                 let first = *firsts.entry(content).or_insert(holders.len());
-                holders.push((first, position, state, value.as_str()));
+                holders.push((first, position, state, &**value));
             }
         }
         marks.retain(|state, _| self.checkpoints.contains_key(state));
@@ -4296,7 +4301,7 @@ impl Fold {
                         let mut seen = requested.take();
                         seen.push(chunk.to_owned());
                         requested.set(seen);
-                        self.stored.get(&chunk_key(chunk)).map(String::as_str)
+                        self.stored.get(&chunk_key(chunk)).map(|value| &**value)
                     };
                     let json = EncodedPayload::assembled(value, &chunk)?;
                     let references = EncodedPayload::references(&json)
@@ -4368,7 +4373,7 @@ impl Fold {
         let chunk = |chunk: &str| {
             self.stored
                 .get(&format!("{state}\n{chunk}"))
-                .map(String::as_str)
+                .map(|value| &**value)
         };
         EncodedPayload::assembled(value, &chunk).map(|json| {
             EncodedPayload::references(&json)
@@ -4548,7 +4553,7 @@ impl Fold {
         self.stored
             .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
             .take_while(move |(key, _)| key.starts_with(&prefix))
-            .map(move |(key, value)| (&key[start..], value.as_str()))
+            .map(move |(key, value)| (&key[start..], &**value))
     }
 
     #[must_use]
@@ -4572,10 +4577,11 @@ impl Fold {
 
     #[must_use]
     pub fn stored(&self, key: &str) -> Option<&str> {
-        self.stored
-            .get(key)
-            .or_else(|| self.dead.get(key))
-            .map(String::as_str)
+        self.stored_shared(key).map(|value| &**value)
+    }
+
+    pub(crate) fn stored_shared(&self, key: &str) -> Option<&Arc<str>> {
+        self.stored.get(key).or_else(|| self.dead.get(key))
     }
 
     #[must_use]
@@ -4606,7 +4612,7 @@ impl Fold {
         self.stored
             .iter()
             .chain(dead)
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .map(|(key, value)| (key.as_str(), &**value))
     }
 
     pub fn models_all(&self) -> impl Iterator<Item = (&str, &[Box<RawValue>])> {

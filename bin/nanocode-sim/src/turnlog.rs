@@ -1172,7 +1172,7 @@ impl TurnDurability for TurnLogPolicy {
                 let value = owner_value(scope, revision + 1);
                 then.push(LogRecord::Stored {
                     key: format!("{name}\nlast"),
-                    value: value.clone(),
+                    value: value.clone().into(),
                 });
                 then.push(LogRecord::Checkpoint {
                     payload: value,
@@ -1197,7 +1197,7 @@ impl TurnDurability for TurnLogPolicy {
                 pushed.insert(key.clone());
                 then.push(LogRecord::Stored {
                     key,
-                    value: content_value(scope, id),
+                    value: content_value(scope, id).into(),
                 });
             }
         }
@@ -1210,7 +1210,8 @@ impl TurnDurability for TurnLogPolicy {
                     value.replacen("content", "stale content", 1)
                 } else {
                     value
-                },
+                }
+                .into(),
             });
         }
         let collect = self.collect_live;

@@ -211,7 +211,10 @@ impl World<'_> {
             let key = format!("{OWNER_STATE}\n{}", self.owners.len());
             let value = format!("\"{}\"", text(self.phase.rng, OWNED_BYTES));
             self.owners.insert(key.clone(), value.clone());
-            Record::Stored { key, value }
+            Record::Stored {
+                key,
+                value: value.into(),
+            }
         });
         self.commit(move |writing| {
             if let Some(owned) = owned {
@@ -242,7 +245,10 @@ impl World<'_> {
         self.owners.insert(key.clone(), value.clone());
         self.commit(move |writing| {
             writing
-                .push(Record::Stored { key, value })
+                .push(Record::Stored {
+                    key,
+                    value: value.into(),
+                })
                 .map_err(|error| format!("store an owner value: {error}"))
         })
     }

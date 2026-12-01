@@ -343,7 +343,7 @@ pub async fn facts_with_bodies(
                         facts.push((seq, state, fact));
                     }
                     Record::Stored { key, value } if BlobKey::parse(&key).is_some() => {
-                        bodies.insert(key, value);
+                        bodies.insert(key, value.to_string());
                     }
                     _ => {}
                 }

@@ -283,7 +283,7 @@ pub enum Record {
     },
     Stored {
         key: String,
-        value: String,
+        value: std::sync::Arc<str>,
     },
     Woken {
         generation: u64,

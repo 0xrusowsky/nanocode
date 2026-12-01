@@ -533,10 +533,10 @@ fn commit_plain(
 fn placeable(fold: &Fold, buffer: &[Record]) -> Result<Option<Placeable>, StoreError> {
     let mut values = BTreeMap::new();
     for record in buffer {
-        if let Record::Stored { key, value } = record
+        if let Record::Stored { key, .. } = record
             && fold.placeable(key)
         {
-            values.insert(key.as_str(), value.as_str());
+            values.insert(key.as_str(), record);
         }
     }
     if values.is_empty() {
@@ -545,15 +545,9 @@ fn placeable(fold: &Fold, buffer: &[Record]) -> Result<Option<Placeable>, StoreE
     let mut plain = Vec::new();
     let mut lines = Vec::new();
     let mut owners = Vec::with_capacity(values.len());
-    for (key, value) in values {
+    for (key, record) in values {
         lines.clear();
-        line(
-            &mut lines,
-            &Record::Stored {
-                key: key.to_owned(),
-                value: value.to_owned(),
-            },
-        )?;
+        line(&mut lines, record)?;
         if !plain.is_empty() {
             plain.push(b'\n');
         }
@@ -5607,7 +5601,7 @@ impl FactSink for Writing {
         }
         self.push(Record::Stored {
             key,
-            value: json.get().to_owned(),
+            value: Arc::from(json.get()),
         })
         .map_err(FoldError::Sink)
     }

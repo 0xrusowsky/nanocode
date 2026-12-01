@@ -415,7 +415,10 @@ fn put(writing: &mut Writing, state: &str, records: &[StoreRecord]) -> Result<()
         let key = stored_key(state, &record.key);
         let value = shared::staged(writing.fold(), state, record);
         if writing.fold().stored(&key) != Some(&*value) {
-            let value = value.into_owned();
+            let value = match value {
+                std::borrow::Cow::Borrowed(_) => Arc::clone(&record.value),
+                std::borrow::Cow::Owned(spliced) => Arc::from(spliced),
+            };
             writing.push(Record::Stored { key, value })?;
         }
     }
@@ -2295,7 +2298,7 @@ impl CellJournalSink for OneLogJournals {
                                 writing
                                     .push(Record::Stored {
                                         key,
-                                        value: catalog,
+                                        value: catalog.into(),
                                     })
                                     .map_err(|error| error.to_string())?;
                             }
@@ -2317,7 +2320,10 @@ impl CellJournalSink for OneLogJournals {
                                 for ((_, value), key) in shared.values.into_iter().zip(keys) {
                                     if writing.fold().stored(&key) != Some(&*value) {
                                         writing
-                                            .push(Record::Stored { key, value })
+                                            .push(Record::Stored {
+                                                key,
+                                                value: value.into(),
+                                            })
                                             .map_err(|error| error.to_string())?;
                                     }
                                 }
@@ -2497,9 +2503,10 @@ impl CellJournalSink for OneLogJournals {
         let key = stored_key(session_id, STORED_MARK);
         Box::pin(async move {
             log.writes(move |writing| {
-                Box::pin(std::future::ready(
-                    writing.push(Record::Stored { key, value: stored }),
-                ))
+                Box::pin(std::future::ready(writing.push(Record::Stored {
+                    key,
+                    value: stored.into(),
+                })))
             })
             .await
             .map_err(|error: StoreError| error.to_string())

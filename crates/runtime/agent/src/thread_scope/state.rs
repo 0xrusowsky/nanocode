@@ -1063,7 +1063,7 @@ impl ThreadState {
             } => self.patched(state, *base, edits, *revision),
             Record::Stored { key, value } => {
                 self.stored
-                    .insert(Arc::from(key.as_str()), Arc::from(value.as_str()));
+                    .insert(Arc::from(key.as_str()), Arc::clone(value));
                 Ok(())
             }
             Record::Hold { hold, key } => self.held(key, hold),

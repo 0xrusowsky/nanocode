@@ -235,7 +235,10 @@ fn keep_op(writing: &mut Writing, op: Op) -> Result<Point, StoreError> {
             )?;
             return Ok(Point::Progress);
         }
-        Op::Stored { key, value } => Record::Stored { key, value },
+        Op::Stored { key, value } => Record::Stored {
+            key,
+            value: value.into(),
+        },
         Op::Checkpoint {
             state,
             revision,

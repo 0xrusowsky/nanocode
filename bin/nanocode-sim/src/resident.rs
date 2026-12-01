@@ -21,7 +21,7 @@ pub fn probe(scope: &str, stored: &[(u64, String)], seq: u64, limit: Option<usiz
     let value = format!("a value the residency probe wrote after commit {seq}");
     let written = Record::Stored {
         key: key.clone(),
-        value: value.clone(),
+        value: value.clone().into(),
     };
     committed(&log, scope, seq, Some(written), &[]);
     assert!(
