@@ -246,7 +246,7 @@ impl HostServices for Services {
             if remote {
                 return Ok(Vec::new());
             }
-            Ok(computer::shared(computer::connect(computer).await.as_ref()))
+            Ok(computer::connect(computer).await)
         })
     }
 
