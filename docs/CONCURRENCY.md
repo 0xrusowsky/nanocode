@@ -45,6 +45,24 @@ Each invariant has a check in `bin/nanocode-sim` and a mutation that breaks it. 
 
 The simulator models the lease row, owners, the network and the database clock. It drives every transition, injects a crash after every step (before and after each CAS lands, between flush and release), and plays stale-epoch writes after every handoff. Under real load, the measurement is: no lock waits (sampled `wait_event_type = 'Lock'` and `pg_locks WHERE NOT granted`), no statement timeouts, throughput that grows with the number of owners, and handoff stall time.
 
+### Minimum write set
+
+`--scenario write_set` models a session that durably writes only what cannot be recreated: one binary gate record before each side-effecting tool batch and one before the user-visible reply, a head of (epoch, last, root), and a live context of the latest compaction summary plus the gates after it. It runs over a Postgres-shaped store (head compare-and-set, gate and chunk rows in one statement) and a Durable Objects-shaped store (one row per gate from a single writer), half the seeds each or one by `--store pg|do|do_shard`. `--layout current` runs today's write shape through the same checks. Each mutation is caught only by the invariant it targets.
+
+| Invariant | Sim check | Mutation |
+|---|---|---|
+| **D1** No acknowledged effect is lost (an accepted input, a reply the user saw, an executed external effect) after a crash at any store operation | to add | to add: `ack_input_before_gate`, `reply_before_gate`, `effect_before_gate` |
+| **D2** No duplicate turn per client message id, across compaction and crash | to add | to add: `dedupe_in_memory_only`, `compaction_forgets_ids` |
+| **D3** An external effect runs at most once per key; a lost result surfaces as an unknown result before the next model call | to add | to add: `redispatch_on_resume`, `unknown_not_surfaced`, `uncertain_retried_blind` |
+| **D4** A stale epoch never lands a gate reachable from the head | to add | to add: `cas_ignores_epoch`, `cas_ignores_last`, `do_two_instances` |
+| **D5** The request rendered after a resume equals the live render at every seq | after every durable gate, a resume from a copy of the store renders the same bytes as the live context | to add: `render_reorders`, `reproducible_ref_unverified`, `thinking_dropped_live_only` |
+| **D6** Plain bytes written per turn stay within the must-write payload plus the envelope maxima, with no derivable entry | to add | to add: `writes_intent`, `writes_event`, `writes_request`, `writes_snapshot`, `rewrites_tail` |
+| **D7** A crash-free turn writes one gate per side-effecting batch plus one | to add | to add: `gate_per_call`, `extra_gate_per_read_batch` |
+| **D8** Per-turn writes are equal at 200 to 6,400 turns for equal turn shapes; a resume reads at most the live bytes plus envelope | to add | to add: `resume_reads_from_start`, `head_holds_ref_list`, `compaction_never_rolls` |
+| **D9** Resume peak resident bytes stay within the largest chunk plus the index | to add | to add: `resume_collects_all` |
+| **D10** Power loss drops an unsynced suffix and tears the last value; D1-D9 still hold | to add | to add: `ack_before_sync`, `resume_trusts_torn_tail`, `head_before_records` |
+| **D11** Both store shapes run the identical suite | the store shape is picked per seed | to add: `do_shard_acks_before_flush` |
+
 ## Resident scopes
 
 Rule 1 gives every scope one writer. It doesn't keep that writer's state. When a host opens a log per request, it pays for the scope's whole history again on each one: load the snapshot, replay the tail, commit a claim, read sections that still live in old rows, then drop the handle. Leases don't prevent this. They decide who may write, not what stays in memory. So the scope runtime owns both: the lease, and the folded state for as long as the lease lasts.

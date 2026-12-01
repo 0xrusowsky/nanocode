@@ -645,6 +645,24 @@ default_table='
 1 kv_lease_twice pass --scenario kv_lease --twice
 1 canary_kv_lease_claim_steals_live canary:16 --scenario kv_lease --mutation claim_steals_live
 1 canary_kv_lease_claim_skips_grace canary:16 --scenario kv_lease --mutation claim_skips_grace
+4 write_set pass --scenario write_set
+1 write_set_twice pass --scenario write_set --twice
+1 write_set_do pass --scenario write_set --store do
+1 write_set_scale pass:8:1:30 --scenario write_set --scale 1600
+# write_set records and disk
+
+# write_set store shapes
+
+# write_set workload, writer and world
+
+# write_set render and resume
+
+# write_set meter and scale
+
+# write_set current layout
+
+# write_set exhaustive gates
+
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice
 1 canary_scope_checkpoint_indexes_only canary:16 --scenario scope --mutation checkpoint_indexes_only

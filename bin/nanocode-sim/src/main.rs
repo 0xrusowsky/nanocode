@@ -54,6 +54,7 @@ mod imports;
 mod inboxstress;
 mod interpdrop;
 mod kvlease;
+mod writeset;
 mod lease;
 mod live;
 mod log;
@@ -172,6 +173,7 @@ use crate::{
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
     kvlease::{KvLeaseMutation, KvLeaseStats},
+    writeset::{WriteSetArgs, WriteSetMutation, WriteSetStats},
     lease::{LeaseMutation, LeaseStats},
     live::{LiveMutation, LiveStats},
     longthread::{LongThreadMutation, LongThreadStats},
@@ -279,6 +281,7 @@ enum Scenario {
     OneLogFacts,
     Migrated,
     KvLease,
+    WriteSet,
     Scope,
     ThreadScope,
     PgPool,
@@ -358,6 +361,7 @@ struct Args {
     one_log_facts: OneLogFactsMutation,
     migrated: MigratedMutation,
     kv_lease: KvLeaseMutation,
+    write_set: WriteSetArgs,
     scope: ScopeMutation,
     thread_scope: ThreadScopeMutation,
     pg_pool: PgPoolMutation,
@@ -379,7 +383,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|retention|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|spawn_burst|one_log_facts|migrated|kv_lease|write_set|scope|thread_scope|pg_pool|flips|admission|formats|memory] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -431,6 +435,7 @@ fn usage() -> ExitCode {
        one_log_facts: [--mutation {}]
        migrated: [--mutation {}]
        kv_lease: [--mutation {}]
+       write_set: [--mutation {}] [--store pg|do|do_shard] [--layout mws|current] [--subject model] [--scale TURNS]
        scope: [--mutation {}]
        thread_scope: [--mutation {}]
        pg_pool: [--mutation {}]
@@ -493,6 +498,7 @@ fn usage() -> ExitCode {
         OneLogFactsMutation::names(),
         MigratedMutation::names(),
         KvLeaseMutation::names(),
+        WriteSetMutation::names(),
         ScopeMutation::names(),
         ThreadScopeMutation::names(),
         PgPoolMutation::names(),
@@ -602,6 +608,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut one_log_facts = OneLogFactsMutation::None;
     let mut migrated = MigratedMutation::None;
     let mut kv_lease = KvLeaseMutation::None;
+    let mut write_set = WriteSetArgs::default();
     let mut scope = ScopeMutation::NONE;
     let mut thread_scope = ThreadScopeMutation::NONE;
     let mut pg_pool = PgPoolMutation::None;
@@ -643,7 +650,14 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--load" => scale.load = ScaleLoad::parse(rest.next()?)?,
             "--nodes" => scale.nodes = scale::parse_nodes(rest.next()?)?,
             "--calm" => turns.calm = true,
-            "--store" => whole.store = Some(StoreKind::parse(rest.next()?)?),
+            "--store" => {
+                let value = rest.next()?;
+                match StoreKind::parse(value) {
+                    Some(store) => whole.store = Some(store),
+                    None => write_set = write_set.store(value)?,
+                }
+            }
+            flag if WriteSetArgs::takes(flag) => write_set = write_set.set(flag, rest.next()?)?,
             "--deferred-start" => whole.deferred_start = true,
             "--wire" => whole.wire = WireKind::parse(rest.next()?)?,
             "--children" => whole.children = ChildMode::parse(rest.next()?)?,
@@ -738,6 +752,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "one_log_facts" => Scenario::OneLogFacts,
                     "migrated" => Scenario::Migrated,
                     "kv_lease" => Scenario::KvLease,
+                    "write_set" => Scenario::WriteSet,
                     "scope" => Scenario::Scope,
                     "thread_scope" => Scenario::ThreadScope,
                     #[cfg(unix)]
@@ -843,6 +858,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Holds, Some(name)) => holds = HoldsMutation::parse(name)?,
         (Scenario::Migrated, Some(name)) => migrated = MigratedMutation::parse(name)?,
         (Scenario::KvLease, Some(name)) => kv_lease = KvLeaseMutation::parse(name)?,
+        (Scenario::WriteSet, Some(name)) => write_set.mutation = WriteSetMutation::parse(name)?,
         (Scenario::Scope, Some(name)) => scope = ScopeMutation::parse(name)?,
         (Scenario::ThreadScope, Some(name)) => {
             thread_scope = ThreadScopeMutation::parse(name)?;
@@ -952,6 +968,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         one_log_facts,
         migrated,
         kv_lease,
+        write_set,
         scope,
         thread_scope,
         pg_pool,
@@ -1126,6 +1143,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::KvLease {
         return kvlease::replay(seed, args.kv_lease);
+    }
+    if args.scenario == Scenario::WriteSet {
+        return writeset::replay(seed, args.write_set);
     }
     if args.scenario == Scenario::Scope {
         return scope::replay(seed, args.scope);
@@ -1565,6 +1585,7 @@ fn mutations() -> ExitCode {
     add("one_log_facts", OneLogFactsMutation::names());
     add("migrated", MigratedMutation::names());
     add("kv_lease", KvLeaseMutation::names());
+    add("write_set", WriteSetMutation::names());
     add("scope", ScopeMutation::names());
     add("thread_scope", ThreadScopeMutation::names());
     add("pg_pool", PgPoolMutation::names());
@@ -1664,6 +1685,7 @@ struct Totals {
     one_log_facts_totals: OneLogFactsStats,
     migrated_totals: MigratedStats,
     kv_lease_totals: KvLeaseStats,
+    write_set_totals: WriteSetStats,
     scope_totals: ScopeStats,
     thread_scope_totals: ThreadScopeStats,
     pg_pool_totals: PgPoolStats,
@@ -1742,6 +1764,7 @@ impl Totals {
         self.one_log_facts_totals.add(&other.one_log_facts_totals);
         self.migrated_totals.add(&other.migrated_totals);
         self.kv_lease_totals.add(&other.kv_lease_totals);
+        self.write_set_totals.add(&other.write_set_totals);
         self.scope_totals.add(&other.scope_totals);
         self.thread_scope_totals.add(&other.thread_scope_totals);
         self.pg_pool_totals.add(&other.pg_pool_totals);
@@ -2085,6 +2108,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.kv_lease_totals,
+        ),
+        Scenario::WriteSet => writeset::judge(
+            seed,
+            args.write_set,
+            args.twice,
+            args.options.verbose,
+            &mut totals.write_set_totals,
         ),
         Scenario::Scope => scope::judge(
             seed,
@@ -2434,6 +2464,7 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Holds && args.holds != HoldsMutation::None)
         || (args.scenario == Scenario::Migrated && args.migrated != MigratedMutation::None)
         || (args.scenario == Scenario::KvLease && args.kv_lease != KvLeaseMutation::None)
+        || (args.scenario == Scenario::WriteSet && args.write_set.experiment())
         || (args.scenario == Scenario::Scope && args.scope != ScopeMutation::NONE)
         || (args.scenario == Scenario::ThreadScope
             && args.thread_scope != ThreadScopeMutation::NONE)
@@ -2552,6 +2583,7 @@ fn main() -> ExitCode {
         one_log_facts_totals,
         migrated_totals,
         kv_lease_totals,
+        write_set_totals,
         scope_totals,
         thread_scope_totals,
         pg_pool_totals,
@@ -2978,6 +3010,16 @@ fn main() -> ExitCode {
             args.twice,
             args.thread_scope,
             &thread_scope_totals,
+        );
+    }
+    if args.scenario == Scenario::WriteSet {
+        return writeset::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.write_set,
+            &write_set_totals,
         );
     }
     if args.scenario == Scenario::KvLease {
