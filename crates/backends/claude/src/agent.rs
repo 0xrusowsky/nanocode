@@ -6337,16 +6337,23 @@ impl State {
             self.steering
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
+        if self.turn_hold.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::HoldSubscribesFirst)
+        {
+            return Ok(!waiting().await?);
+        }
         let steered = self
             .steering
-            .call(move |turns| turns.get(&key).map(|turn| turn.preempt.subscribe()))
+            .call(move |turns| {
+                turns
+                    .get(&key)
+                    .filter(|turn| turn.pending.is_empty())
+                    .map(|turn| turn.preempt.subscribe())
+            })
             .await?;
         let Some(steered) = steered.filter(|_| !self.turn_hold.is_empty()) else {
             return Ok(!waiting().await?);
         };
-        if !waiting().await? {
-            return Ok(true);
-        }
         let holds = self
             .turn_hold
             .iter()
