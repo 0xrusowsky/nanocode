@@ -1,9 +1,14 @@
 pub mod formats;
 pub mod sim;
 
+mod content;
 mod dictionary;
 mod wire;
 
+pub use content::{
+    At, CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, ContentIndex, INLINE_MAX, Placed, WHOLE_MAX, chunks, cut,
+    hash,
+};
 pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
 };
