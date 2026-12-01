@@ -96,7 +96,7 @@ impl Model {
     }
 }
 
-fn codex_exec(number: usize, code: &str) -> String {
+pub(super) fn codex_exec(number: usize, code: &str) -> String {
     let id = format!("resp_identified{number}");
     let item = json!({
         "type": "custom_tool_call",

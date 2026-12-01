@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 mod identified;
 mod moved;
+mod persist;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -72,14 +73,16 @@ pub enum HostInterruptMutation {
     CodexIdentifiedRefused,
     ClaudeIdentifiedRefused,
     ReadyStopsRoot,
+    CodexNudgeReplyReplaces,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
+        Self::CodexNudgeReplyReplaces,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -89,6 +92,7 @@ impl HostInterruptMutation {
             Self::CodexIdentifiedRefused => "codex_identified_refused",
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
+            Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
         }
     }
 
@@ -113,6 +117,7 @@ impl HostInterruptMutation {
         });
         nanocode_backend_codex::sim::mutate(match self {
             Self::CodexIdentifiedRefused => CodexMutation::IdentifiedRefused,
+            Self::CodexNudgeReplyReplaces => CodexMutation::NudgeReplyReplacesFinal,
             _ => CodexMutation::None,
         });
         nanocode::claude::sim::mutate(match self {
@@ -937,6 +942,17 @@ fn simulate(seed: u64) -> Outcome {
                     failed.join("; ")
                 ));
             }
+        }
+    }
+    for follow_up in persist::FOLLOW_UPS {
+        let (failed, calls) = persist::simulate_case(seed, follow_up);
+        stats.model_calls += calls;
+        digest = fnv(digest, format!("persist {follow_up:?} {calls}").as_bytes());
+        if !failed.is_empty() {
+            wrong.push(format!(
+                "persistence reply {follow_up:?}: {}",
+                failed.join("; ")
+            ));
         }
     }
     Outcome {

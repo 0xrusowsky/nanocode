@@ -1077,6 +1077,19 @@ impl ModelRun {
                     continue;
                 }
                 let message = final_message.filter(|message| !message.trim().is_empty());
+                let nudged_final = match nudged_final {
+                    Some(nudged_final)
+                        if !crate::sim::mutated(crate::sim::Mutation::NudgeReplyReplacesFinal) =>
+                    {
+                        nanocode_trace::info!(
+                            target: "nanocode",
+                            model_call_index = call_index,
+                            "persistence notice answered without further work; keeping the final message before it"
+                        );
+                        return Ok(nudged_final);
+                    }
+                    nudged_final => nudged_final,
+                };
                 if message.is_none()
                     && let Some(checked_final) = checked_final.or(nudged_final)
                 {
