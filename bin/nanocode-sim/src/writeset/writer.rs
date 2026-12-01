@@ -960,6 +960,13 @@ fn restart(
             }
         };
         world.crash = None;
+        store::takeover(
+            run,
+            store,
+            &mut writer.epoch,
+            &mut writer.head,
+            workload.turns.len() as u64,
+        );
         owed(run, world, &writer.live, writer.head);
         let last = writer.head.last;
         world.durable.retain(|_, seq| *seq <= last);
