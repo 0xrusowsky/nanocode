@@ -197,6 +197,7 @@ impl RuntimeBackend for ClaudeHarness {
                 && spec.checkpoint.is_none()
                 && !matches!(settings.tools, Some(AgentTools::PerAgent(_)));
             let host = services.clone();
+            let mixed = !services.direct_code_tools().is_empty();
             let shared = services.shared_tools(remote).await?;
             if spec.model.family() != HarnessFamily::Claude {
                 return Err(NanocodeError::InvalidRequest(
@@ -319,7 +320,8 @@ impl RuntimeBackend for ClaudeHarness {
                     )
                 }
             });
-            builder = builder.code_only(!direct && (cfg!(not(target_family = "wasm")) || remote));
+            builder = builder
+                .code_only(!direct && !mixed && (cfg!(not(target_family = "wasm")) || remote));
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }

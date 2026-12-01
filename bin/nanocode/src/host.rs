@@ -532,6 +532,7 @@ pub struct HostConfig {
     pub max_output_tokens: Option<u32>,
     pub compact_instructions: bool,
     pub codex_direct: bool,
+    pub direct_tools: Vec<String>,
     pub codesign: bool,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<usize>,
@@ -949,7 +950,8 @@ impl Host {
             .claude(claude)
             .google(config.google.clone())
             .workspace(config.workspace.clone())
-            .tool_environment(config.clients.tool_environment.clone());
+            .tool_environment(config.clients.tool_environment.clone())
+            .direct_code_tools(config.direct_tools.clone());
         if !config.clients.mcp_servers.is_empty() {
             let mcp = config
                 .clients

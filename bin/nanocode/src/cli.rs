@@ -440,6 +440,10 @@ const SESSION: Group = Group::new(&[
         .long("codex-orchestration")
         .env("NANOCODE_CODEX_ORCHESTRATION")
         .help("How Codex models call tools: code-mode (the default, as Codex CLI does) or direct"),
+    Argument::value("direct_tools", "TOOLS", Parser::Text)
+        .long("direct-tools")
+        .env("NANOCODE_DIRECT_TOOLS")
+        .help("Comma-separated tools to offer as direct tool calls as well as inside Code Mode's exec, such as Edit,Write so Claude models edit files without escaping them into JavaScript strings"),
     Argument::flag("no_codesign")
         .long("no-codesign")
         .env("NANOCODE_NO_CODESIGN")
@@ -974,6 +978,7 @@ pub struct SessionArgs {
     pub tool_output_token_limit: Option<u64>,
     pub lean_tool_arguments: bool,
     pub codex_orchestration: Option<CodexOrchestrationArg>,
+    pub direct_tools: Option<String>,
     pub no_codesign: bool,
     pub no_subagents: bool,
     pub subagents: bool,
@@ -1149,6 +1154,7 @@ impl SessionArgs {
             codex_orchestration: matches
                 .choice("codex_orchestration")
                 .map(|index| CodexOrchestrationArg::ALL[index]),
+            direct_tools: matches.text("direct_tools"),
             no_codesign: matches.flag("no_codesign"),
             no_subagents: matches.flag("no_subagents"),
             subagents: matches.flag("subagents"),
@@ -1199,6 +1205,7 @@ impl SessionArgs {
                 .or(root.tool_output_token_limit),
             lean_tool_arguments: self.lean_tool_arguments || root.lean_tool_arguments,
             codex_orchestration: self.codex_orchestration.or(root.codex_orchestration),
+            direct_tools: self.direct_tools.or(root.direct_tools),
             no_codesign: self.no_codesign || root.no_codesign,
             no_subagents: self.no_subagents || root.no_subagents,
             subagents: self.subagents || root.subagents,
