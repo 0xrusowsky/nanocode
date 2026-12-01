@@ -702,11 +702,10 @@ pub enum MemoryMutation {
     ResumableReadsHistory,
     RecordReadUncapped,
     ResponseIndexParsed,
-    ToolCallCopied,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -725,7 +724,6 @@ impl MemoryMutation {
         Self::ResumableReadsHistory,
         Self::RecordReadUncapped,
         Self::ResponseIndexParsed,
-        Self::ToolCallCopied,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -754,7 +752,6 @@ impl MemoryMutation {
             Self::ResumableReadsHistory => "resumable_reads_history",
             Self::RecordReadUncapped => "record_read_uncapped",
             Self::ResponseIndexParsed => "response_index_parsed",
-            Self::ToolCallCopied => "tool_call_copied",
         }
     }
 
@@ -799,7 +796,6 @@ impl MemoryMutation {
                     && entry.reads_back()
             }
             Self::ResponseIndexParsed => entry.responds() && entry.peak.is_some(),
-            Self::ToolCallCopied => entry.profiled(RECORD_PROFILE) && entry.peak.is_some(),
         }
     }
 
@@ -823,8 +819,7 @@ impl MemoryMutation {
             | Self::PlainsUnshared
             | Self::RecordReadUnreserved
             | Self::ResponseTypedKept
-            | Self::ResponseIndexParsed
-            | Self::ToolCallCopied => &["PEAK"],
+            | Self::ResponseIndexParsed => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
         }
@@ -848,7 +843,6 @@ impl MemoryMutation {
             Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
             Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
-            Self::ToolCallCopied => ClaudeMutation::ToolCallCopied,
             Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
     }
@@ -872,8 +866,7 @@ impl MemoryMutation {
             | Self::ResponseTypedKept
             | Self::ResumableReadsHistory
             | Self::RecordReadUncapped
-            | Self::ResponseIndexParsed
-            | Self::ToolCallCopied => TurnLogMutation::None,
+            | Self::ResponseIndexParsed => TurnLogMutation::None,
         }
     }
 

@@ -13,7 +13,7 @@ pub use self::ser::Serializer;
 pub use crate::map::Map;
 pub use crate::number::Number;
 
-pub use crate::raw::{to_raw_value, to_shared_raw_value, RawValue};
+pub use crate::raw::{to_raw_value, RawValue};
 
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub enum Value {

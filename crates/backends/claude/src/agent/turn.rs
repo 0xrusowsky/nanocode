@@ -13,7 +13,7 @@ pub(super) fn call_tool<'a>(
     Box::pin(async move {
         let (cursor, cancel, recovered) = control;
         let index = cursor.index;
-        state.emit_shared(
+        state.emit(
             events,
             AgentEventKind::ToolCall,
             event::ToolCall {
