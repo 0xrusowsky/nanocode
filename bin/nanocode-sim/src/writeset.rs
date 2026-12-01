@@ -9,6 +9,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 mod current;
 mod disk;
 mod meter;
+mod real_core;
 mod record;
 mod render;
 mod resume;
@@ -90,6 +91,7 @@ pub enum WriteSetMutation {
     Resume(resume::Mutation),
     Meter(meter::Mutation),
     Scale(scale::Mutation),
+    Core(real_core::Mutation),
 }
 
 impl WriteSetMutation {
@@ -107,6 +109,7 @@ impl WriteSetMutation {
         all.extend(resume::ALL.map(Self::Resume));
         all.extend(meter::ALL.map(Self::Meter));
         all.extend(scale::ALL.map(Self::Scale));
+        all.extend(real_core::ALL.map(Self::Core));
         all
     }
 
@@ -131,6 +134,7 @@ impl WriteSetMutation {
             Self::Resume(mutation) => mutation.name(),
             Self::Meter(mutation) => mutation.name(),
             Self::Scale(mutation) => mutation.name(),
+            Self::Core(mutation) => mutation.name(),
         }
     }
 
@@ -149,6 +153,7 @@ impl WriteSetMutation {
             Self::Resume(mutation) => mutation.target(),
             Self::Meter(mutation) => mutation.target(),
             Self::Scale(mutation) => mutation.target(),
+            Self::Core(mutation) => mutation.target(),
         })
     }
 
@@ -171,6 +176,7 @@ pub enum Layout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Subject {
     Model,
+    Core,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +217,7 @@ impl WriteSetArgs {
             "--subject" => {
                 self.subject = match value {
                     "model" => Subject::Model,
+                    "core" => Subject::Core,
                     _ => return None,
                 }
             }
@@ -364,7 +371,10 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
     let mut run = Run::new(seed, args);
     let turns = workload::turns(&mut run);
     match run.args.layout {
-        Layout::Mws => writer::drive(&mut run, &turns),
+        Layout::Mws => match run.args.subject {
+            Subject::Model => writer::drive(&mut run, &turns),
+            Subject::Core => real_core::drive(&mut run, &turns),
+        },
         Layout::Current => current::drive(&mut run, &turns),
     }
     meter::judge(&mut run);
@@ -410,6 +420,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.layout == Layout::Current {
         command.push_str(" --layout current");
+    }
+    if args.subject == Subject::Core {
+        command.push_str(" --subject core");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));

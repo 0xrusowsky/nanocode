@@ -649,6 +649,11 @@ default_table='
 1 write_set_twice pass --scenario write_set --twice
 1 write_set_do pass --scenario write_set --store do
 1 write_set_scale pass:8:1:30 --scenario write_set --scale 1600
+1 write_set_core pass --scenario write_set --subject core
+1 write_set_core_do pass --scenario write_set --subject core --store do
+1 canary_write_set_checksum_skipped canary:16 --scenario write_set --subject core --mutation checksum_skipped
+1 canary_write_set_torn_accepted canary:16 --scenario write_set --subject core --mutation torn_accepted
+1 canary_write_set_entry_rewritten canary:16 --scenario write_set --subject core --mutation entry_rewritten
 # write_set records and disk
 1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
 1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail
