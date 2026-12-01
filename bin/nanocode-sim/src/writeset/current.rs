@@ -1,7 +1,7 @@
 use super::{
     Invariant, Run,
-    meter::{GateMeter, TurnMeter},
-    record::{ENTRY_ENVELOPE_MAX, GATE_ENVELOPE_MAX},
+    meter::{GateMeter, ResumeMeter, TurnMeter},
+    record::{ENTRY_ENVELOPE_MAX, GATE_ENVELOPE_MAX, HASH_BYTES},
     store::StoreMeter,
     workload::{Call, Effect, Recording, Tool, Turn, Workload},
 };
@@ -23,6 +23,7 @@ const SNAPSHOT_ROWS: u64 = 64;
 const SNAPSHOT_TAIL_FACTOR: u64 = 2;
 const FOLD_CACHE_FACTOR: u64 = 2;
 const ROW_BYTES: u64 = 8 << 10;
+const CDC_MAX_BYTES: u64 = 32 << 10;
 
 #[derive(Default)]
 struct Commit {
@@ -233,13 +234,20 @@ impl Today {
         if self.context > workload.compact_at {
             self.context = len(&turn.summary);
         }
-        self.resume();
+        self.resume(run);
         self.turn += 1;
     }
 
-    const fn resume(&mut self) {
+    fn resume(&mut self, run: &mut Run) {
         let read = self.snapshot + self.tail_bytes + self.cached + JOURNAL_HEAD_BYTES + self.pool;
         self.store.read += read;
+        run.meter.resumes.push(ResumeMeter {
+            read,
+            live: self.context,
+            envelope: GATE_ENVELOPE_MAX as u64,
+            peak: read,
+            bound: CDC_MAX_BYTES + HASH_BYTES as u64 * self.messages,
+        });
     }
 }
 
