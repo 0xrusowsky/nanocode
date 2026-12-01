@@ -4757,6 +4757,26 @@ impl TurnLog {
         .await?
     }
 
+    pub async fn replayed_uncached(
+        &self,
+        state: &str,
+        head: u64,
+        bytes: u64,
+    ) -> Result<(), StoreError> {
+        let state = state.to_owned();
+        self.bounded(Kind::Plain, true, move |writing| {
+            Box::pin(async move {
+                writing.writer.live()?;
+                let fold = &mut writing.writer.fold;
+                if fold.next_fact().checked_sub(1) == Some(head) {
+                    fold.replayed_uncached(&state, bytes);
+                }
+                Ok(())
+            })
+        })
+        .await?
+    }
+
     pub async fn cached_state(&self, state: &str) -> Result<Option<FoldSnapshot>, StoreError> {
         let wanted = state.to_owned();
         let at = match self.read(move |fold| fold.cached_state(&wanted)).await? {

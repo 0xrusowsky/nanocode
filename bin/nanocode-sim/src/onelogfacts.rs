@@ -8,8 +8,8 @@ use nanocode::{
 use nanocode_durability_core::{
     BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FactLog, FactLogs,
     FoldError, Folded, Input, InputKind, Intent, IntentTarget, Marker, ModelOut,
-    Outcome as Finished, OwnedFact, Seen, StateStore, TurnStatus, VALUE_INLINE_BYTES, commit_fact,
-    fold_facts,
+    Outcome as Finished, OwnedFact, Seen, StateStore, TurnStatus, VALUE_INLINE_BYTES, Value,
+    Values, commit_fact, fold_facts,
 };
 use nanocode_sync::block_on;
 use nanocode_tool_runtime::ToolInput;
@@ -49,6 +49,7 @@ const REFS_RELEASED_PPM: u64 = 500_000;
 const AHEAD_PPM: u64 = 500_000;
 const REFERRED_PPM: u64 = 500_000;
 const REFUSED_SCOPE: &str = "one_log_facts:refused";
+const VALUE_BYTES_MAX: u64 = VALUES * VALUE_INLINE_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OneLogFactsMutation {
@@ -76,10 +77,11 @@ pub enum OneLogFactsMutation {
     ContentRefUngated,
     ContentRefDropped,
     ArchiveKeepsHead,
+    ReplayUncounted,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -104,6 +106,7 @@ impl OneLogFactsMutation {
         Self::ContentRefUngated,
         Self::ContentRefDropped,
         Self::ArchiveKeepsHead,
+        Self::ReplayUncounted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -138,6 +141,7 @@ impl OneLogFactsMutation {
             Self::ContentRefUngated => "content_ref_ungated",
             Self::ContentRefDropped => "content_ref_dropped",
             Self::ArchiveKeepsHead => "archive_keeps_head",
+            Self::ReplayUncounted => "replay_uncounted",
         }
     }
 
@@ -165,6 +169,7 @@ impl OneLogFactsMutation {
             Self::RememberedSkipsTail => facts_sim::Mutation::RememberedSkipsTail,
             Self::SiblingBlobsUnseen => facts_sim::Mutation::SiblingBlobsUnseen,
             Self::OpeningSkipsOwnTail => facts_sim::Mutation::OpeningSkipsOwnTail,
+            Self::ReplayUncounted => facts_sim::Mutation::ReplayUncounted,
             Self::None
             | Self::FoldReadsUnlogged
             | Self::FactsScanOnWriter
@@ -356,6 +361,7 @@ struct World {
     running: Vec<String>,
     stats: OneLogFactsStats,
     shape: String,
+    opened: bool,
 }
 
 struct Outcome {
@@ -612,6 +618,9 @@ impl World {
         let before = live.values().len();
         let (live, seq) = block_on(commit_fact(self.facts(), live, fact))
             .map_err(|error| format!("commit a fact: {error}"))?;
+        if std::mem::take(&mut self.opened) {
+            self.check_replayed(live.values())?;
+        }
         self.durable = self.expected;
         self.stats.facts += 1;
         self.stats.blobs += live.values().len().saturating_sub(before) as u64;
@@ -693,6 +702,50 @@ impl World {
         Ok(())
     }
 
+    fn check_replayed(&self, values: &Values) -> Result<(), String> {
+        let log = self.log.as_ref().expect("the facts log is open");
+        let cached = block_on(log.read(|fold| {
+            fold.host(&nanocode_turnlog::cache_key(SCOPE))
+                .and_then(|value| serde_json::from_str::<CachedAt>(value.get()).ok())
+                .map(|at| at.bytes)
+        }));
+        let Some(cached) = cached else {
+            return Ok(());
+        };
+        let replay = block_on(self.facts().replay_cached(Ledger::FAMILY, Ledger::FORMAT))
+            .map_err(|error| format!("replay the session's facts after an open: {error}"))?;
+        let mut bytes = 0_u64;
+        for (_, fact) in &replay.facts {
+            if !matches!(
+                fact,
+                Fact::ModelOut(_) | Fact::Intent(_) | Fact::EffectResult(_)
+            ) {
+                continue;
+            }
+            let measured: Result<_, std::convert::Infallible> = fact.try_map(
+                |value| {
+                    bytes += match value {
+                        Value::Inline(json) => json.get().len() as u64,
+                        Value::Blob(blob) => values
+                            .digest(*blob)
+                            .and_then(|digest| replay.blobs.get(digest))
+                            .map_or(0, |json| json.get().len() as u64),
+                    };
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            let Ok(_) = measured;
+        }
+        let bound = nanocode_turnlog::SNAPSHOT_RATIO as u64 * cached + VALUE_BYTES_MAX;
+        if bytes > bound {
+            return Err(format!(
+                "an open replays {bytes} bytes of facts past a {cached}-byte cached fold, past the {bound} its ratio holds"
+            ));
+        }
+        Ok(())
+    }
+
     fn check_scoped_inputs(&self) -> Result<(), String> {
         let log = self.log.as_ref().expect("the facts log is open");
         let turns = self.turns;
@@ -717,6 +770,7 @@ impl World {
             self.check_cached()?;
         }
         let remembering = self.stats.refolds % 3 == 0;
+        self.opened &= !remembering;
         for held in [self.live.as_ref(), self.stale.as_ref()]
             .into_iter()
             .flatten()
@@ -783,6 +837,7 @@ impl World {
         self.log = None;
         self.open()?;
         self.check_hosts()?;
+        self.opened = true;
         let applied = self
             .live
             .as_ref()
@@ -829,6 +884,7 @@ impl World {
         self.log = None;
         self.open()?;
         self.check_hosts()?;
+        self.opened = true;
         let after = self.live.as_ref().expect("the facts fold is live");
         let encode = |state: &Ledger| serde_json::to_string(state).expect("a ledger encodes");
         if after.seq() != before.seq() || encode(after.state()) != encode(before.state()) {
@@ -1179,6 +1235,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
             ..OneLogFactsStats::default()
         },
         shape: String::new(),
+        opened: false,
     };
     let steps = rng.range(STEPS.start, STEPS.end);
     let _ = nanocode_turnlog::sim::archived_past();

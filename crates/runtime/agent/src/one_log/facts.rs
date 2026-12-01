@@ -35,10 +35,11 @@ pub mod sim {
         NewChildReplaysHistory,
         SiblingBlobsUnseen,
         OpeningSkipsOwnTail,
+        ReplayUncounted,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 15] = [
+        pub const ALL: [Self; 16] = [
             Self::CommitBuffered,
             Self::UnseenSkipped,
             Self::IntentReplayed,
@@ -54,6 +55,7 @@ pub mod sim {
             Self::NewChildReplaysHistory,
             Self::SiblingBlobsUnseen,
             Self::OpeningSkipsOwnTail,
+            Self::ReplayUncounted,
         ];
 
         #[must_use]
@@ -75,6 +77,7 @@ pub mod sim {
                 Self::NewChildReplaysHistory => "new_child_replays_history",
                 Self::SiblingBlobsUnseen => "sibling_blobs_unseen",
                 Self::OpeningSkipsOwnTail => "opening_skips_own_tail",
+                Self::ReplayUncounted => "replay_uncounted",
             }
         }
 
@@ -157,6 +160,68 @@ fn wanted(fold: &Fold, facts: &[(u64, StoredFact)]) -> Vec<Digest> {
     wanted.into_iter().collect()
 }
 
+#[derive(Clone, Copy)]
+enum Counted {
+    Not,
+    PastStored,
+}
+
+struct Uncached {
+    inline: u64,
+    blobs: Vec<Digest>,
+}
+
+fn uncached(fold: &Fold, facts: &[(u64, StoredFact)], held: &[bool]) -> Uncached {
+    assert_eq!(
+        facts.len(),
+        held.len(),
+        "every replayed fact says whether a state holds it"
+    );
+    let mut uncached = Uncached {
+        inline: 0,
+        blobs: Vec::new(),
+    };
+    let mut measured_facts = 0_usize;
+    for ((_, fact), _) in facts.iter().zip(held).filter(|(_, held)| **held) {
+        measured_facts += 1;
+        let measured: Result<_, std::convert::Infallible> = fact.try_map(
+            |value| {
+                match value {
+                    Value::Inline(json) => uncached.inline += json.get().len() as u64,
+                    Value::Blob(blob) => uncached.blobs.extend(fold.values().digest(*blob)),
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        let Ok(_) = measured;
+    }
+    assert!(
+        measured_facts <= facts.len(),
+        "a replay measures only the facts it replayed"
+    );
+    uncached
+}
+
+fn uncached_bytes(
+    uncached: &Uncached,
+    blobs: &std::collections::BTreeMap<Digest, Box<RawValue>>,
+) -> u64 {
+    let held: u64 = uncached
+        .blobs
+        .iter()
+        .filter_map(|digest| blobs.get(digest))
+        .map(|json| json.get().len() as u64)
+        .sum();
+    let bytes = uncached.inline + held;
+    assert!(
+        bytes >= uncached.inline,
+        "a replay's bytes hold its inline values"
+    );
+    assert!(bytes >= held, "a replay's bytes hold its blobs");
+    bytes
+}
+
 pub(super) fn intended(fold: &Fold, call_id: &str) -> Option<String> {
     if sim::mutated(sim::Mutation::IntentCopied) {
         return None;
@@ -230,7 +295,7 @@ impl FactSink for Observed<'_> {
 
 impl OneLog {
     async fn replayed(&self, scope: &Scope) -> Result<Replay, StoreError> {
-        self.replayed_after(scope, None)
+        self.replayed_after(scope, None, Counted::Not)
             .await
             .map(|(replay, _)| replay)
     }
@@ -273,8 +338,14 @@ impl OneLog {
                 };
                 Ok((replay, head))
             }
-            Cached::Remembered(remembered) => self.replayed_after(scope, Some(remembered)).await,
-            Cached::Stored(stored) => self.replayed_after(scope, stored).await,
+            Cached::Remembered(remembered) => {
+                self.replayed_after(scope, Some(remembered), Counted::Not)
+                    .await
+            }
+            Cached::Stored(stored) => {
+                self.replayed_after(scope, stored, Counted::PastStored)
+                    .await
+            }
         }
     }
 
@@ -375,6 +446,7 @@ impl OneLog {
         &self,
         scope: &Scope,
         snapshot: Option<Snapshot>,
+        counted: Counted,
     ) -> Result<(Replay, u64), StoreError> {
         let mut after = snapshot.as_ref().map_or(0, |snapshot| snapshot.seq);
         if snapshot.is_some() && sim::mutated(sim::Mutation::CacheGap) {
@@ -385,22 +457,34 @@ impl OneLog {
             after = after.max(self.log.read(move |fold| unseen(fold, &held)).await);
         }
         let held = scope.clone();
-        let (facts, head) = self
+        let ((facts, stated), head) = self
             .log
-            .facts_through(after, Vec::new(), move |facts, seq, state, fact| {
-                if in_scope(&held, state, fact) {
-                    facts.push((seq, fact.clone()));
-                }
-            })
+            .facts_through(
+                after,
+                (Vec::new(), Vec::new()),
+                move |(facts, stated), seq, state, fact| {
+                    if in_scope(&held, state, fact) {
+                        facts.push((seq, fact.clone()));
+                        stated.push(state.is_some());
+                    }
+                },
+            )
             .await?;
-        let (facts, digests) = self
+        let (facts, digests, measured) = self
             .log
             .read(move |fold| {
                 let digests = wanted(fold, &facts);
-                (facts, digests)
+                let measured = uncached(fold, &facts, &stated);
+                (facts, digests, measured)
             })
             .await;
         let blobs = self.log.blobs(&digests).await?;
+        if matches!(counted, Counted::PastStored) && !sim::mutated(sim::Mutation::ReplayUncounted) {
+            let bytes = uncached_bytes(&measured, &blobs);
+            self.log
+                .replayed_uncached(&scope.state, head, bytes)
+                .await?;
+        }
         let replay = Replay {
             snapshot,
             facts,

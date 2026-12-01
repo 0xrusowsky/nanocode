@@ -5228,6 +5228,20 @@ impl Fold {
             .is_some_and(|bytes| *bytes > ratio * cached)
     }
 
+    pub(crate) fn replayed_uncached(&mut self, state: &str, bytes: u64) {
+        let counted = self.uncached.entry(state.to_owned()).or_default();
+        let before = *counted;
+        *counted = before.max(bytes);
+        assert!(
+            *counted >= before,
+            "a replay never lowers the bytes a state holds past its cached fold"
+        );
+        assert!(
+            *counted >= bytes,
+            "a replay counts every byte it read past the cached fold"
+        );
+    }
+
     pub fn cached_state(&self, state: &str) -> Result<Option<CachedFold>, StoreError> {
         let Some(value) = self.hosts.get(&cache_key(state)) else {
             return Ok(None);
