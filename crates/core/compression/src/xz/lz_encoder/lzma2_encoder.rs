@@ -228,6 +228,7 @@ impl Lzma2Encoder {
         }
         if self.compressed_size >= self.uncompressed_size {
             self.uncompressed_size += mf.read_ahead as usize;
+            self.lzma.copied(mf.read_ahead);
             mf.read_ahead = 0;
             self.header_uncompressed();
             self.need_state_reset = true;

@@ -237,6 +237,15 @@ impl LzmaEncoder {
         }
     }
 
+    pub(super) fn copied(&mut self, bytes: u32) {
+        let before = self.uncompressed_size;
+        self.uncompressed_size += u64::from(bytes);
+        assert!(
+            self.uncompressed_size >= before,
+            "an uncompressed chunk's bytes advance the position"
+        );
+    }
+
     fn position(&self) -> u32 {
         u32::try_from(self.uncompressed_size & u64::from(u32::MAX))
             .expect("the low 32 bits of a 64-bit value fit in 32 bits")
