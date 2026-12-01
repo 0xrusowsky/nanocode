@@ -145,6 +145,7 @@ pub trait Store {
     fn audit(&mut self) -> Audit;
     fn meter(&self) -> StoreMeter;
     fn fork(&self) -> Box<dyn Store>;
+    fn disk(&mut self) -> &mut Disk;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,10 +366,10 @@ impl Ops {
     }
 }
 
-pub fn open(shape: Shape, mutation: WriteSetMutation) -> Box<dyn Store> {
+pub fn open(shape: Shape, mutation: WriteSetMutation, seed: u64) -> Box<dyn Store> {
     match shape {
-        Shape::Pg => Box::new(PgStore::new(Disk::default(), mutation)),
-        Shape::Do | Shape::DoShard => Box::new(DoStore::new(Disk::default(), mutation)),
+        Shape::Pg => Box::new(PgStore::new(Disk::new(seed, mutation), mutation)),
+        Shape::Do | Shape::DoShard => Box::new(DoStore::new(Disk::new(seed, mutation), mutation)),
     }
 }
 
@@ -493,7 +494,7 @@ fn survives(run: &mut Run, store: &dyn Store, acked: u64) {
 
 fn twin(run: &mut Run, store: &dyn Store, landed: &[Request]) {
     let shape = run.shape.twin();
-    let mut twin = open(shape, WriteSetMutation::None);
+    let mut twin = open(shape, WriteSetMutation::None, run.seed);
     let Ok(head) = twin.claim() else {
         return;
     };

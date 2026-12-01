@@ -60,7 +60,7 @@ The simulator models the lease row, owners, the network and the database clock. 
 | **D7** A crash-free turn writes one gate per side-effecting batch plus one | to add | to add: `gate_per_call`, `extra_gate_per_read_batch` |
 | **D8** Per-turn writes are equal at 200 to 6,400 turns for equal turn shapes; a resume reads at most the live bytes plus envelope | to add | to add: `resume_reads_from_start`, `head_holds_ref_list`, `compaction_never_rolls` |
 | **D9** Resume peak resident bytes stay within the largest chunk plus the index | to add | to add: `resume_collects_all` |
-| **D10** Power loss drops an unsynced suffix and tears the last value; D1-D9 still hold | to add | to add: `ack_before_sync`, `resume_trusts_torn_tail`, `head_before_records` |
+| **D10** Power loss drops an unsynced suffix and tears the last value; D1-D9 still hold | before every gate, a copy of the store appends it and loses power at a random disk event: the unsynced writes keep a random prefix (same-table writes may reorder), the last kept value tears at a random byte and recovery drops a torn record; the resume must hold every gate answered durable, the in-flight gate whole or not at all, and no torn gate | `ack_before_sync` (a sync answers before its writes are durable), `resume_trusts_torn_tail` (recovery keeps a torn record), `head_before_records` (the Postgres head row commits before its gate row) |
 | **D11** Both store shapes run the identical suite | the store shape is picked per seed; every acknowledged gate replays into the other shape, which must accept each one and resume the same gates, last and root | to add: `do_shard_acks_before_flush` |
 
 ## Resident scopes

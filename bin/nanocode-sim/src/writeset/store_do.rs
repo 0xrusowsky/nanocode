@@ -219,6 +219,10 @@ impl Store for DoStore {
         }
     }
 
+    fn disk(&mut self) -> &mut Disk {
+        &mut self.disk
+    }
+
     fn fork(&self) -> Box<dyn Store> {
         Box::new(Self {
             disk: self.disk.clone(),

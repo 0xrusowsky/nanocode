@@ -1,23 +1,53 @@
 use std::collections::BTreeMap;
 
-use super::Invariant;
+use super::{
+    Invariant, Run, WriteSetMutation, record, render,
+    resume::{self, Live},
+    store::{Appended, Chunk, Store},
+};
+use crate::rng::{PPM, Rng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mutation {}
+pub enum Mutation {
+    AckBeforeSync,
+    ResumeTrustsTornTail,
+    HeadBeforeRecords,
+}
 
-pub const ALL: [Mutation; 0] = [];
+pub const ALL: [Mutation; 3] = [
+    Mutation::AckBeforeSync,
+    Mutation::ResumeTrustsTornTail,
+    Mutation::HeadBeforeRecords,
+];
 
-pub const COVERAGE: &[&str] = &[];
+pub const COVERAGE: &[&str] = &[
+    "power_loss",
+    "power_after_ack",
+    "power_dropped",
+    "power_torn",
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        match self {}
+        match self {
+            Self::AckBeforeSync => "ack_before_sync",
+            Self::ResumeTrustsTornTail => "resume_trusts_torn_tail",
+            Self::HeadBeforeRecords => "head_before_records",
+        }
     }
 
     pub const fn target(self) -> Invariant {
-        match self {}
+        match self {
+            Self::AckBeforeSync | Self::ResumeTrustsTornTail | Self::HeadBeforeRecords => {
+                Invariant::D10
+            }
+        }
     }
 }
+
+const LABEL: &str = "write_set_disk";
+const REORDER_PPM: u64 = PPM / 2;
+const SWAP_PPM: u64 = PPM / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
@@ -26,32 +56,170 @@ pub struct Key {
     pub b: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
+struct Write {
+    key: Key,
+    before: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct Event {
+    put: Option<Write>,
+    unsynced: Vec<Write>,
+    acked: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Loss {
+    pub at: usize,
+    pub events: usize,
+    pub unsynced: usize,
+    pub dropped: usize,
+    pub torn: bool,
+    pub reordered: bool,
+}
+
+#[derive(Clone)]
 pub struct Disk {
     state: BTreeMap<Key, Vec<u8>>,
-    unsynced: Vec<(Key, Option<Vec<u8>>)>,
+    unsynced: Vec<Write>,
+    acked: usize,
+    seed: u64,
+    rng: Rng,
+    lazy: bool,
+    trust: bool,
+    journal: Option<Vec<Event>>,
     pub written: u64,
     pub syncs: u64,
 }
 
 impl Disk {
+    pub fn new(seed: u64, mutation: WriteSetMutation) -> Self {
+        Self {
+            state: BTreeMap::new(),
+            unsynced: Vec::new(),
+            acked: 0,
+            seed,
+            rng: Rng::derive(seed, LABEL),
+            lazy: mutation == WriteSetMutation::Disk(Mutation::AckBeforeSync),
+            trust: mutation == WriteSetMutation::Disk(Mutation::ResumeTrustsTornTail),
+            journal: None,
+            written: 0,
+            syncs: 0,
+        }
+    }
+
+    fn event(&mut self, put: Option<Write>) {
+        if let Some(journal) = &mut self.journal {
+            journal.push(Event {
+                put,
+                unsynced: self.unsynced.clone(),
+                acked: self.acked,
+            });
+        }
+    }
+
     pub fn put(&mut self, key: Key, value: Vec<u8>) {
         self.written += value.len() as u64;
-        let before = self.state.insert(key, value);
-        self.unsynced.push((key, before));
+        let before = self.state.get(&key).cloned();
+        self.event(Some(Write {
+            key,
+            before: before.clone(),
+        }));
+        self.state.insert(key, value);
+        self.unsynced.push(Write { key, before });
     }
 
     pub fn sync(&mut self) {
-        self.unsynced.clear();
+        self.event(None);
+        if self.lazy {
+            self.unsynced.drain(..self.acked);
+            self.acked = self.unsynced.len();
+        } else {
+            self.unsynced.clear();
+        }
         self.syncs += 1;
     }
 
-    pub fn lose(&mut self) {
-        while let Some((key, before)) = self.unsynced.pop() {
-            match before {
-                Some(value) => self.state.insert(key, value),
-                None => self.state.remove(&key),
-            };
+    fn restore(&mut self, write: Write) {
+        match write.before {
+            Some(value) => self.state.insert(write.key, value),
+            None => self.state.remove(&write.key),
+        };
+    }
+
+    pub fn lose(&mut self) -> Loss {
+        let mut writes = std::mem::take(&mut self.unsynced);
+        self.acked = 0;
+        let mut loss = Loss {
+            unsynced: writes.len(),
+            ..Loss::default()
+        };
+        if writes.is_empty() {
+            return loss;
+        }
+        if self.rng.chance(REORDER_PPM) {
+            for at in 1..writes.len() {
+                let (left, right) = (writes[at - 1].key, writes[at].key);
+                if left.table == right.table && left != right && self.rng.chance(SWAP_PPM) {
+                    writes.swap(at - 1, at);
+                    loss.reordered = true;
+                }
+            }
+        }
+        let keep = usize::try_from(self.rng.below(writes.len() as u64 + 1))
+            .expect("a write count fits in usize");
+        let dropped = writes.split_off(keep);
+        loss.dropped = dropped.len();
+        for write in dropped.into_iter().rev() {
+            self.restore(write);
+        }
+        let Some(last) = writes.pop() else {
+            return loss;
+        };
+        let value = self
+            .state
+            .get_mut(&last.key)
+            .expect("a kept write is in the state");
+        let tear = usize::try_from(self.rng.below(value.len() as u64 + 1))
+            .expect("a value length fits in usize");
+        if tear < value.len() {
+            loss.torn = true;
+            for byte in &mut value[tear..] {
+                *byte ^= u8::try_from(self.rng.range(1, u64::from(u8::MAX)))
+                    .expect("a byte range fits in a byte");
+            }
+            if !self.trust {
+                self.restore(last);
+            }
+        }
+        loss
+    }
+
+    pub fn mark(&mut self) {
+        self.journal = Some(Vec::new());
+    }
+
+    pub fn power(&mut self, salt: u64) -> Loss {
+        self.rng = Rng::derive(self.seed ^ salt, LABEL);
+        let mut journal = self.journal.take().unwrap_or_default();
+        let events = journal.len();
+        let at = usize::try_from(self.rng.below(events as u64 + 1))
+            .expect("an event count fits in usize");
+        let mut back = journal.split_off(at);
+        if let Some(first) = back.first() {
+            self.unsynced = first.unsynced.clone();
+            self.acked = first.acked;
+        }
+        while let Some(event) = back.pop() {
+            if let Some(write) = event.put {
+                self.restore(write);
+            }
+        }
+        Loss {
+            at,
+            events,
+            ..self.lose()
         }
     }
 
@@ -75,5 +243,83 @@ impl Disk {
 
     pub fn bytes(&self) -> u64 {
         self.state.values().map(|value| value.len() as u64).sum()
+    }
+}
+
+pub struct Append<'a> {
+    pub epoch: u64,
+    pub seq: u64,
+    pub root: bool,
+    pub gate: &'a [u8],
+    pub chunks: &'a [Chunk],
+}
+
+pub fn power(run: &mut Run, store: &dyn Store, live: &Live, append: &Append<'_>) {
+    let Some(gate) = record::decode(append.gate, run.key) else {
+        return;
+    };
+    let mut fork = store.fork();
+    fork.disk().mark();
+    let answer = fork.append(
+        append.epoch,
+        append.seq,
+        append.root,
+        append.gate,
+        append.chunks,
+    );
+    if answer != Ok(Appended::Durable) {
+        return;
+    }
+    let loss = fork.disk().power(append.seq);
+    fork.crash();
+    run.checked(Invariant::D10);
+    run.cover("power_loss");
+    let acked = loss.at == loss.events;
+    if acked {
+        run.cover("power_after_ack");
+    }
+    if loss.dropped > 0 {
+        run.cover("power_dropped");
+    }
+    if loss.torn {
+        run.cover("power_torn");
+    }
+    run.count("power_losses", 1);
+    let Ok(resumed) = resume::resume(fork.as_mut(), run.key) else {
+        run.fail(
+            Invariant::D10,
+            "a resume after power loss crashed with no fault armed".to_owned(),
+        );
+        return;
+    };
+    let got = render::render(&resumed.live);
+    let mut next = live.clone();
+    next.apply(append.seq, gate);
+    let kept = resumed.head.last == append.seq && got == render::render(&next);
+    let lost = resumed.head.last + 1 == append.seq && got == render::render(live);
+    if resumed.torn > 0 {
+        run.fail(
+            Invariant::D10,
+            format!(
+                "resume after power loss at disk event {} of {} met {} torn gates at or below head {}",
+                loss.at, loss.events, resumed.torn, resumed.head.last
+            ),
+        );
+    } else if acked && !kept {
+        run.fail(
+            Invariant::D10,
+            format!(
+                "gate {} was answered durable but power loss after the answer left head {}",
+                append.seq, resumed.head.last
+            ),
+        );
+    } else if !kept && !lost {
+        run.fail(
+            Invariant::D10,
+            format!(
+                "power loss at disk event {} of {} during gate {} (reordered {}) left head {} over a live context that is neither before nor after it",
+                loss.at, loss.events, append.seq, loss.reordered, resumed.head.last
+            ),
+        );
     }
 }

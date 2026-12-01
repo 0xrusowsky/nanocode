@@ -1,6 +1,6 @@
 use super::{
     Invariant, WriteSetMutation,
-    disk::{Disk, Key},
+    disk::{self, Disk, Key},
     record::HASH_BYTES,
     store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
 };
@@ -204,12 +204,21 @@ fn land(
     let Some(mut head) = read_head(disk) else {
         return Appended::Fenced;
     };
-    let epoch_ok = head.epoch == request.epoch
-        || mutation == WriteSetMutation::Pg(Mutation::CasIgnoresEpoch);
+    let epoch_ok =
+        head.epoch == request.epoch || mutation == WriteSetMutation::Pg(Mutation::CasIgnoresEpoch);
     let last_ok =
         head.last + 1 == request.seq || mutation == WriteSetMutation::Pg(Mutation::CasIgnoresLast);
     if !epoch_ok || !last_ok {
         return Appended::Fenced;
+    }
+    if mutation == WriteSetMutation::Disk(disk::Mutation::HeadBeforeRecords) {
+        let early = Head {
+            last: request.seq,
+            root: if request.root { request.seq } else { head.root },
+            ..head
+        };
+        disk.put(HEAD_KEY, head_bytes(early));
+        disk.sync();
     }
     disk.put(
         Key {
@@ -373,6 +382,10 @@ impl Store for PgStore {
             disk: self.pages,
             ..self.ops.meter
         }
+    }
+
+    fn disk(&mut self) -> &mut Disk {
+        &mut self.disk
     }
 
     fn fork(&self) -> Box<dyn Store> {

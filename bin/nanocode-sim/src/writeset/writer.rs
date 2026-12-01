@@ -1,7 +1,7 @@
 use nanocode_digest::blake3;
 
 use super::{
-    Invariant, Run, WriteSetMutation,
+    Invariant, Run, WriteSetMutation, disk,
     record::{self, Block, Content, Entry, Gate, HASH_BYTES, ID_BYTES, InputClass, Kind, Status},
     render,
     resume::{self, Live},
@@ -123,6 +123,18 @@ impl Writer {
         run.meter.gate(&gate, bytes.len(), 0);
         run.mix(&bytes);
         let compaction = kind == Kind::Compaction;
+        disk::power(
+            run,
+            store,
+            &self.live,
+            &disk::Append {
+                epoch: self.epoch,
+                seq,
+                root: compaction,
+                gate: &bytes,
+                chunks: &[],
+            },
+        );
         loop {
             match store.append(self.epoch, seq, compaction, &bytes, &[])? {
                 Appended::Durable => break,
@@ -271,7 +283,7 @@ fn open(run: &mut Run, store: &mut dyn Store) -> Result<Writer, Crashed> {
 }
 
 pub fn drive(run: &mut Run, workload: &Workload) {
-    let mut store = store::open(run.shape, run.args.mutation);
+    let mut store = store::open(run.shape, run.args.mutation, run.seed);
     let Ok(mut writer) = open(run, store.as_mut()) else {
         run.fail(
             Invariant::D1,

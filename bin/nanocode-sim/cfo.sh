@@ -650,6 +650,9 @@ default_table='
 1 write_set_do pass --scenario write_set --store do
 1 write_set_scale pass:8:1:30 --scenario write_set --scale 1600
 # write_set records and disk
+1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
+1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail
+1 canary_write_set_head_before_records canary:16 --scenario write_set --store pg --mutation head_before_records
 
 # write_set store shapes
 1 write_set_pg pass --scenario write_set --store pg
