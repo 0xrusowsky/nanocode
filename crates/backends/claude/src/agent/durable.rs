@@ -2006,6 +2006,23 @@ impl crate::RecordSource for StoredRecords {
             / read_bytes_per_value_byte().max(1)
     }
 
+    fn hold(
+        &self,
+        bytes: u64,
+    ) -> crate::transport::layer::BoxFuture<'_, std::result::Result<crate::Hold, crate::ClaudeError>>
+    {
+        Box::pin(async move {
+            let held = self
+                .budget
+                .reserve(bytes)
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            assert_eq!(held.bytes(), bytes, "a chunk hold reserves its bytes");
+            let hold: crate::Hold = Box::new(held);
+            Ok(hold)
+        })
+    }
+
     fn read(
         &self,
         keys: Vec<Arc<str>>,
