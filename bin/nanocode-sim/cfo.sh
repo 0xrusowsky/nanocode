@@ -605,6 +605,7 @@ default_table='
 1 canary_one_log_facts_sibling_blobs_unseen canary:8 --scenario one_log_facts --mutation sibling_blobs_unseen
 1 canary_one_log_facts_opening_skips_own_tail canary:8 --scenario one_log_facts --mutation opening_skips_own_tail
 1 canary_one_log_facts_replay_uncounted canary:8 --scenario one_log_facts --mutation replay_uncounted
+1 canary_one_log_facts_replay_counts_own canary:8 --scenario one_log_facts --mutation replay_counts_own
 1 canary_one_log_facts_blobs_rescanned canary:8 --scenario one_log_facts --mutation blobs_rescanned
 1 canary_one_log_facts_cache_rescanned canary:8 --scenario one_log_facts --mutation cache_rescanned
 1 canary_one_log_facts_fact_rows_ignored canary:8 --scenario one_log_facts --mutation fact_rows_ignored

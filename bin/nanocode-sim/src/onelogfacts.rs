@@ -83,10 +83,11 @@ pub enum OneLogFactsMutation {
     CacheRescanned,
     FactRowsIgnored,
     FactRowsUnlisted,
+    ReplayCountsOwn,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 30] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -116,6 +117,7 @@ impl OneLogFactsMutation {
         Self::CacheRescanned,
         Self::FactRowsIgnored,
         Self::FactRowsUnlisted,
+        Self::ReplayCountsOwn,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -155,6 +157,7 @@ impl OneLogFactsMutation {
             Self::CacheRescanned => "cache_rescanned",
             Self::FactRowsIgnored => "fact_rows_ignored",
             Self::FactRowsUnlisted => "fact_rows_unlisted",
+            Self::ReplayCountsOwn => "replay_counts_own",
         }
     }
 
@@ -183,6 +186,7 @@ impl OneLogFactsMutation {
             Self::SiblingBlobsUnseen => facts_sim::Mutation::SiblingBlobsUnseen,
             Self::OpeningSkipsOwnTail => facts_sim::Mutation::OpeningSkipsOwnTail,
             Self::ReplayUncounted => facts_sim::Mutation::ReplayUncounted,
+            Self::ReplayCountsOwn => facts_sim::Mutation::ReplayCountsOwn,
             Self::None
             | Self::FoldReadsUnlogged
             | Self::FactsScanOnWriter
@@ -228,6 +232,7 @@ pub struct OneLogFactsStats {
     pub refs_refused: u64,
     pub archives: u64,
     pub fact_rows_read: u64,
+    pub recached: u64,
 }
 
 impl OneLogFactsStats {
@@ -257,6 +262,7 @@ impl OneLogFactsStats {
         self.refs_refused += other.refs_refused;
         self.archives += other.archives;
         self.fact_rows_read += other.fact_rows_read;
+        self.recached += other.recached;
     }
 }
 
@@ -381,7 +387,15 @@ struct World {
     stats: OneLogFactsStats,
     shape: String,
     opened: bool,
+    child_opened: Option<ChildOpened>,
     fact_rows: Rng,
+}
+
+struct ChildOpened {
+    read: u64,
+    cache: Option<String>,
+    cached: u64,
+    head: u64,
 }
 
 struct Outcome {
@@ -429,8 +443,26 @@ impl World {
             .ok_or_else(|| "a OneLog store offers no fact log".to_owned())?;
         let facts = logs.scoped(SCOPE, true);
         let child = logs.scoped(CHILD, false);
+        let _ = nanocode_turnlog::sim::facts_plain_read();
         let child_live = block_on(fold_facts::<Ledger>(&*child))
             .map_err(|error| format!("the child's facts fold on open: {error}"))?;
+        let read = nanocode_turnlog::sim::facts_plain_read();
+        let (cache, head) = block_on(log.read(|fold| {
+            (
+                fold.host(&nanocode_turnlog::cache_key(CHILD))
+                    .map(|value| value.get().to_owned()),
+                fold.next_fact() - 1,
+            )
+        }));
+        let cached = cache.as_deref().map_or(0, |value| {
+            serde_json::from_str::<CachedAt>(value).map_or(value.len() as u64, |at| at.bytes)
+        });
+        self.child_opened = Some(ChildOpened {
+            read,
+            cache,
+            cached,
+            head,
+        });
         self.child = Some(child);
         self.child_live = Some(child_live);
         let live = block_on(fold_facts::<Ledger>(&*facts))
@@ -603,9 +635,17 @@ impl World {
             content: None,
         });
         let child = Arc::clone(self.child.as_ref().expect("the child's fact log is open"));
+        let log = Arc::clone(self.log.as_ref().expect("the facts log is open"));
+        let opened = self
+            .child_opened
+            .take()
+            .filter(|opened| block_on(log.read(|fold| fold.next_fact() - 1)) == opened.head);
         let live = self.child_live.take().expect("the child's fold is live");
         let (live, _) = block_on(commit_fact(&*child, live, fact))
             .map_err(|error| format!("commit a child fact: {error}"))?;
+        if let Some(opened) = opened {
+            self.check_recached(&log, &opened)?;
+        }
         self.child_expected += 1;
         if live.state().applied != self.child_expected {
             return Err(format!(
@@ -719,6 +759,25 @@ impl World {
         self.stats.cached += 1;
         self.stats.skipped += snapshot.applied;
         self.stats.replayed += replay.facts.len() as u64;
+        Ok(())
+    }
+
+    fn check_recached(&mut self, log: &OneLog, opened: &ChildOpened) -> Result<(), String> {
+        let bound = nanocode_turnlog::SNAPSHOT_RATIO as u64 * opened.cached;
+        if opened.read <= bound {
+            return Ok(());
+        }
+        let cache = block_on(log.read(|fold| {
+            fold.host(&nanocode_turnlog::cache_key(CHILD))
+                .map(|value| value.get().to_owned())
+        }));
+        if cache == opened.cache {
+            return Err(format!(
+                "a child's open read {} bytes of sealed facts past its {}-byte cached fold, past the {bound} its ratio holds, yet its next commit kept that cache",
+                opened.read, opened.cached
+            ));
+        }
+        self.stats.recached += 1;
         Ok(())
     }
 
@@ -1292,6 +1351,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         },
         shape: String::new(),
         opened: false,
+        child_opened: None,
         fact_rows,
     };
     let steps = rng.range(STEPS.start, STEPS.end);

@@ -145,6 +145,7 @@ thread_local! {
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BLOBS_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CACHES_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FACTS_PLAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -327,6 +328,14 @@ pub fn caches_rescanned() -> u64 {
 
 pub(crate) fn cache_rescanned() {
     CACHES_RESCANNED.set(CACHES_RESCANNED.get() + 1);
+}
+
+pub fn facts_plain_read() -> u64 {
+    FACTS_PLAIN.replace(0)
+}
+
+pub(crate) fn facts_plain(bytes: u64) {
+    FACTS_PLAIN.set(FACTS_PLAIN.get() + bytes);
 }
 
 pub fn release_finished_index(released: bool) {

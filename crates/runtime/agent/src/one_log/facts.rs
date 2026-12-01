@@ -36,10 +36,11 @@ pub mod sim {
         SiblingBlobsUnseen,
         OpeningSkipsOwnTail,
         ReplayUncounted,
+        ReplayCountsOwn,
     }
 
     impl Mutation {
-        pub const ALL: [Self; 16] = [
+        pub const ALL: [Self; 17] = [
             Self::CommitBuffered,
             Self::UnseenSkipped,
             Self::IntentReplayed,
@@ -56,6 +57,7 @@ pub mod sim {
             Self::SiblingBlobsUnseen,
             Self::OpeningSkipsOwnTail,
             Self::ReplayUncounted,
+            Self::ReplayCountsOwn,
         ];
 
         #[must_use]
@@ -78,6 +80,7 @@ pub mod sim {
                 Self::SiblingBlobsUnseen => "sibling_blobs_unseen",
                 Self::OpeningSkipsOwnTail => "opening_skips_own_tail",
                 Self::ReplayUncounted => "replay_uncounted",
+                Self::ReplayCountsOwn => "replay_counts_own",
             }
         }
 
@@ -481,9 +484,15 @@ impl OneLog {
             })
             .await;
         let head = read.head();
+        let plain = read.plain();
         let blobs = self.log.blobs_read(&digests, read.into_blobs()).await?;
         if matches!(counted, Counted::PastStored) && !sim::mutated(sim::Mutation::ReplayUncounted) {
-            let bytes = uncached_bytes(&measured, &blobs);
+            let own = uncached_bytes(&measured, &blobs);
+            let bytes = if sim::mutated(sim::Mutation::ReplayCountsOwn) {
+                own
+            } else {
+                own.max(plain)
+            };
             self.log
                 .replayed_uncached(&scope.state, head, bytes)
                 .await?;

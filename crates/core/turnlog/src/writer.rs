@@ -4998,8 +4998,8 @@ impl TurnLog {
         let sealed_last = sealed.segments.last().map_or(0, |segment| segment.last);
         let mut scanned = Stats::default();
         let mut blobs = FactBlobs::default();
-        let through = if crate::sim::mutated(crate::sim::Mutation::FactsScanOnWriter) {
-            after
+        let (through, plain) = if crate::sim::mutated(crate::sim::Mutation::FactsScanOnWriter) {
+            (after, 0)
         } else {
             let host = crate::bound::bounded(&self.raw, self.within);
             sealed_facts(
@@ -5033,7 +5033,7 @@ impl TurnLog {
                     head >= sealed_last,
                     "a fold's facts reach past every sealed one"
                 );
-                Ok((kept, FactsRead { head, blobs }))
+                Ok((kept, FactsRead { head, blobs, plain }))
             })
         })
         .await?
@@ -5065,12 +5065,18 @@ impl TurnLog {
 pub struct FactsRead {
     head: u64,
     blobs: FactBlobs,
+    plain: u64,
 }
 
 impl FactsRead {
     #[must_use]
     pub const fn head(&self) -> u64 {
         self.head
+    }
+
+    #[must_use]
+    pub const fn plain(&self) -> u64 {
+        self.plain
     }
 
     #[must_use]
@@ -5982,7 +5988,7 @@ async fn sealed_facts(
     stats: &mut Stats,
     (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
-) -> Result<u64, StoreError> {
+) -> Result<(u64, u64), StoreError> {
     if after < sealed.floor && !crate::sim::mutated(crate::sim::Mutation::CompactedReadsEmpty) {
         return Err(StoreError::Compacted {
             after,
@@ -6066,10 +6072,11 @@ async fn sealed_facts(
         histogram.nc.turnlog.facts_scan_plain_bytes = plain
     });
     facts_scanned(site, scanned, rows, segments.len() as u64);
+    crate::sim::facts_plain(plain);
     let through = segments
         .last()
         .map_or(after, |segment| segment.last.max(after));
-    Ok(through)
+    Ok((through, plain))
 }
 
 impl Writing {
