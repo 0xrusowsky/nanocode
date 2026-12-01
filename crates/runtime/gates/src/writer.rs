@@ -21,6 +21,7 @@ pub struct Policy {
 pub enum GatesError {
     Fenced(Head),
     Uncommitted,
+    Stopped,
     Store(StoreError),
     Writer(WriterError),
     Live(LiveError),
@@ -37,6 +38,7 @@ impl fmt::Display for GatesError {
             Self::Uncommitted => {
                 f.write_str("the store did not commit the gate; send the same gate again")
             }
+            Self::Stopped => f.write_str("the session's owning task stopped"),
             Self::Store(error) => write!(f, "{error}"),
             Self::Writer(error) => write!(f, "{error}"),
             Self::Live(error) => write!(f, "{error}"),
