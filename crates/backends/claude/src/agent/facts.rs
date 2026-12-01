@@ -261,22 +261,61 @@ impl State {
         Ok(typed)
     }
 
+    async fn sent_digests(
+        &self,
+        messages: &[HistoryMessage],
+    ) -> Result<Vec<nanocode_durability::facts::Digest>> {
+        let encode = |message: &Message| serde_json::to_string(message).map_err(ClaudeError::from);
+        let mut live = Vec::with_capacity(messages.len());
+        for message in messages {
+            let digests = match message.reaches_wire_uncleared() {
+                true => self.original_digests(message).await?,
+                false => crate::WireMessage::digests(message, &encode).map_err(provider_error)?,
+            };
+            live.push(nanocode_durability::facts::Digest::from_bytes(
+                *digests.sent().as_bytes(),
+            ));
+        }
+        assert_eq!(
+            live.len(),
+            messages.len(),
+            "every live message has its sent digest"
+        );
+        Ok(live)
+    }
+
+    async fn original_digests(&self, message: &HistoryMessage) -> Result<crate::MessageDigests> {
+        let policy = self.policy.as_deref().ok_or_else(|| {
+            NanocodeError::InvalidRequest(
+                "a paged message needs its session's execution policy".into(),
+            )
+        })?;
+        let original = message
+            .paged_original()
+            .expect("a message that reaches the wire uncleared is paged");
+        let loaded = policy
+            .load_records(vec![nanocode_durability::EncodedPayload::from_key(
+                &original,
+            )])
+            .await?;
+        let [record] =
+            <[nanocode_durability::EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+                durable::recovery_error(format!(
+                    "loading a paged message returned {}",
+                    loaded.len()
+                ))
+            })?;
+        let json = record.json().map_err(provider_error)?;
+        Ok(crate::MessageDigests::of(json))
+    }
+
     async fn splice_indexed(
         &self,
         facts: &ClaudeFacts,
         known: usize,
         messages: &[HistoryMessage],
     ) -> Result<()> {
-        let encode = |message: &Message| serde_json::to_string(message).map_err(ClaudeError::from);
-        let live = messages
-            .iter()
-            .map(|message| {
-                crate::WireMessage::digests(message, &encode).map(|digests| {
-                    nanocode_durability::facts::Digest::from_bytes(*digests.sent().as_bytes())
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(provider_error)?;
+        let live = self.sent_digests(messages).await?;
         let (folded, open) = facts
             .read(move |fold| (fold.digests_from(known), !fold.unrendered().is_empty()))
             .await?;
