@@ -3734,7 +3734,7 @@ impl Follower {
         )
         .await?;
         fold.reopen(EVENT_GAP);
-        fold.release_blobs(next);
+        fold.keep_opened_blobs();
         let floor = Some(fold.last_event());
         let mut writer = Writer {
             bases: BTreeMap::new(),

@@ -4309,6 +4309,14 @@ impl Fold {
         self.released_end = end;
     }
 
+    pub(crate) fn keep_opened_blobs(&mut self) {
+        assert!(
+            self.released.is_empty(),
+            "an opened fold has released no blob"
+        );
+        self.released_through = self.next_fact() - 1;
+    }
+
     pub(crate) fn blob_body(&self, digest: &Digest) -> Option<Body> {
         self.bodies.get(digest.key().as_str()).copied()
     }
