@@ -606,6 +606,8 @@ default_table='
 1 canary_one_log_facts_replay_uncounted canary:8 --scenario one_log_facts --mutation replay_uncounted
 1 canary_one_log_facts_blobs_rescanned canary:8 --scenario one_log_facts --mutation blobs_rescanned
 1 canary_one_log_facts_cache_rescanned canary:8 --scenario one_log_facts --mutation cache_rescanned
+1 canary_one_log_facts_fact_rows_ignored canary:8 --scenario one_log_facts --mutation fact_rows_ignored
+1 canary_one_log_facts_fact_rows_unlisted canary:8 --scenario one_log_facts --mutation fact_rows_unlisted
 1 retention_seed_0 pass --scenario retention --seed 0
 1 retention_seed_1 pass --scenario retention --seed 1
 1 retention_seed_2 pass --scenario retention --seed 2

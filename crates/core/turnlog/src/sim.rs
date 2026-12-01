@@ -104,7 +104,18 @@ pub enum Mutation {
     LoadReadsDropped,
     BlobsRescanned,
     CacheRescanned,
+    FactRowsIgnored,
+    FactRowsUnlisted,
 }
+
+#[derive(Clone, Copy)]
+struct WrittenRow {
+    end: u64,
+    first: u64,
+    last: u64,
+}
+
+type WrittenRows = BTreeMap<String, BTreeMap<u64, WrittenRow>>;
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 thread_local! {
@@ -119,6 +130,10 @@ thread_local! {
     static RESPONDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FACT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FACT_ROWS_WRITTEN: std::cell::RefCell<WrittenRows> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static FACT_ROWS_STRAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FACT_ROWS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static APPENDED_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static APPENDS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BODIES_REWRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -340,6 +355,66 @@ pub fn release_model_out_refs(released: bool) {
     );
 }
 
+pub fn release_fact_rows(released: bool) {
+    FACT_ROWS.set(released);
+    assert_eq!(
+        FACT_ROWS.get(),
+        released,
+        "a seed's thread holds the fact row index it released"
+    );
+}
+
+pub fn forget_fact_rows() {
+    FACT_ROWS_WRITTEN.with_borrow_mut(BTreeMap::clear);
+    FACT_ROWS_STRAYED.set(0);
+    FACT_ROWS_TAKEN.set(0);
+    assert!(
+        FACT_ROWS_WRITTEN.with_borrow(BTreeMap::is_empty),
+        "a forgotten log holds no written fact rows"
+    );
+}
+
+pub(crate) fn fact_row_written(scope: &str, rows: std::ops::Range<u64>, first: u64, last: u64) {
+    assert!(!rows.is_empty(), "a written fact row spans a row");
+    assert!(first <= last, "a written fact row holds a fact");
+    FACT_ROWS_WRITTEN.with_borrow_mut(|written| {
+        written.entry(scope.to_owned()).or_default().insert(
+            rows.start,
+            WrittenRow {
+                end: rows.end,
+                first,
+                last,
+            },
+        );
+    });
+}
+
+pub(crate) fn fact_rows_read(
+    scope: &str,
+    rows: &[(u64, String)],
+    wanted: impl Fn(u64, u64) -> bool,
+) {
+    let strayed = FACT_ROWS_WRITTEN.with_borrow(|written| {
+        let held = written.get(scope);
+        rows.iter()
+            .filter(|(seq, _)| {
+                !held.is_some_and(|held| {
+                    held.range(..=*seq)
+                        .next_back()
+                        .is_some_and(|(_, row)| *seq < row.end && wanted(row.first, row.last))
+                })
+            })
+            .count() as u64
+    });
+    FACT_ROWS_STRAYED.set(FACT_ROWS_STRAYED.get() + strayed);
+    FACT_ROWS_TAKEN.set(FACT_ROWS_TAKEN.get() + rows.len() as u64);
+}
+
+#[must_use]
+pub fn fact_rows_strayed() -> (u64, u64) {
+    (FACT_ROWS_STRAYED.replace(0), FACT_ROWS_TAKEN.replace(0))
+}
+
 pub fn release_written_ahead(released: bool) {
     AHEAD.set(released);
     assert_eq!(
@@ -479,6 +554,7 @@ pub(crate) fn released(layout: crate::Layout) -> bool {
         crate::Layout::ModelOutRefs => REFERRING.get(),
         crate::Layout::IndexRuns => RUNNING.get(),
         crate::Layout::WrittenAhead => AHEAD.get(),
+        crate::Layout::FactRows => FACT_ROWS.get(),
     }
 }
 

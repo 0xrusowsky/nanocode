@@ -47,6 +47,7 @@ const ABANDON_PPM: u64 = 50_000;
 const HOST_KEYS: u64 = 3;
 const REFS_RELEASED_PPM: u64 = 500_000;
 const AHEAD_PPM: u64 = 500_000;
+const FACT_ROWS_PPM: u64 = 500_000;
 const REFERRED_PPM: u64 = 500_000;
 const REFUSED_SCOPE: &str = "one_log_facts:refused";
 const VALUE_BYTES_MAX: u64 = VALUES * VALUE_INLINE_BYTES as u64;
@@ -80,10 +81,12 @@ pub enum OneLogFactsMutation {
     ReplayUncounted,
     BlobsRescanned,
     CacheRescanned,
+    FactRowsIgnored,
+    FactRowsUnlisted,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -111,6 +114,8 @@ impl OneLogFactsMutation {
         Self::ReplayUncounted,
         Self::BlobsRescanned,
         Self::CacheRescanned,
+        Self::FactRowsIgnored,
+        Self::FactRowsUnlisted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -148,6 +153,8 @@ impl OneLogFactsMutation {
             Self::ReplayUncounted => "replay_uncounted",
             Self::BlobsRescanned => "blobs_rescanned",
             Self::CacheRescanned => "cache_rescanned",
+            Self::FactRowsIgnored => "fact_rows_ignored",
+            Self::FactRowsUnlisted => "fact_rows_unlisted",
         }
     }
 
@@ -187,7 +194,9 @@ impl OneLogFactsMutation {
             | Self::ContentRefDropped
             | Self::ArchiveKeepsHead
             | Self::BlobsRescanned
-            | Self::CacheRescanned => facts_sim::Mutation::None,
+            | Self::CacheRescanned
+            | Self::FactRowsIgnored
+            | Self::FactRowsUnlisted => facts_sim::Mutation::None,
         }
     }
 }
@@ -218,6 +227,7 @@ pub struct OneLogFactsStats {
     pub referred: u64,
     pub refs_refused: u64,
     pub archives: u64,
+    pub fact_rows_read: u64,
 }
 
 impl OneLogFactsStats {
@@ -246,6 +256,7 @@ impl OneLogFactsStats {
         self.referred += other.referred;
         self.refs_refused += other.refs_refused;
         self.archives += other.archives;
+        self.fact_rows_read += other.fact_rows_read;
     }
 }
 
@@ -370,6 +381,7 @@ struct World {
     stats: OneLogFactsStats,
     shape: String,
     opened: bool,
+    fact_rows: Rng,
 }
 
 struct Outcome {
@@ -843,6 +855,7 @@ impl World {
         self.child = None;
         self.child_live = None;
         self.log = None;
+        nanocode_turnlog::sim::release_fact_rows(self.fact_rows.chance(FACT_ROWS_PPM));
         self.open()?;
         self.check_hosts()?;
         self.opened = true;
@@ -890,6 +903,7 @@ impl World {
         self.child = None;
         self.child_live = None;
         self.log = None;
+        nanocode_turnlog::sim::release_fact_rows(self.fact_rows.chance(FACT_ROWS_PPM));
         self.open()?;
         self.check_hosts()?;
         self.opened = true;
@@ -1193,6 +1207,17 @@ fn rescanned() -> Result<(), String> {
     Ok(())
 }
 
+fn indexed(stats: &mut OneLogFactsStats) -> Result<(), String> {
+    let (strayed, read) = nanocode_turnlog::sim::fact_rows_strayed();
+    stats.fact_rows_read += read;
+    if strayed > 0 {
+        return Err(format!(
+            "a read of indexed sealed facts or blobs took {strayed} of {read} rows outside the indexed fact rows it wanted"
+        ));
+    }
+    Ok(())
+}
+
 fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     facts_sim::mutate(mutation.log_rule());
     nanocode_turnlog::sim::mutate(match mutation {
@@ -1210,6 +1235,8 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         OneLogFactsMutation::ArchiveKeepsHead => nanocode_turnlog::sim::Mutation::ArchiveKeepsHead,
         OneLogFactsMutation::BlobsRescanned => nanocode_turnlog::sim::Mutation::BlobsRescanned,
         OneLogFactsMutation::CacheRescanned => nanocode_turnlog::sim::Mutation::CacheRescanned,
+        OneLogFactsMutation::FactRowsIgnored => nanocode_turnlog::sim::Mutation::FactRowsIgnored,
+        OneLogFactsMutation::FactRowsUnlisted => nanocode_turnlog::sim::Mutation::FactRowsUnlisted,
         _ => nanocode_turnlog::sim::Mutation::None,
     });
     nanocode_durability_core::sim::mutate(match mutation {
@@ -1228,6 +1255,9 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     nanocode_turnlog::sim::release_model_out_refs(refers);
     let ahead = Rng::derive(seed, "one_log_facts-ahead").chance(AHEAD_PPM);
     nanocode_turnlog::sim::release_written_ahead(ahead);
+    let mut fact_rows = Rng::derive(seed, "one_log_facts-fact-rows");
+    nanocode_turnlog::sim::forget_fact_rows();
+    nanocode_turnlog::sim::release_fact_rows(fact_rows.chance(FACT_ROWS_PPM));
     let _ = nanocode_turnlog::sim::appended_max();
     let rows = usize::try_from(rng.range(SNAPSHOT_ROWS_MIN, SNAPSHOT_ROWS_MAX))
         .expect("a snapshot row count fits in usize");
@@ -1262,6 +1292,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         },
         shape: String::new(),
         opened: false,
+        fact_rows,
     };
     let steps = rng.range(STEPS.start, STEPS.end);
     let _ = nanocode_turnlog::sim::archived_past();
@@ -1275,6 +1306,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         wrong = world
             .step(&mut rng)
             .and_then(|()| rescanned())
+            .and_then(|()| indexed(&mut world.stats))
             .err()
             .map(|message| format!("step {step}: {message}"));
     }
@@ -1299,6 +1331,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         ));
     }
     nanocode_turnlog::sim::release_written_ahead(false);
+    nanocode_turnlog::sim::release_fact_rows(false);
     nanocode_turnlog::sim::release_model_out_refs(false);
     facts_sim::mutate(facts_sim::Mutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
