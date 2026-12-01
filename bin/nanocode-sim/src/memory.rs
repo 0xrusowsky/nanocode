@@ -1763,6 +1763,11 @@ impl Model {
         }
     }
 
+    pub(crate) fn thinking_sized(mut self, thinking: (usize, usize), signature: (usize, usize), input: (usize, usize)) -> Self {
+        self.thought = Some(thought::Thought { thinking, signature, input });
+        self
+    }
+
     pub(crate) fn begin(&self, turn: u64) {
         self.turn.store(turn, Ordering::Release);
         self.round.store(0, Ordering::Release);

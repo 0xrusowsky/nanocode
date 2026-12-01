@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod cells;
+mod writeset;
 
 const THREAD: &str = "warm";
 const STATE: &str = "agent";
@@ -1404,6 +1405,9 @@ fn live_report(args: &[String]) -> std::process::ExitCode {
 }
 
 pub fn main(args: &[String]) -> std::process::ExitCode {
+    if args.iter().any(|arg| arg == "--writeset") {
+        return writeset::main(args);
+    }
     if args.iter().any(|arg| arg == "--live") {
         return live_report(args);
     }
