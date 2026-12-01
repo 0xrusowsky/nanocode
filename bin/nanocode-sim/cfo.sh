@@ -278,6 +278,7 @@ default_table='
 1 canary_steer_carry_ignores_earlier_read canary:40 --scenario steer_carry --mutation carry_ignores_earlier_read
 1 canary_steer_carry_ignores_pruned_receipts canary:40 --scenario steer_carry --mutation carry_ignores_pruned_receipts
 1 canary_steer_carry_codex_fact_dropped canary:20 --scenario steer_carry --mutation codex_fact_dropped
+1 canary_steer_carry_codex_render_turn_dropped canary:20 --scenario steer_carry --mutation codex_render_turn_dropped
 1 canary_steer_carry_gate_dropped canary:8 --scenario steer_carry --mutation carry_gate_dropped
 1 canary_steer_waits_round canary:8 --scenario steer_carry --mutation steer_waits_round
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read

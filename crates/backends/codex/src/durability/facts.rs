@@ -16,6 +16,7 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 #[doc(hidden)]
 pub struct CodexFacts {
     jobs: mpsc::UnboundedSender<Job>,
+    only: bool,
 }
 
 struct Owner {
@@ -102,7 +103,20 @@ impl CodexFacts {
     #[doc(hidden)]
     pub fn open(log: Arc<dyn FactLog>) -> Result<Self> {
         let jobs = spawn(Owner { log, folded: None })?;
-        Ok(Self { jobs })
+        Ok(Self { jobs, only: false })
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn keeping_only_facts(mut self, only: bool) -> Self {
+        self.only = only;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn keeps_only_facts(&self) -> bool {
+        self.only
     }
 
     async fn run<R: Send + 'static>(

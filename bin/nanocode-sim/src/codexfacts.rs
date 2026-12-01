@@ -4,7 +4,8 @@ use serde_json::Value;
 
 const RESPONSE_PREFIX: &str = "resp_carry";
 const FUNCTIONS_NAMESPACE: &str = "functions";
-const AUTHORED: [&str; 3] = ["{\"items\"", "{\"splice\"", "{\"prefix\""];
+pub const AUTHORED: [&str; 3] = ["{\"items\"", "{\"splice\"", "{\"prefix\""];
+pub const RENDERED: [&str; 1] = ["{\"logical_turn\""];
 
 pub struct Checked {
     pub calls: u64,
@@ -41,7 +42,8 @@ pub async fn check(
     log: &std::sync::Arc<nanocode::turnlog::OneLog>,
     state: &str,
     bodies: &[(String, bool)],
-    drop_decision: bool,
+    drop_decision: Option<&[&str]>,
+    exact: bool,
 ) -> Result<Checked, String> {
     let store = log.store();
     let logs = nanocode_durability_core::StateStore::facts(&store)
@@ -52,10 +54,10 @@ pub async fn check(
         .await
         .map_err(|error| format!("codex_facts_unreadable: {error}"))?;
     let mut facts: Vec<(u64, StoredFact)> = replay.facts;
-    if drop_decision
+    if let Some(kinds) = drop_decision
         && let Some(at) = facts
             .iter()
-            .position(|(_, fact)| matches!(fact, Fact::Decision(Decision::Backend(decision)) if AUTHORED.iter().any(|kind| decision.get().starts_with(kind))))
+            .position(|(_, fact)| matches!(fact, Fact::Decision(Decision::Backend(decision)) if kinds.iter().any(|kind| decision.get().starts_with(kind))))
     {
         facts.remove(at);
     }
@@ -106,9 +108,15 @@ pub async fn check(
                     facts[at].0
                 )
             })?;
-        let request = folded
-            .request()
-            .ok()
+        let rendered = folded.request().ok();
+        if exact && rendered.as_deref() != Some(body.as_bytes()) {
+            return Err(format!(
+                "codex_facts_body_differs: the fold of the log before response {number} (fact {}) renders {} where the model received {body}",
+                facts[at].0,
+                rendered.map_or_else(|| "nothing".to_owned(), |bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            ));
+        }
+        let request = rendered
             .and_then(|request| serde_json::from_slice::<Value>(&request).ok())
             .ok_or_else(|| {
                 format!(

@@ -51,6 +51,7 @@ pub enum CarryMutation {
     IgnoresEarlierRead,
     IgnoresPrunedReceipts,
     CodexFactDropped,
+    CodexRenderTurnDropped,
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
@@ -59,12 +60,13 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
         Self::IgnoresPrunedReceipts,
         Self::CodexFactDropped,
+        Self::CodexRenderTurnDropped,
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
@@ -85,6 +87,7 @@ impl CarryMutation {
             Self::IgnoresEarlierRead => "carry_ignores_earlier_read",
             Self::IgnoresPrunedReceipts => "carry_ignores_pruned_receipts",
             Self::CodexFactDropped => "codex_fact_dropped",
+            Self::CodexRenderTurnDropped => "codex_render_turn_dropped",
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
@@ -102,6 +105,7 @@ impl CarryMutation {
             Self::None
             | Self::CarryAsText
             | Self::CodexFactDropped
+            | Self::CodexRenderTurnDropped
             | Self::GateDropped
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
@@ -524,6 +528,7 @@ async fn carry_turn(
     let request = match mutation {
         CarryMutation::None
         | CarryMutation::CodexFactDropped
+        | CarryMutation::CodexRenderTurnDropped
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
@@ -582,6 +587,150 @@ enum Store {
     Kv,
     Log,
     PrunedKv,
+    FactsLog,
+}
+
+struct FactsOnly<S>(S);
+
+impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateStore for FactsOnly<S> {
+    fn child_scopes(&self) -> Option<Arc<dyn nanocode_durability_core::ChildScopes>> {
+        self.0.child_scopes()
+    }
+
+    fn memory_budgeted(&self) -> Option<Arc<dyn nanocode_durability_core::MemoryBudgeted>> {
+        self.0.memory_budgeted()
+    }
+
+    fn facts(&self) -> Option<Arc<dyn nanocode_durability_core::FactLogs>> {
+        self.0.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        true
+    }
+
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<Option<String>, nanocode_durability_core::StoreError>,
+    > {
+        self.0.read_record(state_id, key)
+    }
+
+    fn read_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        keys: &'a [String],
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<Vec<Option<String>>, nanocode_durability_core::StoreError>,
+    > {
+        self.0.read_records(state_id, keys)
+    }
+
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<nanocode_durability_core::StoredState, nanocode_durability_core::StoreError>,
+    > {
+        self.0.peek(state_id)
+    }
+
+    fn list_states<'a>(
+        &'a mut self,
+        limit: usize,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<Vec<String>, nanocode_durability_core::StoreError>,
+    > {
+        self.0.list_states(limit)
+    }
+
+    fn list_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<Vec<String>, nanocode_durability_core::StoreError>,
+    > {
+        self.0.list_records(state_id)
+    }
+
+    fn owner<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<Option<nanocode_durability_core::OwnerToken>, nanocode_durability_core::StoreError>,
+    > {
+        self.0.owner(state_id)
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: nanocode_durability_core::OwnerId,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<nanocode_durability_core::OwnedState, nanocode_durability_core::StoreError>,
+    > {
+        self.0.acquire(state_id, owner_id)
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a nanocode_durability_core::OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [nanocode_durability_core::StoreRecord],
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<u64, nanocode_durability_core::StoreError>>
+    {
+        self.0
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn commit<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a nanocode_durability_core::OwnerToken,
+        expected_revision: u64,
+        commit: nanocode_durability_core::StateCommit<'a>,
+    ) -> nanocode_durability_core::StoreFuture<
+        'a,
+        Result<nanocode_durability_core::Committed, nanocode_durability_core::StoreError>,
+    > {
+        self.0.commit(state_id, owner, expected_revision, commit)
+    }
+
+    fn collect_unreachable<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), nanocode_durability_core::StoreError>>
+    {
+        self.0.collect_unreachable(state_id)
+    }
+
+    fn flush(
+        &mut self,
+    ) -> nanocode_durability_core::StoreFuture<'_, Result<(), nanocode_durability_core::StoreError>>
+    {
+        self.0.flush()
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [nanocode_durability_core::StoreRecord],
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<bool, nanocode_durability_core::StoreError>>
+    {
+        self.0.put_records(state_id, records)
+    }
 }
 
 struct Case {
@@ -614,7 +763,7 @@ impl Media {
                     None,
                 ))
             }
-            Store::Log => {
+            Store::Log | Store::FactsLog => {
                 let host: Arc<dyn nanocode::turnlog::LogHost> =
                     Arc::new(SimHost::new(Arc::clone(&self.disk)));
                 let policy = nanocode::turnlog::Policy {
@@ -632,9 +781,12 @@ impl Media {
                     snapshot_rows: None,
                     wakes_max: None,
                 };
-                let parts = crate::onelog::parts(host, "sim", policy)
-                    .await
-                    .map_err(|error| format!("turn log: {error}"))?;
+                let parts = if store == Store::FactsLog {
+                    facts_only_parts(host, policy).await
+                } else {
+                    crate::onelog::parts(host, "sim", policy).await
+                }
+                .map_err(|error| format!("turn log: {error}"))?;
                 parts.log.settle_durably();
                 Ok((parts.store.clone(), Some(parts)))
             }
@@ -783,16 +935,23 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     if !run.wrong.is_empty() {
         return (run, calls);
     }
-    if case.store == Store::Log && case.backend == Backend::Codex {
+    if matches!(case.store, Store::Log | Store::FactsLog) && case.backend == Backend::Codex {
         let bodies = wire.bodies.get();
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
-            let (_, parts) = media.open(Store::Log).await?;
+            let (_, parts) = media.open(case.store).await?;
             let parts = parts.ok_or("a log store opened without its turn log")?;
             crate::codexfacts::check(
                 &parts.log,
                 SESSION,
                 &bodies,
-                mutation == CarryMutation::CodexFactDropped,
+                match mutation {
+                    CarryMutation::CodexFactDropped => Some(&crate::codexfacts::AUTHORED[..]),
+                    CarryMutation::CodexRenderTurnDropped => {
+                        Some(&crate::codexfacts::RENDERED[..])
+                    }
+                    _ => None,
+                },
+                case.store == Store::FactsLog,
             )
             .await
         });
@@ -869,6 +1028,21 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     (run, calls)
 }
 
+async fn facts_only_parts(
+    host: Arc<dyn nanocode::turnlog::LogHost>,
+    policy: nanocode::turnlog::Policy,
+) -> nanocode::durability::Result<nanocode::turnlog::Parts> {
+    let log = nanocode::turnlog::thread_scope_sim::open(host, "sim", policy).await?;
+    let store = nanocode::session_store(FactsOnly(log.store()))?.with_logged_prompts();
+    let journals = log.journals().await?;
+    Ok(nanocode::turnlog::Parts {
+        gate: log.gate(),
+        journals,
+        log,
+        store,
+    })
+}
+
 fn check_read(seed: u64, clock: &Arc<Clock>, media: &Media, store: Store) -> Option<bool> {
     let seen = Atom::new(None);
     let (_, result) = epoch(seed, clock, "steer_carry read", async {
@@ -918,6 +1092,16 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             crash: Crash::Never,
             store: Store::PrunedKv,
         });
+    }
+    for first in FIRSTS {
+        for crash in CRASHES {
+            cases.push(Case {
+                backend: Backend::Codex,
+                first,
+                crash,
+                store: Store::FactsLog,
+            });
+        }
     }
     for case in &cases {
         let (run, calls) = simulate_case(seed, case, mutation);

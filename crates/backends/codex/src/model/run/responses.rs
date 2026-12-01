@@ -142,6 +142,24 @@ impl ModelRun {
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
                     sent: sent.full().clone(),
+                    render: facts
+                        .keeps_only_facts()
+                        .then(|| {
+                            RenderTemplate::resolve(
+                                &self.config,
+                                model,
+                                effort,
+                                service_tier,
+                                factory.profile(),
+                            )
+                            .map(|template| (template, factory.profile().logical_turn()))
+                        })
+                        .transpose()
+                        .map_err(|error| {
+                            NanocodeError::InvalidExecutionPolicy(format!(
+                                "a Codex render template does not encode: {error}"
+                            ))
+                        })?,
                 },
             )
             .await?;

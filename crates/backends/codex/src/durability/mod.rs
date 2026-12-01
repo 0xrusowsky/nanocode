@@ -139,7 +139,7 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
                     .logs_facts()
                     .await
                     .map_err(nanocode_durability::agent_store_error)?;
-                let facts = CodexFacts::open(log)?;
+                let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
                 if let Some(snapshot) = based.as_ref().filter(|_| !logged) {
                     import_base(&facts, &state_id, snapshot).await?;
                 }
@@ -995,7 +995,8 @@ impl LazyExecution {
                             .logs_facts()
                             .await
                             .map_err(nanocode_durability::agent_store_error)?;
-                        let facts = CodexFacts::open(log)?;
+                        let facts =
+                            CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
                         if let Some(payload) = based.as_ref().filter(|_| !logged) {
                             import_payload(&facts, &owner, &record.session_id, payload).await?;
                         }

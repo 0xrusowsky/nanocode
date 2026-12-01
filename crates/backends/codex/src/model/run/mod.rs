@@ -32,7 +32,7 @@ use crate::client::{
     events::AgentEventKind,
     pricing::{ServiceTier, estimate_for_model},
     responses::{
-        ContentItem, FunctionOutputBody, MessageRole, RequestProfile, ResponseHistory,
+        ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, RequestProfile, ResponseHistory,
         ResponseItem, ToolDefinition, Usage,
     },
     tower::{

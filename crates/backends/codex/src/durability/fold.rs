@@ -10,7 +10,7 @@ use serde_json::{Map, Value, value::RawValue};
 
 use crate::client::{
     Prompt, PromptInput, UserInput,
-    responses::{ContentItem, ResponseItem},
+    responses::{ContentItem, RenderTemplate, ResponseHistory, ResponseItem, ResponsesInput},
     session::{TOOL_OUTPUT_TOKEN_LIMIT, folded_item, install_history_with_provenance},
 };
 
@@ -38,6 +38,8 @@ pub enum CodexDecision {
         items: Vec<ResponseItem>,
     },
     Prefix(Vec<ResponseItem>),
+    Render(Box<RenderTemplate>),
+    LogicalTurn(u64),
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -51,6 +53,15 @@ pub struct CodexFold {
     nested: BTreeSet<String>,
     abandoned: BTreeSet<String>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render: Option<Rendered>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Rendered {
+    template: Box<RenderTemplate>,
+    logical_turn: u64,
+    sent: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -151,6 +162,9 @@ impl DurableFold for CodexFold {
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
+        if let Some(rendered) = &self.render {
+            return self.render_request(rendered);
+        }
         let mut request = self
             .template
             .as_ref()
@@ -170,6 +184,29 @@ pub(crate) struct OpenCall {
 }
 
 impl CodexFold {
+    fn render_request(&self, rendered: &Rendered) -> Result<Vec<u8>, FoldError> {
+        let history = ResponseHistory::new(self.history.clone());
+        let continuation = self
+            .previous_response_id
+            .as_deref()
+            .zip(rendered.sent);
+        rendered
+            .template
+            .render(
+                ResponsesInput::history(&self.prefix, &history, None),
+                continuation,
+                rendered.logical_turn,
+            )
+            .map(String::into_bytes)
+            .map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
+    pub(crate) fn rendered_template(&self) -> Option<(&RenderTemplate, u64)> {
+        self.render
+            .as_ref()
+            .map(|rendered| (&*rendered.template, rendered.logical_turn))
+    }
+
     pub(crate) fn prefix(&self) -> &[ResponseItem] {
         &self.prefix
     }
@@ -301,6 +338,10 @@ impl CodexFold {
             .collect::<Vec<_>>();
         self.previous_response_id = Some(response.id);
         self.record(response.output, &format!("{seq}"));
+        let held = self.prefix.len() + self.history.len();
+        if let Some(rendered) = &mut self.render {
+            rendered.sent = Some(held);
+        }
         if !calls.is_empty() {
             self.phase = Phase::Tools {
                 model_out: seq,
@@ -456,8 +497,35 @@ impl CodexFold {
             CodexDecision::Splice { from, to, items } => self.splice(seq, *from, *to, items),
             CodexDecision::Prefix(items) => {
                 self.prefix.clone_from(items);
+                self.discontinue();
                 Ok(())
             }
+            CodexDecision::Render(template) => {
+                match &mut self.render {
+                    Some(rendered) => rendered.template.clone_from(template),
+                    None => {
+                        self.render = Some(Rendered {
+                            template: template.clone(),
+                            logical_turn: 0,
+                            sent: None,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            CodexDecision::LogicalTurn(turn) => {
+                let rendered = self.render.as_mut().ok_or_else(|| {
+                    rejected(seq, "a Codex logical turn arrived before its render template")
+                })?;
+                rendered.logical_turn = *turn;
+                Ok(())
+            }
+        }
+    }
+
+    fn discontinue(&mut self) {
+        if let Some(rendered) = &mut self.render {
+            rendered.sent = None;
         }
     }
 
@@ -483,6 +551,7 @@ impl CodexFold {
         }
         self.queued.clear();
         self.history.splice(from..to, items.iter().cloned());
+        self.discontinue();
         Ok(())
     }
 
@@ -554,6 +623,7 @@ impl CodexFold {
             &self.client_authored,
         );
         self.previous_response_id = None;
+        self.discontinue();
         Ok(())
     }
 }

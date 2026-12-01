@@ -43,6 +43,7 @@ struct Synced {
     to: usize,
     kept: usize,
     ready: bool,
+    render: (bool, bool),
 }
 
 pub(super) struct FactRequest {
@@ -50,6 +51,7 @@ pub(super) struct FactRequest {
     pub(super) tool_output_tokens: usize,
     pub(super) prefix: Arc<[ResponseItem]>,
     pub(super) sent: ResponseHistory,
+    pub(super) render: Option<(RenderTemplate, u64)>,
 }
 
 pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Result<()> {
@@ -58,8 +60,12 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         tool_output_tokens,
         prefix,
         sent,
+        render,
     } = request;
-    let (synced, template, prefix, sent) = facts
+    let render = render
+        .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
+        .transpose()?;
+    let (synced, template, prefix, sent, render) = facts
         .read(move |fold| {
             let items = sent.iter().collect::<Vec<_>>();
             let history = fold.history();
@@ -81,9 +87,18 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 to: history.len(),
                 kept,
                 ready: fold.ready(),
+                render: render.as_ref().map_or((false, false), |(_, encoded, turn)| {
+                    let held = fold.rendered_template();
+                    (
+                        held.is_none_or(|(held, _)| {
+                            serde_json::to_string(held).ok().as_deref() != Some(encoded.get())
+                        }),
+                        held.is_none_or(|(_, held)| held != *turn),
+                    )
+                }),
             };
             drop(items);
-            (synced, template, prefix, sent)
+            (synced, template, prefix, sent, render)
         })
         .await?;
     let sent = sent.iter().collect::<Vec<_>>();
@@ -98,6 +113,16 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         facts
             .commit(decided(CodexDecision::Prefix(prefix.to_vec())))
             .await?;
+    }
+    if let Some((template, _, turn)) = render {
+        if synced.render.0 {
+            facts
+                .commit(decided(CodexDecision::Render(Box::new(template))))
+                .await?;
+        }
+        if synced.render.1 {
+            facts.commit(decided(CodexDecision::LogicalTurn(turn))).await?;
+        }
     }
     if synced.from == synced.to && synced.ready {
         if sent.len() > synced.from {
