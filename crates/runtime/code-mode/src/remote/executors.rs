@@ -11,8 +11,8 @@ use super::HandPermission;
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     embedded::{
-        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, EmbeddedToolMode,
-        HandCalls, HostFuture,
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeObserver, CodeModeUpdate,
+        EmbeddedToolMode, HandCalls, HostFuture, NestedToolCall,
     },
 };
 
@@ -202,6 +202,115 @@ impl State {
             places
                 .cells
                 .retain(|(_, place)| place.as_deref() != Some(name));
+        }
+    }
+}
+
+struct Delivered<'o> {
+    observer: Option<&'o mut dyn CodeModeObserver>,
+    printed: String,
+    returned: Vec<String>,
+    running: Vec<(String, String)>,
+}
+
+impl<'o> Delivered<'o> {
+    #[must_use]
+    fn new(observer: Option<&'o mut dyn CodeModeObserver>) -> Self {
+        Self {
+            observer,
+            printed: String::new(),
+            returned: Vec::new(),
+            running: Vec::new(),
+        }
+    }
+
+    fn returned(call: &NestedToolCall) -> String {
+        let outcome = match call.structured_result.get("exit_code").and_then(Value::as_i64) {
+            Some(code) => format!("exit code {code}"),
+            None if call.success => "returned".to_owned(),
+            None => "failed".to_owned(),
+        };
+        let output = match &call.output {
+            crate::ToolOutputBody::Text(text) => text.clone(),
+            crate::ToolOutputBody::Content(content) => content
+                .iter()
+                .filter_map(|item| match item {
+                    crate::ToolOutputContent::InputText { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        format!(
+            "\n- {} {outcome} after {:.1} s:\n{}",
+            call.name,
+            std::time::Duration::from_nanos(call.duration_ns).as_secs_f64(),
+            output.trim_end()
+        )
+    }
+
+    #[must_use]
+    fn summary(&self) -> String {
+        let mut text = String::new();
+        if !self.printed.is_empty() {
+            text.push_str("\nThe script printed before this:\n");
+            text.push_str(self.printed.trim_end());
+        }
+        if !self.returned.is_empty() {
+            text.push_str(&format!(
+                "\n{} nested call(s) returned before this:",
+                self.returned.len()
+            ));
+            for returned in &self.returned {
+                text.push_str(returned);
+            }
+        }
+        if !self.running.is_empty() {
+            let names = self
+                .running
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "\nStill running, with an unknown outcome: {names}. Check what each did before calling it again."
+            ));
+        }
+        text
+    }
+}
+
+impl CodeModeObserver for Delivered<'_> {
+    fn update(&mut self, update: CodeModeUpdate<'_>) {
+        match &update {
+            CodeModeUpdate::NestedCallStarted { call_id, name, .. } => {
+                self.running.push(((*call_id).to_owned(), (*name).to_owned()));
+            }
+            CodeModeUpdate::NestedCallCompleted(call) => {
+                self.running.retain(|(call_id, _)| *call_id != call.call_id);
+                self.returned.push(Self::returned(call));
+            }
+            CodeModeUpdate::Notification(notification) => {
+                if !self.printed.is_empty() {
+                    self.printed.push('\n');
+                }
+                self.printed.push_str(&notification.text);
+            }
+        }
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.update(update);
+        }
+    }
+
+    fn completed(&mut self) {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.completed();
+        }
+    }
+
+    fn cell_terminated(&mut self, origin_call_id: &str, output: &str) {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.cell_terminated(origin_call_id, output);
         }
     }
 }
@@ -850,6 +959,16 @@ impl CodeModeExecutors {
         }
     }
 
+    fn failed_after(error: &CodeModeHostError, delivered: &Delivered<'_>) -> CodeModeExecution {
+        let mut execution = Self::failed(error);
+        if let crate::ToolOutputBody::Text(text) = &mut execution.output
+            && !crate::sim::mutated(crate::sim::Mutation::FailureDropsDelivered)
+        {
+            text.push_str(&delivered.summary());
+        }
+        execution
+    }
+
     fn unselected(&self) -> CodeModeHostError {
         CodeModeHostError::new(format!(
             "no hand is selected to run this session's scripts ({}); nothing was dispatched",
@@ -913,16 +1032,16 @@ impl CodeModeExecutors {
         let Some(host) = hand.host else {
             return Self::failed(&disconnected(&hand.name));
         };
-        let observer = observer.map(|observer| &mut *observer as &mut dyn CodeModeObserver);
-        match host
-            .execute_with_local_tools(source, context, tools, observer)
-            .await
-        {
+        let mut delivered = Delivered::new(observer);
+        let result = host
+            .execute_with_local_tools(source, context, tools, Some(&mut delivered))
+            .await;
+        match result {
             Ok(execution) => {
                 self.record(context.session_id(), Some(&hand.name), &execution);
                 execution
             }
-            Err(error) => Self::failed(&error),
+            Err(error) => Self::failed_after(&error, &delivered),
         }
     }
 
@@ -954,6 +1073,7 @@ impl CodeModeExecutors {
         let mut failure = self.unselected();
         let mut lost = None;
         let mut missing = None;
+        let mut delivered = Delivered::new(Some(observer));
         for (index, place) in places.into_iter().enumerate() {
             let Some(name) = place else {
                 continue;
@@ -966,7 +1086,7 @@ impl CodeModeExecutors {
                 }
             };
             match host
-                .wait_with_updates(input, context, &mut *observer as &mut dyn CodeModeObserver)
+                .wait_with_updates(input, context, &mut delivered)
                 .await
             {
                 Ok(execution)
@@ -985,7 +1105,7 @@ impl CodeModeExecutors {
             }
         }
         Ok(match lost {
-            Some(error) => Self::failed(&error),
+            Some(error) => Self::failed_after(&error, &delivered),
             None => missing.unwrap_or_else(|| Self::failed(&failure)),
         })
     }

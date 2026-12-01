@@ -15,7 +15,11 @@ use nanocode_code_mode::{
         CELL_JOURNAL_VERSION, CellJournal, CellJournalSink, CellJournalUpdate, CellJournals,
         CodeModeRuntime,
     },
-    embedded::{HostFuture, NestedToolCall, OwnedToolContext},
+    embedded::{
+        CodeModeExecution, CodeModeHost, CodeModeHostError, CodeModeNotification,
+        CodeModeObserver, CodeModeUpdate, HostFuture, NestedToolCall, OwnedToolContext,
+    },
+    remote::{CodeModeExecutors, HandRoute},
     sim::{Mutation as CodeModeMutation, mutate as mutate_code_mode, nested_overlap},
 };
 use nanocode_code_mode_engine::{
@@ -60,10 +64,11 @@ pub enum CellCallsMutation {
     TurnKeepsMetadata,
     HeldSkipsTools,
     UnsharedToolMetadata,
+    FailureDropsDelivered,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -78,6 +83,7 @@ impl CellCallsMutation {
         Self::TurnKeepsMetadata,
         Self::HeldSkipsTools,
         Self::UnsharedToolMetadata,
+        Self::FailureDropsDelivered,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -102,6 +108,7 @@ impl CellCallsMutation {
             Self::TurnKeepsMetadata => "turn_keeps_metadata",
             Self::HeldSkipsTools => "held_skips_tools",
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
+            Self::FailureDropsDelivered => "failure_drops_delivered",
         }
     }
 
@@ -304,6 +311,7 @@ const fn code_mode_mutation(mutation: CellCallsMutation) -> CodeModeMutation {
         CellCallsMutation::TurnKeepsCatalog => CodeModeMutation::TurnKeepsCatalog,
         CellCallsMutation::HeldSkipsTools => CodeModeMutation::HeldSkipsTools,
         CellCallsMutation::UnsharedToolMetadata => CodeModeMutation::UnsharedToolMetadata,
+        CellCallsMutation::FailureDropsDelivered => CodeModeMutation::FailureDropsDelivered,
         _ => CodeModeMutation::None,
     }
 }
@@ -873,6 +881,154 @@ fn admission(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
     Ok(())
 }
 
+const SEVERED_CALLS_MAX: u64 = 4;
+const SEVERED_ERRORS: [&str; 2] = [
+    "runner disconnected; the dispatched operation has an unknown outcome and was not retried",
+    "remote operation deadline elapsed; outcome unknown; cancellation requested; no retry",
+];
+
+struct Severed {
+    returned: Vec<NestedToolCall>,
+    running: Vec<String>,
+    printed: Option<String>,
+    error: &'static str,
+}
+
+impl CodeModeHost for Severed {
+    fn tool_definitions(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<nanocode_code_mode::ToolDefinition>, CodeModeHostError> {
+        Ok(Vec::new())
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _source: &'a str,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+        Box::pin(async { Err(CodeModeHostError::new(self.error)) })
+    }
+
+    fn execute_with_local_tools<'a>(
+        &'a self,
+        _source: &'a str,
+        context: ToolContext<'a>,
+        _tools: Vec<Arc<dyn nanocode_code_mode::Tool>>,
+        observer: Option<&'a mut dyn CodeModeObserver>,
+    ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+        Box::pin(async move {
+            if let Some(observer) = observer {
+                if let Some(printed) = &self.printed {
+                    observer.update(CodeModeUpdate::Notification(&CodeModeNotification::new(
+                        context.call_id(),
+                        printed.clone(),
+                    )));
+                }
+                for call in &self.returned {
+                    observer.update(CodeModeUpdate::NestedCallStarted {
+                        call_id: &call.call_id,
+                        name: &call.name,
+                        input: &call.input,
+                    });
+                    observer.update(CodeModeUpdate::NestedCallCompleted(call));
+                }
+                for (index, name) in self.running.iter().enumerate() {
+                    observer.update(CodeModeUpdate::NestedCallStarted {
+                        call_id: &format!("running-{index}"),
+                        name,
+                        input: &Value::Null,
+                    });
+                }
+            }
+            Err(CodeModeHostError::new(self.error))
+        })
+    }
+}
+
+struct Counted(u64);
+
+impl CodeModeObserver for Counted {
+    fn update(&mut self, _update: CodeModeUpdate<'_>) {
+        self.0 += 1;
+    }
+}
+
+fn severed_cell(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
+    mutate_code_mode(code_mode_mutation(mutation));
+    let mut rng = Rng::derive(seed, "cell_calls severed");
+    let returned = (0..rng.below(SEVERED_CALLS_MAX))
+        .map(|index| NestedToolCall {
+            call_id: format!("returned-{index}"),
+            name: format!("tool_{index}"),
+            input: Value::Null,
+            output: ToolOutputBody::Text(format!("DELIVERED-{seed}-{index}")),
+            structured_result: Value::Null,
+            success: rng.below(2) == 0,
+            started_after_ns: 0,
+            duration_ns: rng.below(OVERLAP_TICK_NS),
+            metadata: None,
+        })
+        .collect::<Vec<_>>();
+    let running = (0..rng.below(SEVERED_CALLS_MAX))
+        .map(|index| format!("pending_{index}"))
+        .collect::<Vec<_>>();
+    let printed = (rng.below(2) == 0).then(|| format!("PRINTED-{seed}"));
+    let error = SEVERED_ERRORS[usize::try_from(rng.below(2)).expect("an index fits in usize")];
+    let updates = u64::try_from(
+        returned.len() * 2 + running.len() + usize::from(printed.is_some()),
+    )
+    .expect("an update count fits in u64");
+    let expected = returned
+        .iter()
+        .map(|call| match &call.output {
+            ToolOutputBody::Text(text) => text.clone(),
+            ToolOutputBody::Content(_) => String::new(),
+        })
+        .chain(running.iter().cloned())
+        .chain(printed.iter().cloned())
+        .collect::<Vec<_>>();
+    let host: Arc<dyn CodeModeHost> = Arc::new(Severed {
+        returned,
+        running,
+        printed,
+        error,
+    });
+    let context = cell_context(&format!("cell-severed-{seed}"), "severed-exec");
+    let mut counted = Counted(0);
+    let execution = block(CodeModeExecutors::new().execute_on(
+        HandRoute {
+            name: Arc::from("severed"),
+            host: Some(host),
+        },
+        Vec::new(),
+        "text(1)",
+        context.as_context(),
+        Some(&mut counted),
+    ));
+    let ToolOutputBody::Text(text) = &execution.output else {
+        return Err("severed_cell: a failed cell answered content instead of text".to_owned());
+    };
+    if execution.success || !text.contains(error) {
+        return Err(format!(
+            "severed_cell: the cell lost to {error:?} answered success={} {text:?}",
+            execution.success
+        ));
+    }
+    if counted.0 != updates {
+        return Err(format!(
+            "severed_cell: the observer saw {} of {updates} updates",
+            counted.0
+        ));
+    }
+    if let Some(missing) = expected.iter().find(|mark| !text.contains(mark.as_str())) {
+        return Err(format!(
+            "failed_cell_keeps_delivered: the cell lost to {error:?} dropped {missing:?}, which reached the brain before it: {text:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     let mut rng = Rng::derive(seed, "cell_calls");
     let calls = rng.range(CALLS_MIN, CALLS_MAX);
@@ -923,6 +1079,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| shared)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
+        .and_then(|()| severed_cell(seed, mutation))
         .and_then(|()| {
             host.start_cell(
                 1,
