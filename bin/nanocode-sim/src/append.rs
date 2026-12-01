@@ -43,9 +43,10 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 const LOG_INSERT: &str = "INSERT INTO nanocode_log (scope, seq, body";
 const LOG_INSERT_DATA: &str = "INSERT INTO nanocode_log (scope, seq, body, data)";
 const ON_CONFLICT: &str = "ON CONFLICT (scope, seq) DO NOTHING";
-const END_GUARD: &str = "seq >= CAST($2::text AS BIGINT))";
+const END_GUARD: &str = "COALESCE((SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) < CAST($2::text AS BIGINT), true)";
 const LOG_EXTEND: &str = "UPDATE nanocode_log SET seq = ";
-const EXTEND_GUARD: &str = "seq > CAST($2::text AS BIGINT))";
+const EXTEND_GUARD: &str =
+    "(SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) <= CAST($2::text AS BIGINT)";
 const EXTEND_NEXT: &str = "CAST($3::text AS BIGINT) = CAST($2::text AS BIGINT) + 1";
 const INSERTED_GUARD: &str = "SELECT CAST(concat(";
 const ROWS_READ: &str = "SELECT CAST(seq AS TEXT)";
