@@ -273,6 +273,7 @@ impl Inner {
             started: AtomicBool::new(false),
             accepting: AtomicBool::new(true),
             calls: AtomicU32::new(0),
+            steered: AtomicU32::new(0),
             steers: Atom::default(),
             settled: Signal::new(),
             events: events.clone(),
@@ -822,6 +823,17 @@ impl Inner {
             if let Some(index) = steer.index {
                 state.progress.steers.push((index, call));
                 binds.push(index);
+            }
+            let steered = turn.steered.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut data = json!({
+                "steer_index": steer.index.unwrap_or(steered),
+                "instruction_bytes": steer.prompt.text_bytes(),
+            });
+            if let Some(id) = &steer.id {
+                data["message_id"] = json!(id);
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::RunSteeredMissing) {
+                emit(&turn.events, AgentEventKind::RunSteered, data);
             }
         }
         state.step += 1;

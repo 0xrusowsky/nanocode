@@ -624,6 +624,9 @@ impl Inner {
         } else if crate::sim::mutated(crate::sim::Mutation::RevisionForgotten) {
             state.progress.instruction_revision = None;
         }
+        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+            turn.calls.store(state.progress.calls, Ordering::SeqCst);
+        }
         self.retain_steers(&mut state, turn).await?;
         loop {
             self.rounds(&mut state, turn, recovering).await?;
@@ -664,7 +667,10 @@ impl Inner {
             let binds = self.inject_steers(state, turn);
             let called = self.reply(state, turn, &binds, !resumed).await?;
             resumed = false;
-            turn.calls.store(state.progress.calls, Ordering::SeqCst);
+            if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+                turn.calls.store(state.progress.calls, Ordering::SeqCst);
+            }
+            assert_eq!(turn.calls.load(Ordering::SeqCst), state.progress.calls);
             if called || !turn.steers.get().is_empty() {
                 continue;
             }
@@ -775,6 +781,10 @@ impl Inner {
     ) -> Result<bool> {
         let events = &turn.events;
         let index = state.progress.calls + 1;
+        assert!(turn.calls.load(Ordering::SeqCst) < index);
+        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+            turn.calls.store(index, Ordering::SeqCst);
+        }
         let step = format!("model-{index}");
         let replayed = self.begin_model(state, &step, index, advance).await?;
         self.bind_steers(turn, binds, index).await?;

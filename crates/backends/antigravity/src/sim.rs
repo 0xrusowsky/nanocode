@@ -26,6 +26,8 @@ pub enum Mutation {
     DefaultToolsMissing,
     CloseSkipped,
     ContentsCopied,
+    SteerBoundaryPerProcess,
+    RunSteeredMissing,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

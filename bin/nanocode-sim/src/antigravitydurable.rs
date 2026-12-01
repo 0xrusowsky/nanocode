@@ -5,6 +5,7 @@ mod delegation;
 mod notices;
 mod output;
 mod placement;
+mod steers;
 mod workspace;
 
 use std::{
@@ -91,10 +92,12 @@ pub enum AntigravityMutation {
     DefaultToolsMissing,
     CloseSkipped,
     StepsRepeat,
+    SteerBoundaryPerProcess,
+    RunSteeredMissing,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 35] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -128,6 +131,8 @@ impl AntigravityMutation {
         Self::DefaultToolsMissing,
         Self::CloseSkipped,
         Self::StepsRepeat,
+        Self::SteerBoundaryPerProcess,
+        Self::RunSteeredMissing,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -171,6 +176,8 @@ impl AntigravityMutation {
             Self::DefaultToolsMissing => "antigravity_default_tools_missing",
             Self::CloseSkipped => "antigravity_close_skipped",
             Self::StepsRepeat => "antigravity_steps_repeat",
+            Self::SteerBoundaryPerProcess => "antigravity_steer_boundary_per_process",
+            Self::RunSteeredMissing => "antigravity_run_steered_missing",
         }
     }
 
@@ -198,6 +205,8 @@ impl AntigravityMutation {
             Self::BusyIgnored => Production::BusyIgnored,
             Self::DefaultToolsMissing => Production::DefaultToolsMissing,
             Self::CloseSkipped => Production::CloseSkipped,
+            Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
+            Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
@@ -246,7 +255,9 @@ impl AntigravityMutation {
             | Self::BusyIgnored
             | Self::DefaultToolsMissing
             | Self::CloseSkipped
-            | Self::StepsRepeat => Types::None,
+            | Self::StepsRepeat
+            | Self::SteerBoundaryPerProcess
+            | Self::RunSteeredMissing => Types::None,
         }
     }
 
@@ -1200,6 +1211,11 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = defaults::simulate(seed);
     stats.cases += 1;
     stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = steers::simulate(seed);
+    stats.cases += 4;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

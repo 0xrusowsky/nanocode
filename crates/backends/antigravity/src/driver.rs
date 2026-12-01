@@ -113,6 +113,7 @@ pub(crate) struct Turn {
     pub(crate) started: AtomicBool,
     pub(crate) accepting: AtomicBool,
     pub(crate) calls: AtomicU32,
+    pub(crate) steered: AtomicU32,
     pub(crate) steers: Atom<Vec<Steer>>,
     pub(crate) settled: Signal,
     pub(crate) events: AgentEventPublisher,
