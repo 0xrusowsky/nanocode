@@ -85,12 +85,7 @@ impl ModelRun {
         let reasoning_mode = self.config.reasoning_mode;
         let service_tier = self.service_tier;
         let request_history = conversation.managed.generation_request();
-        let sent = evict_images(&request_history, model);
-        let sent = if self.config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
-            omit_reasoning(&sent)
-        } else {
-            sent
-        };
+        let sent = sent_history(&request_history, model, &self.config);
         let previous_response_id = sent.previous_response_id();
         let started_at = Instant::now();
         self.stats.model_calls += 1;
@@ -694,6 +689,19 @@ pub(super) fn record_model_response(span: &nanocode_trace::Span, response: &Turn
         "stream.inter_delta_stall_100ms.count",
         response.pipeline_stats.inter_delta_stall_100ms_count,
     );
+}
+
+pub(super) fn sent_history(
+    history: &RequestHistory,
+    model: Model,
+    config: &ModelConfig,
+) -> RequestHistory {
+    let sent = evict_images(history, model);
+    if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
+        omit_reasoning(&sent)
+    } else {
+        sent
+    }
 }
 
 fn omit_reasoning(history: &RequestHistory) -> RequestHistory {
