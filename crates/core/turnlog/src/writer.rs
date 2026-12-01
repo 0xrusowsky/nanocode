@@ -5352,6 +5352,16 @@ impl Writing {
                 metadata,
                 ..
             }) if value.get() != metadata.get() => Some(Digest::of(value.get().as_bytes())),
+            Fact::Input(Input {
+                kind: InputKind::Edit { .. },
+                value,
+                metadata,
+                ..
+            }) if value.get() != metadata.get()
+                && !crate::sim::mutated(crate::sim::Mutation::AheadEdited) =>
+            {
+                Some(Digest::of(value.get().as_bytes()))
+            }
             _ => None,
         };
         let named: Result<_, FoldError> = fact.try_map(
@@ -5442,7 +5452,8 @@ impl FactSink for Writing {
         );
         let key = digest.key().as_str().to_owned();
         let pointed = self.writer.fold.blob_body(digest).is_some()
-            && !crate::sim::mutated(crate::sim::Mutation::AheadRewritten);
+            && !crate::sim::mutated(crate::sim::Mutation::AheadRewritten)
+            && !crate::sim::mutated(crate::sim::Mutation::AheadEdited);
         if self.writer.fold.contains(&key) || pointed {
             return Ok(());
         }

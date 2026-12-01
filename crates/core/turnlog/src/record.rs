@@ -34,6 +34,10 @@ pub struct PartBlock {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Cancelling,
+    Edited {
+        edit: String,
+        edit_id: String,
+    },
     Finished {
         last: u64,
         outcome: Outcome,

@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nanocode_durability_core::{
     Digest, Fact, FactSink, Input, InputKind, Marker, OwnedFact, Snapshot, StoredFact,
@@ -30,6 +33,8 @@ const REOPEN_PPM: u64 = 250_000;
 const FAULT_PPM: u64 = 250_000;
 const LANDED_PPM: u64 = 500_000;
 const REPEAT_PPM: u64 = 300_000;
+const EDIT_PPM: u64 = 300_000;
+const EDIT_REPEAT_PPM: u64 = 500_000;
 const OWNED_PPM: u64 = 500_000;
 const OWNED_BYTES: usize = 1 << 10;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -42,6 +47,7 @@ pub struct AheadStats {
     pub cached: u64,
     pub prompts: u64,
     pub repeats: u64,
+    pub edits: u64,
     pub faults: u64,
     pub reopens: u64,
     pub appended_max: u64,
@@ -52,16 +58,20 @@ pub enum Huge {
     Blob,
     Owner,
     Prompt,
+    Edit,
 }
 
 impl Huge {
-    const ALL: [Self; 3] = [Self::Blob, Self::Owner, Self::Prompt];
+    const ALL: [Self; 4] = [Self::Blob, Self::Owner, Self::Prompt, Self::Edit];
 }
 
 pub fn forced() -> Option<Huge> {
     use crate::facts::{FactsMutation, mutated};
     if mutated(FactsMutation::AheadLinked) {
         return Some(Huge::Owner);
+    }
+    if mutated(FactsMutation::AheadEdited) {
+        return Some(Huge::Edit);
     }
     mutated(FactsMutation::AheadAdmitted).then_some(Huge::Prompt)
 }
@@ -73,6 +83,7 @@ pub struct Phase<'a> {
     pub forced: Option<Huge>,
     pub always_fault: bool,
     pub always_repeat: bool,
+    pub always_edit: bool,
 }
 
 struct World<'a> {
@@ -82,6 +93,7 @@ struct World<'a> {
     blobs: BTreeMap<Digest, Box<RawValue>>,
     owners: BTreeMap<String, String>,
     prompts: BTreeMap<String, Box<RawValue>>,
+    placed: BTreeSet<Digest>,
     cached: Option<Box<RawValue>>,
     stats: AheadStats,
 }
@@ -227,16 +239,9 @@ impl World<'_> {
     }
 
     fn admit(&mut self, value: Box<RawValue>) -> Result<(), String> {
-        let fresh = !self.blobs.contains_key(&Digest::of(value.get().as_bytes()))
-            && !self
-                .prompts
-                .values()
-                .any(|prompt| prompt.get() == value.get());
         let turn = format!("ahead-turn-{}", self.prompts.len());
+        self.place(&value);
         self.prompts.insert(turn.clone(), value.clone());
-        if fresh {
-            self.stats.prompts += 1;
-        }
         let metadata =
             RawValue::from_string(EMPTY_METADATA.to_owned()).map_err(|error| error.to_string())?;
         self.commit(move |writing| {
@@ -252,6 +257,71 @@ impl World<'_> {
                 .append_owned(None, &fact)
                 .map(drop)
                 .map_err(|error| format!("admit a prompt: {error}"))
+        })
+    }
+
+    fn place(&mut self, value: &RawValue) {
+        let digest = Digest::of(value.get().as_bytes());
+        if !self.blobs.contains_key(&digest) && self.placed.insert(digest) {
+            self.stats.prompts += 1;
+        }
+    }
+
+    fn edited(&mut self, bytes: usize) -> Result<(), String> {
+        let repeated = self.phase.always_edit || self.phase.rng.chance(EDIT_REPEAT_PPM);
+        let count = (self.blobs.len() + self.prompts.len()) as u64;
+        if !repeated || count == 0 {
+            return self.fresh_edit(bytes);
+        }
+        let index = usize::try_from(self.phase.rng.below(count)).expect("an index fits");
+        let value = self
+            .blobs
+            .values()
+            .chain(self.prompts.values())
+            .nth(index)
+            .cloned()
+            .expect("a repeated value is held");
+        self.edit(value)
+    }
+
+    fn fresh_edit(&mut self, bytes: usize) -> Result<(), String> {
+        let value =
+            to_raw_value(&text(self.phase.rng, bytes)).map_err(|error| error.to_string())?;
+        self.edit(value)
+    }
+
+    fn edit(&mut self, value: Box<RawValue>) -> Result<(), String> {
+        if self.prompts.is_empty() {
+            let first = to_raw_value(&text(self.phase.rng, VALUE_INLINE_BYTES))
+                .map_err(|error| error.to_string())?;
+            self.admit(first)?;
+        }
+        let count = self.prompts.len() as u64;
+        let index = usize::try_from(self.phase.rng.below(count)).expect("an index fits");
+        let turn = self
+            .prompts
+            .keys()
+            .nth(index)
+            .cloned()
+            .expect("an edited turn was admitted");
+        let edit_id = format!("ahead-edit-{}", self.stats.edits);
+        self.stats.edits += 1;
+        self.place(&value);
+        self.prompts.insert(turn.clone(), value.clone());
+        let metadata = to_raw_value(&edit_id).map_err(|error| error.to_string())?;
+        self.commit(move |writing| {
+            let fact: OwnedFact<Box<RawValue>> = Fact::Input(Input {
+                turn,
+                kind: InputKind::Edit { edit_id },
+                value,
+                metadata,
+                hand: None,
+                first: None,
+            });
+            writing
+                .append_owned(None, &fact)
+                .map(drop)
+                .map_err(|error| format!("edit a prompt: {error}"))
         })
     }
 
@@ -354,12 +424,13 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
         blobs: BTreeMap::new(),
         owners: BTreeMap::new(),
         prompts: BTreeMap::new(),
+        placed: BTreeSet::new(),
         cached: None,
         stats: AheadStats::default(),
     };
     let steps = world.phase.rng.range(STEPS_MIN, STEPS_MAX);
     let big = match world.phase.forced {
-        Some(Huge::Prompt) => Some(0),
+        Some(Huge::Prompt | Huge::Edit) => Some(0),
         _ => world.phase.big.then(|| world.phase.rng.below(steps)),
     };
     let huge = match world.phase.forced {
@@ -380,6 +451,8 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
             world.owner(bytes)?;
         } else if big == Some(step) && huge == Huge::Prompt {
             world.prompt(bytes)?;
+        } else if big == Some(step) && huge == Huge::Edit {
+            world.fresh_edit(bytes)?;
         } else if world.stats.blobs > 0 && world.phase.rng.chance(CACHE_PPM) {
             world.cache(bytes)?;
         } else {
@@ -390,6 +463,12 @@ pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
         {
             let json = json.clone();
             world.repeat(json)?;
+        }
+        if world.phase.always_edit || world.phase.rng.chance(EDIT_PPM) {
+            let range = small();
+            let bytes = usize::try_from(world.phase.rng.range(*range.start(), *range.end()))
+                .expect("a prompt size fits");
+            world.edited(bytes)?;
         }
         if world.phase.rng.chance(REOPEN_PPM) {
             world.reopen()?;

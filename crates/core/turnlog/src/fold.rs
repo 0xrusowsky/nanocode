@@ -5073,7 +5073,9 @@ impl Fold {
     }
 
     fn deferred_prompt(&self, input: &Input<Value>) -> Option<Digest> {
-        let (InputKind::Prompt, Value::Blob(blob)) = (&input.kind, &input.value) else {
+        let (InputKind::Prompt | InputKind::Edit { .. }, Value::Blob(blob)) =
+            (&input.kind, &input.value)
+        else {
             return None;
         };
         let digest = *self.values.digest(*blob)?;
@@ -5117,18 +5119,42 @@ impl Fold {
             InputKind::Steer { .. } => return Ok(()),
         };
         self.fold_in(&record, None)?;
+        self.prompted_by(input, deferred);
+        Ok(())
+    }
+
+    fn prompted_by(&mut self, input: &Input<Value>, deferred: Option<Digest>) {
+        let edit = matches!(input.kind, InputKind::Edit { .. });
         if let Some(blob) = deferred {
             self.unresolved.insert(input.turn.clone(), blob);
             self.lowered.insert(input.turn.clone());
+        } else if edit {
+            self.unresolved.remove(&input.turn);
+            self.lowered.remove(&input.turn);
         }
-        if let (InputKind::Prompt, Value::Blob(blob)) = (&input.kind, &input.value)
-            && let Some(blob) = self.values.digest(*blob).copied()
-        {
-            let body = self.blob_body(&blob);
-            self.prompted
-                .insert(input.turn.clone(), Prompted { blob, body });
+        let blob = match &input.value {
+            Value::Blob(blob) => self.values.digest(*blob).copied(),
+            Value::Inline(_) => None,
+        };
+        match blob {
+            Some(blob) => {
+                let body = self.blob_body(&blob);
+                self.prompted
+                    .insert(input.turn.clone(), Prompted { blob, body });
+            }
+            None if edit => {
+                self.prompted.remove(&input.turn);
+            }
+            None => {}
         }
-        Ok(())
+        assert!(
+            deferred.is_none() || self.prompted.contains_key(&input.turn),
+            "a deferred prompt names the blob it waits on"
+        );
+        assert!(
+            !edit || blob.is_some() == self.prompted.contains_key(&input.turn),
+            "an edited turn points at its new prompt's blob or at none"
+        );
     }
 
     #[must_use]
@@ -5871,6 +5897,9 @@ impl Fold {
                 turn.prompt = prompt.clone();
                 turn.edits.insert(edit_id.clone(), edit.clone());
             }
+            Status::Edited { edit, edit_id } => {
+                turn.edits.insert(edit_id.clone(), edit.clone());
+            }
             Status::Retrying {
                 attempts,
                 error,
@@ -6055,7 +6084,8 @@ impl Fold {
             })?;
         }
         for turn in &self.turns {
-            take(match self.prompt_body(&turn.id) {
+            let pointed = self.prompt_body(&turn.id);
+            take(match pointed {
                 Some((blob, body)) => Record::AdmittedBody {
                     blob,
                     bytes: body.bytes,
@@ -6080,12 +6110,21 @@ impl Fold {
                 status,
                 turn: turn.id.clone(),
             };
+            let inline =
+                pointed.is_none() || crate::sim::mutated(crate::sim::Mutation::AheadEdited);
             for (edit_id, edit) in &turn.edits {
-                take(status(Status::Replaced {
-                    digest: turn.digest.clone(),
-                    edit: edit.clone(),
-                    edit_id: edit_id.clone(),
-                    prompt: turn.prompt.clone(),
+                take(status(if inline {
+                    Status::Replaced {
+                        digest: turn.digest.clone(),
+                        edit: edit.clone(),
+                        edit_id: edit_id.clone(),
+                        prompt: turn.prompt.clone(),
+                    }
+                } else {
+                    Status::Edited {
+                        edit: edit.clone(),
+                        edit_id: edit_id.clone(),
+                    }
                 }))?;
             }
             match &turn.phase {

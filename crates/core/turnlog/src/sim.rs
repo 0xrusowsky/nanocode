@@ -98,6 +98,7 @@ pub enum Mutation {
     ExtendsPastNext,
     AheadRewritten,
     AheadLandedEarly,
+    AheadEdited,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
