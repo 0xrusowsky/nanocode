@@ -102,6 +102,7 @@ pub enum Mutation {
     AheadOrphaned,
     SplitReadsBoundWhole,
     LoadReadsDropped,
+    BlobsRescanned,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -125,6 +126,7 @@ thread_local! {
     static ORPHAN_ROWS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BLOBS_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -291,6 +293,14 @@ pub fn fetches() -> u64 {
 
 pub(crate) fn fetched() {
     FETCHES.set(FETCHES.get() + 1);
+}
+
+pub fn blobs_rescanned() -> u64 {
+    BLOBS_RESCANNED.replace(0)
+}
+
+pub(crate) fn blob_rescanned() {
+    BLOBS_RESCANNED.set(BLOBS_RESCANNED.get() + 1);
 }
 
 pub fn release_finished_index(released: bool) {

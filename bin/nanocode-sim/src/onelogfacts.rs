@@ -78,10 +78,11 @@ pub enum OneLogFactsMutation {
     ContentRefDropped,
     ArchiveKeepsHead,
     ReplayUncounted,
+    BlobsRescanned,
 }
 
 impl OneLogFactsMutation {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::None,
         Self::FoldReadsUnlogged,
         Self::CommitBuffered,
@@ -107,6 +108,7 @@ impl OneLogFactsMutation {
         Self::ContentRefDropped,
         Self::ArchiveKeepsHead,
         Self::ReplayUncounted,
+        Self::BlobsRescanned,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -142,6 +144,7 @@ impl OneLogFactsMutation {
             Self::ContentRefDropped => "content_ref_dropped",
             Self::ArchiveKeepsHead => "archive_keeps_head",
             Self::ReplayUncounted => "replay_uncounted",
+            Self::BlobsRescanned => "blobs_rescanned",
         }
     }
 
@@ -179,7 +182,8 @@ impl OneLogFactsMutation {
             | Self::CacheInline
             | Self::ContentRefUngated
             | Self::ContentRefDropped
-            | Self::ArchiveKeepsHead => facts_sim::Mutation::None,
+            | Self::ArchiveKeepsHead
+            | Self::BlobsRescanned => facts_sim::Mutation::None,
         }
     }
 }
@@ -1169,6 +1173,16 @@ impl World {
     }
 }
 
+fn rescanned() -> Result<(), String> {
+    let rescanned = nanocode_turnlog::sim::blobs_rescanned();
+    if rescanned > 0 {
+        return Err(format!(
+            "a blob lookup scanned a sealed segment for {rescanned} blobs whose rows the fact read before it had read"
+        ));
+    }
+    Ok(())
+}
+
 fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     facts_sim::mutate(mutation.log_rule());
     nanocode_turnlog::sim::mutate(match mutation {
@@ -1184,6 +1198,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
             nanocode_turnlog::sim::Mutation::ContentRefUngated
         }
         OneLogFactsMutation::ArchiveKeepsHead => nanocode_turnlog::sim::Mutation::ArchiveKeepsHead,
+        OneLogFactsMutation::BlobsRescanned => nanocode_turnlog::sim::Mutation::BlobsRescanned,
         _ => nanocode_turnlog::sim::Mutation::None,
     });
     nanocode_durability_core::sim::mutate(match mutation {
@@ -1239,6 +1254,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
     };
     let steps = rng.range(STEPS.start, STEPS.end);
     let _ = nanocode_turnlog::sim::archived_past();
+    let _ = nanocode_turnlog::sim::blobs_rescanned();
     let mut wrong = world.open().err();
     for step in 0..steps {
         if wrong.is_some() {
@@ -1246,6 +1262,7 @@ fn run_seed(seed: u64, mutation: OneLogFactsMutation) -> Outcome {
         }
         wrong = world
             .step(&mut rng)
+            .and_then(|()| rescanned())
             .err()
             .map(|message| format!("step {step}: {message}"));
     }

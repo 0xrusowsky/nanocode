@@ -2514,7 +2514,13 @@ async fn cached_seq(
         None => Ok((None, None)),
         Some(CachedFold::Inline(snapshot)) => Ok((Some(snapshot.seq), None)),
         Some(CachedFold::At(at)) => {
-            let found = blobs(host, scope, (fold, stats, chains), &[at.blob]).await?;
+            let found = blobs(
+                host,
+                scope,
+                (fold, stats, chains),
+                (&[at.blob], FactBlobs::default()),
+            )
+            .await?;
             let json = found
                 .get(&at.blob)
                 .ok_or(FoldError::MissingBlob { digest: at.blob })?;
@@ -2593,7 +2599,7 @@ async fn planned(
         host,
         scope,
         (&mut *fold, &mut *stats, &mut *chains),
-        (FactsSite::Load, facts),
+        (FactsSite::Load, facts, None),
         |_, _, fact| {
             let found: Result<_, std::convert::Infallible> = fact.try_map(
                 |value| {
@@ -4747,11 +4753,19 @@ impl TurnLog {
         &self,
         digests: &[Digest],
     ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
+        self.blobs_read(digests, FactBlobs::default()).await
+    }
+
+    pub async fn blobs_read(
+        &self,
+        digests: &[Digest],
+        read: FactBlobs,
+    ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
         let digests = digests.to_vec();
         self.bounded(Kind::Plain, true, move |writing| {
             Box::pin(async move {
                 writing.writer.live()?;
-                writing.blobs(&digests).await
+                writing.blobs_read(&digests, read).await
             })
         })
         .await?
@@ -4810,34 +4824,30 @@ impl TurnLog {
     pub async fn facts_through<S>(
         &self,
         after: u64,
-        mut kept: S,
-        mut take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
+        kept: S,
+        take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
     ) -> Result<(S, u64), StoreError>
     where
         S: Send + 'static,
     {
-        let sealed = self
-            .bounded(Kind::Plain, true, move |writing| {
-                Box::pin(async move {
-                    drop(writing.writer.fold.take_warmed());
-                    let writer = &mut writing.writer;
-                    let sealed = Sealed::warmed(
-                        &*writing.host,
-                        &writing.scope,
-                        (&mut writer.fold, &mut writer.stats, &mut writer.chains),
-                        after,
-                    )
-                    .await;
-                    let warmed = writer.fold.take_warmed();
-                    if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
-                        writer.fold.cool(&warmed);
-                    }
-                    sealed
-                })
-            })
-            .await??;
+        self.facts_read(after, kept, take)
+            .await
+            .map(|(kept, read)| (kept, read.head))
+    }
+
+    pub async fn facts_read<S>(
+        &self,
+        after: u64,
+        mut kept: S,
+        mut take: impl FnMut(&mut S, u64, Option<&str>, &StoredFact) + Send + 'static,
+    ) -> Result<(S, FactsRead), StoreError>
+    where
+        S: Send + 'static,
+    {
+        let sealed = self.sealed_after(after).await?;
         let sealed_last = sealed.segments.last().map_or(0, |segment| segment.last);
         let mut scanned = Stats::default();
+        let mut blobs = FactBlobs::default();
         let through = if crate::sim::mutated(crate::sim::Mutation::FactsScanOnWriter) {
             after
         } else {
@@ -4845,7 +4855,7 @@ impl TurnLog {
             sealed_facts(
                 &*host,
                 &self.scope,
-                &sealed,
+                (&sealed, Some(&mut blobs)),
                 &mut scanned,
                 (FactsSite::Load, after),
                 |seq, state, fact| {
@@ -4861,19 +4871,61 @@ impl TurnLog {
                 writing.writer.stats.pages_unheld += scanned.pages;
                 writing.writer.stats.page_rows += scanned.page_rows;
                 writing
-                    .facts_at(FactsSite::Load, through, |seq, state, fact| {
-                        take(&mut kept, seq, state, fact);
-                    })
+                    .facts_at(
+                        (FactsSite::Load, through, Some(&mut blobs)),
+                        |seq, state, fact| {
+                            take(&mut kept, seq, state, fact);
+                        },
+                    )
                     .await?;
                 let head = writing.writer.fold.next_fact() - 1;
                 assert!(
                     head >= sealed_last,
                     "a fold's facts reach past every sealed one"
                 );
-                Ok((kept, head))
+                Ok((kept, FactsRead { head, blobs }))
             })
         })
         .await?
+    }
+
+    async fn sealed_after(&self, after: u64) -> Result<Sealed, StoreError> {
+        self.bounded(Kind::Plain, true, move |writing| {
+            Box::pin(async move {
+                drop(writing.writer.fold.take_warmed());
+                let writer = &mut writing.writer;
+                let sealed = Sealed::warmed(
+                    &*writing.host,
+                    &writing.scope,
+                    (&mut writer.fold, &mut writer.stats, &mut writer.chains),
+                    after,
+                )
+                .await;
+                let warmed = writer.fold.take_warmed();
+                if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
+                    writer.fold.cool(&warmed);
+                }
+                sealed
+            })
+        })
+        .await?
+    }
+}
+
+pub struct FactsRead {
+    head: u64,
+    blobs: FactBlobs,
+}
+
+impl FactsRead {
+    #[must_use]
+    pub const fn head(&self) -> u64 {
+        self.head
+    }
+
+    #[must_use]
+    pub fn into_blobs(self) -> FactBlobs {
+        self.blobs
     }
 }
 
@@ -5202,36 +5254,101 @@ impl Writing {
     }
 }
 
+#[derive(Default)]
+pub struct FactBlobs {
+    held: BTreeMap<Digest, Held>,
+    taken: BTreeSet<Digest>,
+}
+
+#[derive(Clone)]
+enum Held {
+    Stored(Arc<str>),
+    Body(Body),
+}
+
+impl FactBlobs {
+    fn keep(&mut self, marked: &[Digest], held: &[(String, Held)]) {
+        let before = self.taken.len();
+        for digest in marked {
+            self.taken.insert(*digest);
+            if let Some((_, value)) = held.iter().find(|(key, _)| key == digest.key().as_str()) {
+                self.held.insert(*digest, value.clone());
+            }
+        }
+        assert!(
+            self.taken.len() >= before,
+            "a fact scan only adds the blob markers it took"
+        );
+        assert!(
+            self.held.len() <= self.taken.len(),
+            "a fact scan keeps a blob only for a marker it took"
+        );
+    }
+
+    fn reused(
+        &mut self,
+        digest: &Digest,
+        found: &mut BTreeMap<Digest, Box<RawValue>>,
+        pointed: &mut BTreeMap<Digest, Body>,
+    ) -> Result<bool, StoreError> {
+        assert!(
+            !found.contains_key(digest),
+            "a blob lookup resolves each digest once"
+        );
+        assert!(
+            !pointed.contains_key(digest),
+            "a blob lookup points each digest once"
+        );
+        match self.held.remove(digest) {
+            Some(Held::Stored(value)) if Digest::of(value.as_bytes()) == *digest => {
+                let json = serde_json::from_str::<Box<RawValue>>(&value)
+                    .map_err(|_| FoldError::CorruptBlob { digest: *digest })?;
+                found.insert(*digest, json);
+                Ok(true)
+            }
+            Some(Held::Body(body)) => {
+                pointed.insert(*digest, body);
+                Ok(true)
+            }
+            Some(Held::Stored(_)) | None => Ok(false),
+        }
+    }
+}
+
 async fn blobs(
     host: &dyn LogHost,
     scope: &str,
     (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
-    digests: &[Digest],
+    (digests, mut read): (&[Digest], FactBlobs),
 ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
-    let located = blob_runs(
-        host,
-        scope,
-        (&mut *fold, &mut *stats, &mut *chains),
-        digests,
-    )
-    .await?;
-    let fold = &*fold;
+    if crate::sim::mutated(crate::sim::Mutation::BlobsRescanned) {
+        read.held.clear();
+    }
     let mut found = BTreeMap::new();
     let mut pointed = BTreeMap::new();
     let mut ahead = BTreeMap::new();
-    let mut sealed: BTreeMap<u64, (Paged, Vec<Digest>)> = BTreeMap::new();
+    let mut rest = Vec::new();
+    let mut reused = 0_u64;
     for digest in digests {
         if fold.blob_resident(digest) {
             found.insert(*digest, fold.blob(digest)?.to_owned());
-            continue;
-        }
-        if let Some(body) = fold.blob_body(digest) {
+        } else if let Some(body) = fold.blob_body(digest) {
             pointed.insert(*digest, body);
-            continue;
+        } else if read.reused(digest, &mut found, &mut pointed)? {
+            reused += 1;
+        } else {
+            rest.push(*digest);
         }
+    }
+    let located = blob_runs(host, scope, (&mut *fold, &mut *stats, &mut *chains), &rest).await?;
+    let mut sealed: BTreeMap<u64, (Paged, Vec<Digest>)> = BTreeMap::new();
+    for digest in &rest {
         let paged = *located
             .get(digest)
             .ok_or(FoldError::MissingBlob { digest: *digest })?;
+        if read.taken.contains(digest) {
+            crate::sim::blob_rescanned();
+        }
         sealed
             .entry(paged.segment().row)
             .or_insert_with(|| (paged, Vec::new()))
@@ -5294,6 +5411,7 @@ async fn blobs(
     nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
         monotonic_counter.nc.turnlog.blob_lookups = 1_u64,
         monotonic_counter.nc.turnlog.blobs_wanted = looked,
+        monotonic_counter.nc.turnlog.blobs_from_facts = reused,
         monotonic_counter.nc.turnlog.blob_segments_scanned = scanned,
         monotonic_counter.nc.turnlog.blob_rows_scanned = rows,
         histogram.nc.turnlog.blob_scan_plain_bytes = plain
@@ -5373,15 +5491,65 @@ async fn facts_from(
     host: &dyn LogHost,
     scope: &str,
     (fold, stats, chains): (&mut Fold, &mut Stats, &mut Chains),
-    (site, after): (FactsSite, u64),
+    (site, after, blobs): (FactsSite, u64, Option<&mut FactBlobs>),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
 ) -> Result<(), StoreError> {
     let sealed =
         Sealed::warmed(host, scope, (&mut *fold, &mut *stats, &mut *chains), after).await?;
     let fold = &*fold;
-    sealed_facts(host, scope, &sealed, stats, (site, after), &mut take).await?;
+    sealed_facts(
+        host,
+        scope,
+        (&sealed, blobs),
+        stats,
+        (site, after),
+        &mut take,
+    )
+    .await?;
     for (seq, state, fact) in fold.resident_facts(after) {
         take(seq, state, fact);
+    }
+    Ok(())
+}
+
+fn row_facts(
+    row: &Row,
+    (last, next): (u64, &mut u64),
+    mut blobs: Option<&mut FactBlobs>,
+    take: &mut impl FnMut(u64, Option<&str>, &StoredFact),
+) -> Result<(), StoreError> {
+    let mut marked = Vec::new();
+    let mut held = Vec::new();
+    for record in row.records()? {
+        match record {
+            Record::Fact { fact, seq, state } if seq == *next && seq <= last => {
+                if let Fact::Marker(Marker::Blob { digest, .. }) = &fact {
+                    marked.push(*digest);
+                }
+                take(seq, state.as_deref(), &fact);
+                *next += 1;
+            }
+            Record::Stored { key, value } if blobs.is_some() => {
+                held.push((key, Held::Stored(value)));
+            }
+            Record::Body {
+                bytes,
+                key,
+                row,
+                rows,
+            } if blobs.is_some() => {
+                held.push((key, Held::Body(Body { bytes, row, rows })));
+            }
+            _ => {}
+        }
+    }
+    assert!(*next <= last + 1, "a row's facts stay within their segment");
+    assert!(
+        blobs.is_some() || held.is_empty(),
+        "a fact read holds blobs only for a caller that takes them"
+    );
+    if let Some(blobs) = blobs.as_deref_mut() {
+        blobs.keep(&marked, &held);
     }
     Ok(())
 }
@@ -5389,7 +5557,7 @@ async fn facts_from(
 async fn sealed_facts(
     host: &dyn LogHost,
     scope: &str,
-    sealed: &Sealed,
+    (sealed, mut blobs): (&Sealed, Option<&mut FactBlobs>),
     stats: &mut Stats,
     (site, after): (FactsSite, u64),
     mut take: impl FnMut(u64, Option<&str>, &StoredFact),
@@ -5426,15 +5594,12 @@ async fn sealed_facts(
         let before = next;
         each_row(stored, &mut History::default(), |row| {
             plain += row.plain.len() as u64;
-            for record in row.records()? {
-                if let Record::Fact { fact, seq, state } = record
-                    && seq == next
-                    && seq <= segment.last
-                {
-                    take(seq, state.as_deref(), &fact);
-                    next += 1;
-                }
-            }
+            row_facts(
+                &row,
+                (segment.last, &mut next),
+                blobs.as_deref_mut(),
+                &mut take,
+            )?;
             Ok(true)
         })?;
         taken += next - before;
@@ -5466,12 +5631,20 @@ impl Writing {
         &mut self,
         digests: &[Digest],
     ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
+        self.blobs_read(digests, FactBlobs::default()).await
+    }
+
+    pub async fn blobs_read(
+        &mut self,
+        digests: &[Digest],
+        read: FactBlobs,
+    ) -> Result<BTreeMap<Digest, Box<RawValue>>, StoreError> {
         let writer = &mut self.writer;
         blobs(
             &*self.host,
             &self.scope,
             (&mut writer.fold, &mut writer.stats, &mut writer.chains),
-            digests,
+            (digests, read),
         )
         .await
     }
@@ -5481,13 +5654,23 @@ impl Writing {
         after: u64,
         take: impl FnMut(u64, Option<&str>, &StoredFact),
     ) -> Result<(), StoreError> {
-        self.facts_at(FactsSite::Append, after, take).await
+        self.facts_at((FactsSite::Append, after, None), take).await
+    }
+
+    pub async fn facts_read(
+        &mut self,
+        after: u64,
+        take: impl FnMut(u64, Option<&str>, &StoredFact),
+    ) -> Result<FactBlobs, StoreError> {
+        let mut blobs = FactBlobs::default();
+        self.facts_at((FactsSite::Append, after, Some(&mut blobs)), take)
+            .await?;
+        Ok(blobs)
     }
 
     async fn facts_at(
         &mut self,
-        site: FactsSite,
-        after: u64,
+        (site, after, blobs): (FactsSite, u64, Option<&mut FactBlobs>),
         take: impl FnMut(u64, Option<&str>, &StoredFact),
     ) -> Result<(), StoreError> {
         let writer = &mut self.writer;
@@ -5495,7 +5678,7 @@ impl Writing {
             &*self.host,
             &self.scope,
             (&mut writer.fold, &mut writer.stats, &mut writer.chains),
-            (site, after),
+            (site, after, blobs),
             take,
         )
         .await

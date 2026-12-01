@@ -457,9 +457,9 @@ impl OneLog {
             after = after.max(self.log.read(move |fold| unseen(fold, &held)).await);
         }
         let held = scope.clone();
-        let ((facts, stated), head) = self
+        let ((facts, stated), read) = self
             .log
-            .facts_through(
+            .facts_read(
                 after,
                 (Vec::new(), Vec::new()),
                 move |(facts, stated), seq, state, fact| {
@@ -478,7 +478,8 @@ impl OneLog {
                 (facts, digests, measured)
             })
             .await;
-        let blobs = self.log.blobs(&digests).await?;
+        let head = read.head();
+        let blobs = self.log.blobs_read(&digests, read.into_blobs()).await?;
         if matches!(counted, Counted::PastStored) && !sim::mutated(sim::Mutation::ReplayUncounted) {
             let bytes = uncached_bytes(&measured, &blobs);
             self.log
@@ -502,17 +503,20 @@ impl OneLog {
                 let mut facts = Vec::new();
                 let after = after.max(unseen(writing.fold(), scope));
                 let read = tail_unseen(writing.fold(), scope, after);
-                if read && (after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped)) {
+                let scanned = if read && (after == 0 || !sim::mutated(sim::Mutation::UnseenSkipped))
+                {
                     writing
-                        .facts_from(after, |seq, held, fact| {
+                        .facts_read(after, |seq, held, fact| {
                             if in_scope(scope, held, fact) {
                                 facts.push((seq, fact.clone()));
                             }
                         })
-                        .await?;
-                }
+                        .await?
+                } else {
+                    nanocode_turnlog::FactBlobs::default()
+                };
                 let digests = wanted(writing.fold(), &facts);
-                let blobs = writing.blobs(&digests).await?;
+                let blobs = writing.blobs_read(&digests, scanned).await?;
                 let unseen = Replay {
                     snapshot: None,
                     facts,
