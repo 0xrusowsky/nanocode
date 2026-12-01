@@ -62,9 +62,12 @@ const DECLARED: [Declared; 3] = [
     },
     Declared {
         name: "antigravity_state",
-        source: "crates/backends/antigravity/src/durability.rs",
-        declaration: "pub const FORMAT: &str = ",
-        released: &[("antigravity.v1", "build-3274348")],
+        source: "crates/backends/antigravity/src/pages.rs",
+        declaration: "pub(crate) const PAGED: &str = ",
+        released: &[
+            ("antigravity.v1", "build-3274348"),
+            ("antigravity.v2", "build-db12e71"),
+        ],
     },
 ];
 
