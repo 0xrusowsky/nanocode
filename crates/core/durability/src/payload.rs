@@ -301,6 +301,22 @@ impl EncodedPayload {
         }
     }
 
+    pub fn assembled_references<'a>(
+        record: &'a str,
+        chunk: &dyn Fn(&str) -> Option<&'a str>,
+        visit: &mut dyn FnMut(&str),
+    ) -> Option<()> {
+        let json = match record.strip_prefix('=') {
+            Some(content) => content,
+            None => match spliced_parts(record) {
+                Ok((_, json)) => json,
+                Err(_) => return manifest_references(record, chunk, visit),
+            },
+        };
+        Self::references(json).for_each(visit);
+        Some(())
+    }
+
     pub fn is_layout_key(key: &str) -> bool {
         key.strip_prefix(KEY_PREFIX)
             .or_else(|| key.strip_prefix("c:"))
@@ -1088,6 +1104,53 @@ fn manifest<'a>(record: &'a str, chunk: &dyn Fn(&str) -> Option<&'a str>) -> Opt
         }
     }
     Some(content)
+}
+
+fn manifest_node(record: &str) -> Option<(bool, &str)> {
+    let leaves = record.starts_with(MANIFEST_PREFIX);
+    if !leaves && !record.starts_with(TREE_PREFIX) {
+        return None;
+    }
+    let hashes = &record[1..];
+    check_hashes(hashes).ok()?;
+    Some((leaves, hashes))
+}
+
+fn manifest_references<'a>(
+    record: &'a str,
+    chunk: &dyn Fn(&str) -> Option<&'a str>,
+    visit: &mut dyn FnMut(&str),
+) -> Option<()> {
+    let key_bytes = KEY_PREFIX.len() + HASH_HEX;
+    let mut window = String::new();
+    let mut tail = String::new();
+    let mut nodes = vec![manifest_node(record)?];
+    while let Some((leaves, hashes)) = nodes.pop() {
+        let Some((hash, rest)) = hashes.split_at_checked(HASH_HEX) else {
+            continue;
+        };
+        if !rest.is_empty() {
+            nodes.push((leaves, rest));
+        }
+        let piece = chunk(&chunk_key(hash))?;
+        if !leaves {
+            nodes.push(manifest_node(piece)?);
+            continue;
+        }
+        window.clear();
+        window.push_str(&tail);
+        window.push_str(piece);
+        EncodedPayload::references(&window).for_each(&mut *visit);
+        let mut start = window.len().saturating_sub(key_bytes - 1);
+        while !window.is_char_boundary(start) {
+            start += 1;
+        }
+        tail.clear();
+        tail.push_str(&window[start..]);
+        assert!(tail.len() < key_bytes, "a carried tail holds no whole key");
+    }
+    assert!(nodes.is_empty(), "a manifest walk ends with every node read");
+    Some(())
 }
 
 fn check_hashes(hashes: &str) -> Result<()> {

@@ -4450,10 +4450,10 @@ impl Fold {
                         requested.set(seen);
                         self.stored.get(&chunk_key(chunk)).map(|value| &**value)
                     };
-                    let json = EncodedPayload::assembled(value, &chunk)?;
-                    let references = EncodedPayload::references(&json)
-                        .map(str::to_owned)
-                        .collect();
+                    let mut references = Vec::new();
+                    EncodedPayload::assembled_references(value, &chunk, &mut |content| {
+                        references.push(content.to_owned());
+                    })?;
                     links.entry(content.to_owned()).or_insert(Links {
                         chunks: requested.take(),
                         references,
@@ -4522,11 +4522,11 @@ impl Fold {
                 .get(&format!("{state}\n{chunk}"))
                 .map(|value| &**value)
         };
-        EncodedPayload::assembled(value, &chunk).map(|json| {
-            EncodedPayload::references(&json)
-                .map(|content| format!("{state}\n{content}"))
-                .collect()
-        })
+        let mut references = Vec::new();
+        EncodedPayload::assembled_references(value, &chunk, &mut |content| {
+            references.push(format!("{state}\n{content}"));
+        })?;
+        Some(references)
     }
 
     fn holds_dead(&self, state: &str) -> bool {
