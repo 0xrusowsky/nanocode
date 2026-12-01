@@ -143,7 +143,8 @@ impl RecordCache {
         Some(Some(Arc::new(reserved)))
     }
 
-    fn get(&self, state_id: &str, keys: &[String]) -> Vec<Option<Arc<str>>> {
+    #[must_use]
+    pub fn get(&self, state_id: &str, keys: &[String]) -> Vec<Option<Arc<str>>> {
         let state: Arc<str> = Arc::from(state_id);
         self.records.read(|records| {
             keys.iter()
@@ -157,7 +158,7 @@ impl RecordCache {
         })
     }
 
-    fn put(&self, state_id: &str, records: Vec<(String, Arc<str>)>) {
+    pub fn put(&self, state_id: &str, records: Vec<(String, Arc<str>)>) {
         if records.is_empty() {
             return;
         }
@@ -188,6 +189,20 @@ impl RecordCache {
                 }
             }
         });
+    }
+
+    pub fn put_whole(&self, state_id: &str, records: Vec<(String, Arc<str>)>) -> bool {
+        let wanted = records
+            .iter()
+            .map(|(key, value)| state_id.len() + key.len() + value.len())
+            .sum::<usize>();
+        let used = self.records.read(|records| records.used);
+        if used.saturating_add(wanted) > self.budget {
+            self.records.set(Records::default());
+            return false;
+        }
+        self.put(state_id, records);
+        true
     }
 
     pub fn remember(&self, writes: &StagedWrites) {

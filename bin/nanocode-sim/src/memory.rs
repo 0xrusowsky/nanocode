@@ -51,8 +51,8 @@ pub const TRANSIENT_PER_LARGEST_MESSAGE: usize = 4;
 pub const TRANSIENT_PER_REQUEST_BODY: usize = 1;
 pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
-const HOST_LIMITS: [&str; 7] = [
-    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD",
+const HOST_LIMITS: [&str; 8] = [
+    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -291,6 +291,7 @@ struct Case {
     budget: Option<u64>,
     reopen: Option<usize>,
     row_bytes: Option<u64>,
+    reads_per_turn: Option<u64>,
     released: bool,
     threads: bool,
     ahead: bool,
@@ -335,6 +336,7 @@ impl Gated {
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
+                ("reads_per_turn", reads) => case.reads_per_turn = Some(reads.parse().ok()?),
                 ("threads", "on") => case.threads = true,
                 ("rebuilt", "on") => case.rebuilt = true,
                 _ => return None,
@@ -406,6 +408,7 @@ struct Options {
     budget: Option<u64>,
     reopen: Option<usize>,
     row_bytes: u64,
+    reads_per_turn: Option<u64>,
     released: bool,
     ahead: bool,
     seed: u64,
@@ -442,6 +445,7 @@ impl Options {
             budget: None,
             reopen: None,
             row_bytes: CLOUDFLARE_VALUE_BYTES,
+            reads_per_turn: None,
             seed: 1,
             only: Vec::new(),
             gate: false,
@@ -544,6 +548,7 @@ impl Options {
         options.budget = case.budget.or(options.budget);
         options.reopen = case.reopen.or(options.reopen);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
+        options.reads_per_turn = case.reads_per_turn.or(options.reads_per_turn);
         options.threads |= case.threads;
         assert!(options.rounds > 0, "a case runs at least one round");
         options
@@ -711,10 +716,11 @@ pub enum MemoryMutation {
     ChunksCopied,
     EventPayloadCopied,
     ToolInputKept,
+    RecordsUnkept,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -736,6 +742,7 @@ impl MemoryMutation {
         Self::ChunksCopied,
         Self::EventPayloadCopied,
         Self::ToolInputKept,
+        Self::RecordsUnkept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -767,6 +774,7 @@ impl MemoryMutation {
             Self::ChunksCopied => "chunks_copied",
             Self::EventPayloadCopied => "event_payload_copied",
             Self::ToolInputKept => "tool_input_kept",
+            Self::RecordsUnkept => "records_unkept",
         }
     }
 
@@ -809,6 +817,7 @@ impl MemoryMutation {
                     .budget
                     .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES)
                     && entry.reads_back()
+                    && entry.thinking()
             }
             Self::ResponseIndexParsed | Self::ChunksCopied => {
                 entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
@@ -816,6 +825,7 @@ impl MemoryMutation {
             Self::EventPayloadCopied | Self::ToolInputKept => {
                 entry.profiled(INPUT_PROFILE) && entry.peak.is_some()
             }
+            Self::RecordsUnkept => entry.case.reads_per_turn.is_some() && entry.gated(),
         }
     }
 
@@ -845,6 +855,7 @@ impl MemoryMutation {
             | Self::ToolInputKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
+            Self::RecordsUnkept => &["READS"],
         }
     }
 
@@ -868,6 +879,7 @@ impl MemoryMutation {
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
             Self::EventPayloadCopied => ClaudeMutation::EventPayloadCopied,
             Self::ToolInputKept => ClaudeMutation::ToolInputKept,
+            Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
@@ -894,7 +906,8 @@ impl MemoryMutation {
             | Self::ResponseIndexParsed
             | Self::ChunksCopied
             | Self::EventPayloadCopied
-            | Self::ToolInputKept => TurnLogMutation::None,
+            | Self::ToolInputKept
+            | Self::RecordsUnkept => TurnLogMutation::None,
         }
     }
 
@@ -1104,6 +1117,8 @@ struct Report {
     references: Option<References>,
     written: u64,
     rebuilt_differs: bool,
+    reads_max: u64,
+    reads_limit: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1211,6 +1226,9 @@ impl Report {
         }
         if self.rebuilt_differs {
             breaches.push("BUILD");
+        }
+        if self.reads_limit.is_some_and(|limit| self.reads_max > limit) {
+            breaches.push("READS");
         }
         breaches
     }
@@ -1350,21 +1368,24 @@ struct Stores {
     session: Option<SessionStore>,
     log: Option<Arc<OneLog>>,
     largest: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
 }
 
 impl Stores {
     async fn open(mode: &Mode, disk: &Disk, options: &Options) -> Result<Self, String> {
         let budget = options.budget;
         let largest = Arc::new(AtomicU64::new(0));
+        let reads = Arc::new(AtomicU64::new(0));
         if !mode.durable {
             return Ok(Self {
                 session: None,
                 log: None,
                 largest,
+                reads,
             });
         }
         let (store, log) = if mode.log {
-            let log = logged(disk, &largest, options).await?;
+            let log = logged(disk, (&largest, &reads), options).await?;
             let store = nanocode::session_store(log.store())
                 .map_err(|error| format!("session store: {error}"))?;
             (store, Some(log))
@@ -1387,11 +1408,16 @@ impl Stores {
             session: Some(session),
             log,
             largest,
+            reads,
         })
     }
 
     fn largest_write(&self) -> u64 {
         self.largest.load(Ordering::Acquire)
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Acquire)
     }
 
     async fn flush(self) -> Result<(), String> {
@@ -1426,7 +1452,7 @@ async fn referred(log: &OneLog) -> References {
 
 async fn logged(
     disk: &Disk,
-    largest: &Arc<AtomicU64>,
+    (largest, reads): (&Arc<AtomicU64>, &Arc<AtomicU64>),
     options: &Options,
 ) -> Result<Arc<OneLog>, String> {
     let key = LOG_SCOPE.len().max(nanocode::turnlog::CHILD_SCOPE_CHARS) + SEQ_DIGITS;
@@ -1441,6 +1467,7 @@ async fn logged(
         disk.0.join("log"),
         host_row_bytes,
         Arc::clone(largest),
+        Arc::clone(reads),
     )?);
     let policy = Policy {
         max_row_bytes: (!options.rows_unsplit).then_some(limit - key),
@@ -1471,6 +1498,7 @@ async fn run(
             .map(|bytes| usize::try_from(bytes).expect("a budget fits")),
         reopen_limit: options.reopen,
         write_limit: options.row_bytes,
+        reads_limit: options.reads_per_turn,
         ..Report::default()
     };
     let marks = marks(mode, options.turns);
@@ -1478,6 +1506,7 @@ async fn run(
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     for turn in 0..total {
         let start = Heap::reset_peak();
+        let reads = stores.reads();
         let session = stores.session.as_ref();
         let held = if marks.contains(&turn) {
             let heap = reopened(&runtime, session, &model, &mut agent, (turn, baseline)).await?;
@@ -1487,6 +1516,8 @@ async fn run(
             turned(&runtime, session, mode, &model, &mut agent, turn).await?
         };
         report.write_max = stores.largest_write();
+        let reads = stores.reads() - reads;
+        report.reads_max = report.reads_max.max(reads);
         let end = Heap::count();
         let retained = end.live.saturating_sub(baseline);
         let transient = end.peak.saturating_sub(start.max(end.live).max(held));
@@ -1494,7 +1525,7 @@ async fn run(
         report.turns = turn + 1;
         if options.verbose {
             println!(
-                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B",
+                "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B host reads {reads}",
                 model.history() as f64 / MIB,
                 retained as f64 / MIB,
                 transient as f64 / MIB,

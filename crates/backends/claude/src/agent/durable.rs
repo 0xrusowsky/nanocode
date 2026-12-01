@@ -2001,6 +2001,8 @@ struct TemplatePrompt<'a> {
 }
 
 const BODY_READS_IN_BUDGET: u64 = 4;
+const RECORDS_KEPT_IN_BUDGET: u64 = 4;
+const RECORDS_STATE: &str = "";
 const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
 const RECORD_READ_IN_BUDGET: u64 = 2;
 
@@ -2027,6 +2029,9 @@ fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
 pub(super) struct StoredRecords {
     policy: Arc<dyn ClaudeExecutionPolicy>,
     budget: nanocode_sync::Budget,
+    kept: nanocode_durability::RecordCache,
+    hits: std::sync::atomic::AtomicU64,
+    spilled: std::sync::atomic::AtomicBool,
 }
 
 impl StoredRecords {
@@ -2034,11 +2039,97 @@ impl StoredRecords {
         policy: Arc<dyn ClaudeExecutionPolicy>,
         budget: nanocode_sync::Budget,
     ) -> Self {
-        assert!(
-            budget.is_bounded(),
-            "stored records read under a bounded budget"
+        let bytes_max = budget
+            .bytes_max()
+            .expect("stored records read under a bounded budget");
+        let kept_bytes =
+            usize::try_from(bytes_max / RECORDS_KEPT_IN_BUDGET).expect("a budget share fits usize");
+        let kept = nanocode_durability::RecordCache::new(kept_bytes)
+            .expect("a record cache needs no I/O")
+            .with_memory_budget(budget.clone());
+        Self {
+            policy,
+            budget,
+            kept,
+            hits: std::sync::atomic::AtomicU64::new(0),
+            spilled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn spilled(&self) -> bool {
+        crate::sim::mutated(crate::sim::Mutation::RecordsUnkept)
+            || self.spilled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn kept(&self, keys: &[Arc<str>]) -> Vec<Option<Arc<str>>> {
+        if self.spilled() {
+            return vec![None; keys.len()];
+        }
+        let keys = keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        let kept = self.kept.get(RECORDS_STATE, &keys);
+        assert_eq!(kept.len(), keys.len(), "a kept lookup answers every key");
+        let hits = kept.iter().flatten().count() as u64;
+        self.hits
+            .fetch_add(hits, std::sync::atomic::Ordering::AcqRel);
+        kept
+    }
+
+    async fn load(
+        &self,
+        keys: Vec<Arc<str>>,
+        bytes: u64,
+    ) -> std::result::Result<(Vec<Arc<str>>, nanocode_sync::Reservation), crate::ClaudeError> {
+        let wanted = keys.len();
+        let bytes_max = self
+            .budget
+            .bytes_max()
+            .expect("stored records read under a bounded budget");
+        let reading = self
+            .budget
+            .reserve(read_cost(bytes, bytes_max))
+            .await
+            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+        let loaded = self
+            .policy
+            .load_records(
+                keys.iter()
+                    .map(|key| EncodedPayload::from_key(key))
+                    .collect(),
+            )
+            .await
+            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+        let records = loaded
+            .iter()
+            .map(EncodedPayload::shared_json)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+        assert_eq!(
+            records.len(),
+            wanted,
+            "a record read returns every key it was given"
         );
-        Self { policy, budget }
+        self.keep(&keys, &records);
+        Ok((records, reading))
+    }
+
+    fn keep(&self, keys: &[Arc<str>], records: &[Arc<str>]) {
+        if self.spilled() {
+            return;
+        }
+        let batch = || {
+            keys.iter()
+                .zip(records)
+                .map(|(key, record)| (key.to_string(), Arc::clone(record)))
+                .collect::<Vec<_>>()
+        };
+        if self.kept.put_whole(RECORDS_STATE, batch()) {
+            return;
+        }
+        let hits = self.hits.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if hits == 0 || !self.kept.put_whole(RECORDS_STATE, batch()) {
+            self.spilled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -2078,36 +2169,30 @@ impl crate::RecordSource for StoredRecords {
     > {
         Box::pin(async move {
             let wanted = keys.len();
-            let bytes_max = self
-                .budget
-                .bytes_max()
-                .expect("stored records read under a bounded budget");
-            let reading = self
-                .budget
-                .reserve(read_cost(bytes, bytes_max))
-                .await
-                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            let loaded = self
-                .policy
-                .load_records(
-                    keys.iter()
-                        .map(|key| EncodedPayload::from_key(key))
-                        .collect(),
-                )
-                .await
-                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            let records = loaded
+            let mut records = self.kept(&keys);
+            let missing = keys
                 .iter()
-                .map(EncodedPayload::shared_json)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            assert_eq!(
-                records.len(),
-                wanted,
-                "a record read returns every key it was given"
-            );
-            let mut hold = reading;
-            hold.shrink(bytes.min(hold.bytes()));
+                .zip(&records)
+                .filter(|(_, kept)| kept.is_none())
+                .map(|(key, _)| Arc::clone(key))
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                let records = records.into_iter().flatten().collect::<Vec<_>>();
+                assert_eq!(records.len(), wanted, "kept records answer every key");
+                let hold: crate::Hold = Box::new(());
+                return Ok(crate::RecordBatch { records, hold });
+            }
+            let kept_bytes = records.iter().flatten().map(|record| record.len() as u64);
+            let missing_bytes = bytes.saturating_sub(kept_bytes.sum());
+            let (loaded, mut hold) = self.load(missing, missing_bytes).await?;
+            let mut loaded = loaded.into_iter();
+            for slot in records.iter_mut().filter(|slot| slot.is_none()) {
+                *slot = loaded.next();
+            }
+            assert!(loaded.next().is_none(), "every loaded record fills a slot");
+            let records = records.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(records.len(), wanted, "a record read returns every key");
+            hold.shrink(missing_bytes.min(hold.bytes()));
             Ok(crate::RecordBatch {
                 records,
                 hold: Box::new(hold),

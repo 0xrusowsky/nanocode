@@ -30,6 +30,7 @@ pub enum Mutation {
     EventPayloadCopied,
     ToolInputKept,
     HoldSubscribesFirst,
+    RecordsUnkept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
