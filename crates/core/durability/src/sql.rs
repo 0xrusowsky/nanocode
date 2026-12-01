@@ -28,6 +28,75 @@ impl serde::Serialize for SqlStatement<'_> {
 
 pub type SqlRow = Vec<Option<String>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlParam<'a> {
+    Text(&'a str),
+    Int(i64),
+    Bytes(&'a [u8]),
+    BytesArray(&'a [&'a [u8]]),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SqlQuery<'a> {
+    pub sql: &'static str,
+    pub params: Vec<SqlParam<'a>>,
+}
+
+pub trait SqlSink: MaybeSend {
+    fn row(&mut self, statement: usize, columns: &[Option<&[u8]>]) -> Result<(), StoreError>;
+}
+
+impl<F: FnMut(usize, &[Option<&[u8]>]) -> Result<(), StoreError> + MaybeSend> SqlSink for F {
+    fn row(&mut self, statement: usize, columns: &[Option<&[u8]>]) -> Result<(), StoreError> {
+        self(statement, columns)
+    }
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_into(text: &mut String, bytes: &[u8]) {
+    text.reserve(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+}
+
+impl SqlParam<'_> {
+    fn text(&self, dialect: SqlDialect) -> String {
+        let hex_prefix = match dialect {
+            SqlDialect::Postgres => "\\x",
+            SqlDialect::Sqlite => "",
+        };
+        match *self {
+            Self::Text(text) => text.to_owned(),
+            Self::Int(value) => value.to_string(),
+            Self::Bytes(bytes) => {
+                let mut text = hex_prefix.to_owned();
+                hex_into(&mut text, bytes);
+                text
+            }
+            Self::BytesArray(values) => {
+                let (open, close, quote) = match dialect {
+                    SqlDialect::Postgres => ('{', '}', "\"\\\\x"),
+                    SqlDialect::Sqlite => ('[', ']', "\""),
+                };
+                let mut text = String::from(open);
+                for (at, bytes) in values.iter().enumerate() {
+                    if at > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(quote);
+                    hex_into(&mut text, bytes);
+                    text.push('"');
+                }
+                text.push(close);
+                text
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SqlAccess {
     Read,
@@ -101,6 +170,53 @@ pub trait Sql: MaybeSend + MaybeSync {
 
     fn readers(&self) -> usize {
         1
+    }
+
+    fn stream<'a>(
+        &'a self,
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let dialect = self.dialect();
+            let texts: Vec<Vec<String>> = statements
+                .iter()
+                .map(|statement| {
+                    statement
+                        .params
+                        .iter()
+                        .map(|param| param.text(dialect))
+                        .collect()
+                })
+                .collect();
+            let bound: Vec<SqlStatement<'_>> = statements
+                .iter()
+                .zip(&texts)
+                .map(|(statement, params)| SqlStatement {
+                    sql: statement.sql,
+                    params: params.iter().map(String::as_str).collect(),
+                })
+                .collect();
+            let results = match access {
+                SqlAccess::Write => self.write(settle, operation, &bound).await?,
+                SqlAccess::Read | SqlAccess::Schema | SqlAccess::Autocommit => {
+                    self.run(access, operation, &bound).await?
+                }
+            };
+            for (statement, rows) in results.iter().enumerate() {
+                for row in rows {
+                    let columns: Vec<Option<&[u8]>> = row
+                        .iter()
+                        .map(|column| column.as_deref().map(str::as_bytes))
+                        .collect();
+                    sink.row(statement, &columns)?;
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -292,7 +408,14 @@ pub async fn drop_index_concurrently<H: Sql + ?Sized>(
     }
     let timeout = MIGRATE_LOCK_TIMEOUT_MS.to_string();
     for attempt in 1..=MIGRATE_LOCK_TRIES {
-        match run_checked(host, SqlAccess::Autocommit, "index", &lock_bounded(&timeout, drop)).await {
+        match run_checked(
+            host,
+            SqlAccess::Autocommit,
+            "index",
+            &lock_bounded(&timeout, drop),
+        )
+        .await
+        {
             Ok(_) => return Ok(()),
             Err(error) if attempt < MIGRATE_LOCK_TRIES && lock_timed_out(&error) => {
                 nanocode_platform::sleep(Duration::from_millis(MIGRATE_LOCK_TIMEOUT_MS)).await;
@@ -429,9 +552,7 @@ async fn migrate_once<H: Sql + ?Sized>(
         if !column_present(&results[statements.len() - 1])? {
             let add = [statement(dialect, &adopt.add, Vec::new())];
             if let Err(error) = schema_batch(host, &add).await
-                && !column_present(
-                    &schema_batch(host, &[probe()]).await?[0],
-                )?
+                && !column_present(&schema_batch(host, &[probe()]).await?[0])?
             {
                 return Err(error);
             }
