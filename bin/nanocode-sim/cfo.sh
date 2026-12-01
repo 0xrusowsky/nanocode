@@ -652,6 +652,11 @@ default_table='
 # write_set records and disk
 
 # write_set store shapes
+1 write_set_pg pass --scenario write_set --store pg
+1 canary_write_set_cas_ignores_epoch canary:16 --scenario write_set --store pg --mutation cas_ignores_epoch
+1 canary_write_set_cas_ignores_last canary:16 --scenario write_set --store pg --mutation cas_ignores_last
+1 canary_write_set_do_two_instances canary:16 --scenario write_set --store do --mutation do_two_instances
+1 canary_write_set_uncertain_retried_blind canary:16 --scenario write_set --mutation uncertain_retried_blind
 
 # write_set workload, writer and world
 

@@ -53,15 +53,15 @@ The simulator models the lease row, owners, the network and the database clock. 
 |---|---|---|
 | **D1** No acknowledged effect is lost (an accepted input, a reply the user saw, an executed external effect) after a crash at any store operation | to add | to add: `ack_input_before_gate`, `reply_before_gate`, `effect_before_gate` |
 | **D2** No duplicate turn per client message id, across compaction and crash | to add | to add: `dedupe_in_memory_only`, `compaction_forgets_ids` |
-| **D3** An external effect runs at most once per key; a lost result surfaces as an unknown result before the next model call | to add | to add: `redispatch_on_resume`, `unknown_not_surfaced`, `uncertain_retried_blind` |
-| **D4** A stale epoch never lands a gate reachable from the head | to add | to add: `cas_ignores_epoch`, `cas_ignores_last`, `do_two_instances` |
+| **D3** An external effect runs at most once per key; a lost result surfaces as an unknown result before the next model call | to add; at the store boundary, every append that came back uncertain (failed before or after landing, or landed and is re-delivered later) is classified by reading the head before the gate is sent again | to add: `redispatch_on_resume`, `unknown_not_surfaced`; `uncertain_retried_blind` (the writer re-sends after an uncertain append without reading the head) |
+| **D4** A stale epoch never lands a gate reachable from the head | after each takeover the previous epoch (or Durable Object instance) appends at the head and over its last gate and must be fenced with the reachable gates unchanged; a delayed duplicate of a landed gate must be fenced; every gate reachable from the head carries an epoch no older than any claim before it, contiguous and non-decreasing | `cas_ignores_epoch`, `cas_ignores_last` (Postgres head compare-and-set skips the epoch or the last seq), `do_two_instances` (an old object instance's append lands) |
 | **D5** The request rendered after a resume equals the live render at every seq | after every durable gate, a resume from a copy of the store renders the same bytes as the live context | to add: `render_reorders`, `reproducible_ref_unverified`, `thinking_dropped_live_only` |
 | **D6** Plain bytes written per turn stay within the must-write payload plus the envelope maxima, with no derivable entry | to add | to add: `writes_intent`, `writes_event`, `writes_request`, `writes_snapshot`, `rewrites_tail` |
 | **D7** A crash-free turn writes one gate per side-effecting batch plus one | to add | to add: `gate_per_call`, `extra_gate_per_read_batch` |
 | **D8** Per-turn writes are equal at 200 to 6,400 turns for equal turn shapes; a resume reads at most the live bytes plus envelope | to add | to add: `resume_reads_from_start`, `head_holds_ref_list`, `compaction_never_rolls` |
 | **D9** Resume peak resident bytes stay within the largest chunk plus the index | to add | to add: `resume_collects_all` |
 | **D10** Power loss drops an unsynced suffix and tears the last value; D1-D9 still hold | to add | to add: `ack_before_sync`, `resume_trusts_torn_tail`, `head_before_records` |
-| **D11** Both store shapes run the identical suite | the store shape is picked per seed | to add: `do_shard_acks_before_flush` |
+| **D11** Both store shapes run the identical suite | the store shape is picked per seed; every acknowledged gate replays into the other shape, which must accept each one and resume the same gates, last and root | to add: `do_shard_acks_before_flush` |
 
 ## Resident scopes
 

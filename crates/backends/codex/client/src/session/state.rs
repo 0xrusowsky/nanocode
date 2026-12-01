@@ -332,6 +332,7 @@ impl ManagedSessionState {
         let (full, repaired) = self.context.prompt_items_with_repair();
         RequestHistory {
             full,
+            incremental: self.context.shared_items(),
             incremental_start: self.delta_start,
             previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
             repaired,
@@ -366,6 +367,7 @@ impl ManagedSessionState {
     pub fn compaction_request(&self) -> RequestHistory {
         let (full, repaired) = self.context.prompt_items_with_repair();
         RequestHistory {
+            incremental: full.clone(),
             full,
             incremental_start: if repaired { 0 } else { self.delta_start },
             previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
@@ -440,6 +442,7 @@ impl ManagedSessionState {
 #[derive(Clone)]
 pub struct RequestHistory {
     pub(crate) full: ResponseHistory,
+    pub(crate) incremental: ResponseHistory,
     pub(crate) incremental_start: usize,
     pub(crate) previous_response_id: Option<String>,
     pub(crate) repaired: bool,
@@ -462,11 +465,13 @@ impl RequestHistory {
     }
 
     pub fn push(&mut self, item: ResponseItem) {
-        self.full.push(item);
+        self.full.push(item.clone());
+        self.incremental.push(item);
     }
 
     pub fn replace_from(&mut self, start: usize, items: Vec<ResponseItem>, continued: bool) {
         self.full.replace_suffix(start, items);
+        self.incremental = self.full.clone();
         if !continued {
             self.incremental_start = 0;
             self.previous_response_id = None;
@@ -494,6 +499,7 @@ impl RequestHistory {
             context_window_tokens,
         );
         if rewritten > 0 {
+            self.incremental = self.full.clone();
             self.incremental_start = 0;
             self.previous_response_id = None;
         }

@@ -1,7 +1,7 @@
 use nanocode_digest::blake3;
 
 use super::{
-    Invariant, Run,
+    Invariant, Run, WriteSetMutation,
     record::{self, Block, Content, Entry, Gate, HASH_BYTES, ID_BYTES, InputClass, Kind, Status},
     render,
     resume::{self, Live},
@@ -127,6 +127,8 @@ impl Writer {
             match store.append(self.epoch, seq, compaction, &bytes, &[])? {
                 Appended::Durable => break,
                 Appended::Fenced => return Err(Stop::Fenced),
+                Appended::Uncertain
+                    if run.is(WriteSetMutation::Store(store::Mutation::UncertainRetriedBlind)) => {}
                 Appended::Uncertain => match store.head()? {
                     Some(head) if head.epoch == self.epoch && head.last == seq => break,
                     Some(head) if head.epoch == self.epoch && head.last + 1 == seq => {}
@@ -277,6 +279,7 @@ pub fn drive(run: &mut Run, workload: &Workload) {
         );
         return;
     };
+    store::takeover(run, store.as_mut(), &mut writer.epoch, &mut writer.head, workload.turns.len() as u64);
     let mut world = World::default();
     for turn in &workload.turns {
         match writer.turn(run, store.as_mut(), &mut world, workload, turn) {
@@ -286,6 +289,7 @@ pub fn drive(run: &mut Run, workload: &Workload) {
                     Invariant::D1,
                     format!("a turn stopped ({stop:?}) with no fault armed"),
                 );
+                store::audit(run, store.as_mut());
                 return;
             }
         }
@@ -294,4 +298,5 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     run.count("acks", world.acked.len() as u64);
     run.count("effects", world.effects.values().sum());
     run.meter.store = store.meter();
+    store::audit(run, store.as_mut());
 }

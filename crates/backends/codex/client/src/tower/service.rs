@@ -846,11 +846,11 @@ impl ResponsesService {
                     request.thinking(),
                     request.service_tier(),
                 );
-                let create = ResponseCreate::render(
+                let create = ResponseCreate::generation_with_policy(
                     &self.config,
                     if hedge { policy.hedged() } else { policy },
-                    request.canonical_input(),
-                    request.continuation(),
+                    request.input(),
+                    request.previous_response_id(),
                     &request.profile,
                     turn_state,
                 );

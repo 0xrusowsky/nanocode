@@ -1,23 +1,43 @@
 use super::{
-    Invariant, WriteSetMutation, disk::Disk, record::HASH_BYTES, store_do::DoStore,
+    Invariant, Run, WriteSetMutation,
+    disk::Disk,
+    record::{self, Gate, HASH_BYTES, Kind},
+    store_do::DoStore,
     store_pg::PgStore,
 };
 use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mutation {}
+pub enum Mutation {
+    UncertainRetriedBlind,
+}
 
-pub const ALL: [Mutation; 0] = [];
+pub const ALL: [Mutation; 1] = [Mutation::UncertainRetriedBlind];
 
-pub const COVERAGE: &[&str] = &[];
+pub const COVERAGE: &[&str] = &[
+    "fault_before",
+    "fault_after",
+    "fault_duplicate",
+    "uncertain_resolved",
+    "duplicate_fenced",
+    "takeover",
+    "stale_fenced",
+    "twin_matched",
+    "shape_pg",
+    "shape_do",
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        match self {}
+        match self {
+            Self::UncertainRetriedBlind => "uncertain_retried_blind",
+        }
     }
 
     pub const fn target(self) -> Invariant {
-        match self {}
+        match self {
+            Self::UncertainRetriedBlind => Invariant::D3,
+        }
     }
 }
 
@@ -38,10 +58,50 @@ pub enum Appended {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crashed;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     pub hash: [u8; HASH_BYTES],
     pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Crash(Side),
+    Uncertain(Side),
+    Duplicate,
+}
+
+impl Fault {
+    const UNCERTAIN: [Self; 3] = [
+        Self::Uncertain(Side::Before),
+        Self::Uncertain(Side::After),
+        Self::Duplicate,
+    ];
+
+    const fn point(self) -> &'static str {
+        match self {
+            Self::Crash(Side::Before) => "crash_before",
+            Self::Crash(Side::After) => "crash_after",
+            Self::Uncertain(Side::Before) => "fault_before",
+            Self::Uncertain(Side::After) => "fault_after",
+            Self::Duplicate => "fault_duplicate",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub epoch: u64,
+    pub seq: u64,
+    pub root: bool,
+    pub gate: Vec<u8>,
+    pub chunks: Vec<Chunk>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,6 +114,16 @@ pub struct StoreMeter {
     pub read: u64,
     pub wal: u64,
     pub disk: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Audit {
+    pub checked: Vec<Invariant>,
+    pub wrong: Vec<(Invariant, String)>,
+    pub covered: Vec<&'static str>,
+    pub claims: Vec<Head>,
+    pub landed: Vec<Request>,
+    pub acked: u64,
 }
 
 pub trait Store {
@@ -71,6 +141,8 @@ pub trait Store {
     fn chunk(&mut self, hash: &[u8; HASH_BYTES]) -> Result<Option<Vec<u8>>, Crashed>;
     fn crash(&mut self);
     fn arm(&mut self, at: Option<u64>);
+    fn fault(&mut self, at: u64, fault: Fault);
+    fn audit(&mut self) -> Audit;
     fn meter(&self) -> StoreMeter;
     fn fork(&self) -> Box<dyn Store>;
 }
@@ -99,6 +171,21 @@ impl Shape {
         }
     }
 
+    const fn point(self) -> &'static str {
+        match self {
+            Self::Pg => "shape_pg",
+            Self::Do => "shape_do",
+            Self::DoShard => "shape_do_shard",
+        }
+    }
+
+    const fn twin(self) -> Self {
+        match self {
+            Self::Pg => Self::Do,
+            Self::Do | Self::DoShard => Self::Pg,
+        }
+    }
+
     pub fn pick(rng: &mut Rng) -> Self {
         Self::PICKED[rng.pick(Self::PICKED.len())]
     }
@@ -106,7 +193,10 @@ impl Shape {
 
 pub struct Ops {
     pub meter: StoreMeter,
-    crash_at: Option<u64>,
+    armed: Option<(u64, Fault)>,
+    unresolved: Option<u64>,
+    stale: Option<Request>,
+    audit: Audit,
 }
 
 impl Ops {
@@ -122,30 +212,155 @@ impl Ops {
                 wal: 0,
                 disk: 0,
             },
-            crash_at: None,
+            armed: None,
+            unresolved: None,
+            stale: None,
+            audit: Audit {
+                checked: Vec::new(),
+                wrong: Vec::new(),
+                covered: Vec::new(),
+                claims: Vec::new(),
+                landed: Vec::new(),
+                acked: 0,
+            },
         }
     }
 
-    pub const fn fork(&self) -> Self {
+    pub fn fork(&self) -> Self {
         Self {
             meter: self.meter,
-            crash_at: None,
+            armed: None,
+            unresolved: None,
+            stale: None,
+            audit: Audit {
+                claims: self.audit.claims.clone(),
+                acked: self.audit.acked,
+                ..Audit::default()
+            },
         }
     }
 
     pub const fn arm(&mut self, at: Option<u64>) {
-        self.crash_at = at;
+        self.armed = match at {
+            Some(at) => Some((at, Fault::Crash(Side::Before))),
+            None => None,
+        };
+    }
+
+    pub const fn fault(&mut self, at: u64, fault: Fault) {
+        self.armed = Some((at, fault));
+    }
+
+    pub fn take(&mut self) -> Audit {
+        Audit {
+            checked: std::mem::take(&mut self.audit.checked),
+            wrong: std::mem::take(&mut self.audit.wrong),
+            covered: std::mem::take(&mut self.audit.covered),
+            claims: self.audit.claims.clone(),
+            landed: self.audit.landed.clone(),
+            acked: self.audit.acked,
+        }
+    }
+
+    fn fire(&mut self) -> Option<Fault> {
+        match self.armed {
+            Some((at, fault @ Fault::Crash(_))) if at == self.meter.ops => {
+                self.armed = None;
+                Some(fault)
+            }
+            _ => None,
+        }
     }
 
     pub fn step(&mut self) -> Result<(), Crashed> {
         self.meter.ops += 1;
         self.meter.round_trips += 1;
-        match self.crash_at {
-            Some(at) if at == self.meter.ops => {
-                self.crash_at = None;
-                Err(Crashed)
+        match self.fire() {
+            Some(_) => Err(Crashed),
+            None => Ok(()),
+        }
+    }
+
+    pub fn cover(&mut self, point: &'static str) {
+        if !self.audit.covered.contains(&point) {
+            self.audit.covered.push(point);
+        }
+    }
+
+    pub fn resolve(&mut self) {
+        if self.unresolved.take().is_some() {
+            self.audit.checked.push(Invariant::D3);
+            self.audit.covered.push("uncertain_resolved");
+        }
+    }
+
+    pub fn claimed(&mut self, head: Head) {
+        self.unresolved = None;
+        self.audit.claims.push(head);
+    }
+
+    pub fn append(
+        &mut self,
+        request: Request,
+        land: &mut dyn FnMut(&Request, &mut StoreMeter) -> Appended,
+    ) -> Result<Appended, Crashed> {
+        self.meter.ops += 1;
+        self.meter.round_trips += 1;
+        if let Some(stale) = self.stale.take() {
+            self.audit.checked.push(Invariant::D4);
+            match land(&stale, &mut self.meter) {
+                Appended::Fenced => self.audit.covered.push("duplicate_fenced"),
+                landed => self.audit.wrong.push((
+                    Invariant::D4,
+                    format!(
+                        "a delayed duplicate of gate {} from epoch {} came back {landed:?} after the writer moved on",
+                        stale.seq, stale.epoch
+                    ),
+                )),
             }
-            _ => Ok(()),
+        }
+        if let Some(seq) = self.unresolved.take() {
+            self.audit.checked.push(Invariant::D3);
+            if seq == request.seq {
+                self.audit.wrong.push((
+                    Invariant::D3,
+                    format!("gate {seq} was sent again after an uncertain append without reading the head"),
+                ));
+            }
+        }
+        let fault = match self.armed {
+            Some((at, fault)) if at <= self.meter.ops => {
+                self.armed = None;
+                self.audit.covered.push(fault.point());
+                Some(fault)
+            }
+            _ => None,
+        };
+        match fault {
+            Some(Fault::Crash(Side::Before)) => return Err(Crashed),
+            Some(Fault::Uncertain(Side::Before)) => {
+                self.unresolved = Some(request.seq);
+                return Ok(Appended::Uncertain);
+            }
+            _ => {}
+        }
+        let landed = land(&request, &mut self.meter);
+        if landed == Appended::Durable {
+            self.audit.acked = request.seq;
+            self.audit.landed.push(request.clone());
+        }
+        match (fault, landed) {
+            (Some(Fault::Crash(Side::After)), _) => Err(Crashed),
+            (Some(Fault::Uncertain(Side::After)), Appended::Durable) => {
+                self.unresolved = Some(request.seq);
+                Ok(Appended::Uncertain)
+            }
+            (Some(Fault::Duplicate), Appended::Durable) => {
+                self.unresolved = Some(request.seq);
+                self.stale = Some(request);
+                Ok(Appended::Uncertain)
+            }
+            _ => Ok(landed),
         }
     }
 }
@@ -155,4 +370,183 @@ pub fn open(shape: Shape, mutation: WriteSetMutation) -> Box<dyn Store> {
         Shape::Pg => Box::new(PgStore::new(Disk::default(), mutation)),
         Shape::Do | Shape::DoShard => Box::new(DoStore::new(Disk::default(), mutation)),
     }
+}
+
+fn gates(store: &dyn Store) -> Option<(Head, Vec<(u64, Vec<u8>)>)> {
+    let mut fork = store.fork();
+    let mut gates = Vec::new();
+    let head = fork
+        .live(&mut |seq, bytes| gates.push((seq, bytes.to_vec())))
+        .ok()?;
+    Some((head, gates))
+}
+
+pub fn takeover(run: &mut Run, store: &mut dyn Store, epoch: &mut u64, head: &mut Head, appends: u64) {
+    let stale = *epoch;
+    store.arm(None);
+    let Some(before) = gates(store) else {
+        return;
+    };
+    let Ok(claimed) = store.claim() else {
+        return;
+    };
+    run.cover("takeover");
+    for seq in [claimed.last + 1, claimed.last.max(1)] {
+        let gate = Gate {
+            kind: Kind::Reply,
+            epoch: stale,
+            seq,
+            turn: 0,
+            entries: Vec::new(),
+        };
+        let bytes = record::encode(&gate, run.key);
+        run.checked(Invariant::D4);
+        match store.append(stale, seq, false, &bytes, &[]) {
+            Ok(Appended::Fenced) => run.cover("stale_fenced"),
+            Ok(landed @ (Appended::Durable | Appended::Uncertain)) => run.fail(
+                Invariant::D4,
+                format!(
+                    "epoch {stale} appended gate {seq} after epoch {} took over and got {landed:?}",
+                    claimed.epoch
+                ),
+            ),
+            Err(Crashed) => return,
+        }
+    }
+    let audit = store.audit();
+    absorb(run, audit);
+    run.checked(Invariant::D4);
+    match gates(store) {
+        Some(after) if after.0.last == before.0.last && after.1 == before.1 => {}
+        _ => run.fail(
+            Invariant::D4,
+            format!("the reachable gates changed while only the stale epoch {stale} wrote"),
+        ),
+    }
+    *epoch = claimed.epoch;
+    head.epoch = claimed.epoch;
+    let at = store.meter().ops + run.rng.range(1, appends.max(1));
+    store.fault(at, Fault::UNCERTAIN[run.rng.pick(Fault::UNCERTAIN.len())]);
+}
+
+fn absorb(run: &mut Run, audit: Audit) {
+    for invariant in audit.checked {
+        run.checked(invariant);
+    }
+    for (invariant, message) in audit.wrong {
+        run.fail(invariant, message);
+    }
+    for point in audit.covered {
+        run.cover(point);
+    }
+}
+
+fn reachable(run: &mut Run, store: &dyn Store, claims: &[Head]) {
+    let Some((head, gates)) = gates(store) else {
+        return;
+    };
+    let mut prev: Option<(u64, u64)> = None;
+    for (seq, bytes) in gates {
+        let Some(gate) = record::decode(&bytes, run.key) else {
+            continue;
+        };
+        run.checked(Invariant::D4);
+        let fenced = claims
+            .iter()
+            .find(|claim| seq > claim.last && gate.epoch < claim.epoch);
+        let wrong = if let Some(claim) = fenced {
+            Some(format!(
+                "gate {seq} from epoch {} is reachable past epoch {}'s claim at {}",
+                gate.epoch, claim.epoch, claim.last
+            ))
+        } else if gate.epoch > head.epoch {
+            Some(format!("gate {seq} carries epoch {} above the head's {}", gate.epoch, head.epoch))
+        } else if let Some((at, epoch)) = prev.filter(|(at, epoch)| at + 1 != seq || gate.epoch < *epoch) {
+            Some(format!("gate {seq} epoch {} follows gate {at} epoch {epoch}", gate.epoch))
+        } else {
+            None
+        };
+        if let Some(message) = wrong {
+            run.fail(Invariant::D4, message);
+            return;
+        }
+        prev = Some((seq, gate.epoch));
+    }
+}
+
+fn survives(run: &mut Run, store: &dyn Store, acked: u64) {
+    let mut fork = store.fork();
+    fork.crash();
+    run.checked(Invariant::D1);
+    match fork.head() {
+        Ok(head) if head.map_or(0, |head| head.last) >= acked => {}
+        Ok(head) => run.fail(
+            Invariant::D1,
+            format!(
+                "gate {acked} was acknowledged durable but a crash leaves the head at {}",
+                head.map_or(0, |head| head.last)
+            ),
+        ),
+        Err(Crashed) => {}
+    }
+}
+
+fn twin(run: &mut Run, store: &dyn Store, landed: &[Request]) {
+    let shape = run.shape.twin();
+    let mut twin = open(shape, WriteSetMutation::None);
+    let Ok(head) = twin.claim() else {
+        return;
+    };
+    for request in landed {
+        match twin.append(head.epoch, request.seq, request.root, &request.gate, &request.chunks) {
+            Ok(Appended::Durable) => {}
+            other => {
+                run.fail(
+                    Invariant::D11,
+                    format!(
+                        "{} refused gate {} that {} accepted: {other:?}",
+                        shape.name(),
+                        request.seq,
+                        run.shape.name()
+                    ),
+                );
+                return;
+            }
+        }
+    }
+    run.checked(Invariant::D11);
+    match (gates(store), gates(twin.as_ref())) {
+        (Some((mine, ours)), Some((theirs, twins)))
+            if (mine.last, mine.root) == (theirs.last, theirs.root) && ours == twins =>
+        {
+            run.cover("twin_matched");
+        }
+        (Some((mine, ours)), Some((theirs, twins))) => run.fail(
+            Invariant::D11,
+            format!(
+                "{} resumes {} gates to last {} root {} but {} resumes {} gates to last {} root {}",
+                run.shape.name(),
+                ours.len(),
+                mine.last,
+                mine.root,
+                shape.name(),
+                twins.len(),
+                theirs.last,
+                theirs.root
+            ),
+        ),
+        _ => {}
+    }
+}
+
+pub fn audit(run: &mut Run, store: &mut dyn Store) {
+    run.cover(run.shape.point());
+    let audit = store.audit();
+    let claims = audit.claims.clone();
+    let landed = audit.landed.clone();
+    let acked = audit.acked;
+    absorb(run, audit);
+    reachable(run, store, &claims);
+    survives(run, store, acked);
+    twin(run, store, &landed);
 }

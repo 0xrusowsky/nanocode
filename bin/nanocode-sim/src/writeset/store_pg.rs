@@ -2,23 +2,31 @@ use super::{
     Invariant, WriteSetMutation,
     disk::{Disk, Key},
     record::HASH_BYTES,
-    store::{Appended, Chunk, Crashed, Head, Ops, Store, StoreMeter},
+    store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mutation {}
+pub enum Mutation {
+    CasIgnoresEpoch,
+    CasIgnoresLast,
+}
 
-pub const ALL: [Mutation; 0] = [];
+pub const ALL: [Mutation; 2] = [Mutation::CasIgnoresEpoch, Mutation::CasIgnoresLast];
 
-pub const COVERAGE: &[&str] = &[];
+pub const COVERAGE: &[&str] = &["pg_toasted"];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        match self {}
+        match self {
+            Self::CasIgnoresEpoch => "cas_ignores_epoch",
+            Self::CasIgnoresLast => "cas_ignores_last",
+        }
     }
 
     pub const fn target(self) -> Invariant {
-        match self {}
+        match self {
+            Self::CasIgnoresEpoch | Self::CasIgnoresLast => Invariant::D4,
+        }
     }
 }
 
@@ -31,6 +39,128 @@ const HEAD_KEY: Key = Key {
     b: 0,
 };
 const WORD: usize = 8;
+
+const MAXALIGN: u64 = 8;
+const XLOG_RECORD: u64 = 24;
+const XLOG_BLOCK_HEADER: u64 = 4;
+const RELFILE_LOCATOR: u64 = 12;
+const BLOCK_NUMBER: u64 = 4;
+const XLOG_DATA_HEADER_SHORT: u64 = 2;
+const XL_HEAP_INSERT: u64 = 3;
+const XL_HEAP_UPDATE: u64 = 14;
+const XL_HEAP_HEADER: u64 = 5;
+const XL_BTREE_INSERT: u64 = 2;
+const XL_XACT_COMMIT: u64 = 8;
+const HEAP_TUPLE_HEADER: u64 = 23;
+const ITEM_ID: u64 = 4;
+const INDEX_TUPLE_HEADER: u64 = 8;
+const VARLENA_HEADER: u64 = 4;
+const SHORT_VARLENA_HEADER: u64 = 1;
+const SHORT_VARLENA_MAX: u64 = 126;
+const TOAST_TUPLE_THRESHOLD: u64 = 2032;
+const TOAST_MAX_CHUNK: u64 = 1996;
+const TOAST_POINTER: u64 = 18;
+const BIGINT: u64 = 8;
+const INT: u64 = 4;
+const OID: u64 = 4;
+const SESSION_ID_TEXT: u64 = 36;
+const GATE_KEY: u64 = 2 * BIGINT + INT;
+const CHUNK_KEY: u64 = 2 * BIGINT + 2 * INT;
+const HEAD_KEY_BYTES: u64 = BIGINT;
+const TOAST_KEY: u64 = OID + INT;
+
+const fn align(bytes: u64) -> u64 {
+    bytes.div_ceil(MAXALIGN) * MAXALIGN
+}
+
+const fn varlena(bytes: u64) -> u64 {
+    if bytes <= SHORT_VARLENA_MAX {
+        SHORT_VARLENA_HEADER + bytes
+    } else {
+        VARLENA_HEADER + bytes
+    }
+}
+
+const fn record(main: u64, block: u64) -> u64 {
+    align(
+        XLOG_RECORD
+            + XLOG_BLOCK_HEADER
+            + RELFILE_LOCATOR
+            + BLOCK_NUMBER
+            + block
+            + XLOG_DATA_HEADER_SHORT
+            + main,
+    )
+}
+
+const fn commit() -> u64 {
+    align(XLOG_RECORD + XLOG_DATA_HEADER_SHORT + XL_XACT_COMMIT)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Cost {
+    wal: u64,
+    pages: u64,
+    rows: u64,
+}
+
+impl Cost {
+    const fn heap(data: u64) -> Self {
+        Self {
+            wal: record(XL_HEAP_INSERT, XL_HEAP_HEADER + data),
+            pages: ITEM_ID + align(align(HEAP_TUPLE_HEADER) + data),
+            rows: 1,
+        }
+    }
+
+    const fn index(key: u64) -> Self {
+        let tuple = align(INDEX_TUPLE_HEADER + key);
+        Self {
+            wal: record(XL_BTREE_INSERT, tuple),
+            pages: ITEM_ID + tuple,
+            rows: 0,
+        }
+    }
+
+    const fn hot(data: u64) -> Self {
+        Self {
+            wal: record(XL_HEAP_UPDATE, XL_HEAP_HEADER + data),
+            pages: 0,
+            rows: 0,
+        }
+    }
+
+    const fn add(self, other: Self) -> Self {
+        Self {
+            wal: self.wal + other.wal,
+            pages: self.pages + other.pages,
+            rows: self.rows + other.rows,
+        }
+    }
+
+    fn row(fixed: u64, key: u64, body: u64) -> (Self, bool) {
+        let toasted = varlena(body) > TOAST_TUPLE_THRESHOLD;
+        let mut cost = if toasted {
+            Self::heap(fixed + TOAST_POINTER)
+        } else {
+            Self::heap(fixed + varlena(body))
+        }
+        .add(Self::index(key));
+        if toasted {
+            let mut left = body;
+            while left > 0 {
+                let piece = left.min(TOAST_MAX_CHUNK);
+                cost = cost
+                    .add(Self::heap(TOAST_KEY + varlena(piece)))
+                    .add(Self::index(TOAST_KEY));
+                left -= piece;
+            }
+        }
+        (cost, toasted)
+    }
+}
+
+const HEAD_DATA: u64 = 4 * BIGINT + INT + SHORT_VARLENA_HEADER + SESSION_ID_TEXT;
 
 fn head_bytes(head: Head) -> Vec<u8> {
     [head.epoch, head.last, head.root]
@@ -50,10 +180,81 @@ fn head_of(bytes: &[u8]) -> Option<Head> {
     })
 }
 
+fn read_head(disk: &Disk) -> Option<Head> {
+    head_of(disk.get(&HEAD_KEY)?)
+}
+
 pub struct PgStore {
     disk: Disk,
     ops: Ops,
+    pages: u64,
+    toasted: bool,
     mutation: WriteSetMutation,
+}
+
+fn land(
+    disk: &mut Disk,
+    pages: &mut u64,
+    toasted: &mut bool,
+    mutation: WriteSetMutation,
+    request: &Request,
+    meter: &mut StoreMeter,
+) -> Appended {
+    meter.statements += 1;
+    let Some(mut head) = read_head(disk) else {
+        return Appended::Fenced;
+    };
+    let epoch_ok = head.epoch == request.epoch
+        || mutation == WriteSetMutation::Pg(Mutation::CasIgnoresEpoch);
+    let last_ok =
+        head.last + 1 == request.seq || mutation == WriteSetMutation::Pg(Mutation::CasIgnoresLast);
+    if !epoch_ok || !last_ok {
+        return Appended::Fenced;
+    }
+    disk.put(
+        Key {
+            table: GATE,
+            a: request.seq,
+            b: 0,
+        },
+        request.gate.clone(),
+    );
+    let (mut cost, mut toast) = Cost::row(GATE_KEY, GATE_KEY, request.gate.len() as u64);
+    for (ord, chunk) in request.chunks.iter().enumerate() {
+        disk.put(
+            Key {
+                table: CHUNK,
+                a: request.seq,
+                b: ord as u64,
+            },
+            [chunk.hash.as_slice(), &chunk.body].concat(),
+        );
+        let (row, big) = Cost::row(
+            CHUNK_KEY + varlena(HASH_BYTES as u64),
+            CHUNK_KEY,
+            chunk.body.len() as u64,
+        );
+        cost = cost.add(row);
+        toast |= big;
+    }
+    head.last = request.seq;
+    if request.root {
+        head.root = request.seq;
+    }
+    disk.put(HEAD_KEY, head_bytes(head));
+    disk.sync();
+    cost = cost.add(Cost::hot(HEAD_DATA));
+    *toasted |= toast;
+    *pages += cost.pages;
+    meter.wal += cost.wal + commit();
+    meter.rows += cost.rows;
+    meter.written += (request.gate.len()
+        + request
+            .chunks
+            .iter()
+            .map(|chunk| HASH_BYTES + chunk.body.len())
+            .sum::<usize>()) as u64;
+    Appended::Durable
 }
 
 impl PgStore {
@@ -61,12 +262,10 @@ impl PgStore {
         Self {
             disk,
             ops: Ops::new(),
+            pages: 0,
+            toasted: false,
             mutation,
         }
-    }
-
-    fn read_head(&self) -> Option<Head> {
-        head_of(self.disk.get(&HEAD_KEY)?)
     }
 }
 
@@ -74,10 +273,19 @@ impl Store for PgStore {
     fn claim(&mut self) -> Result<Head, Crashed> {
         self.ops.step()?;
         self.ops.meter.statements += 1;
-        let mut head = self.read_head().unwrap_or_default();
+        let found = read_head(&self.disk);
+        let cost = if found.is_some() {
+            Cost::hot(HEAD_DATA)
+        } else {
+            Cost::heap(HEAD_DATA).add(Cost::index(HEAD_KEY_BYTES))
+        };
+        let mut head = found.unwrap_or_default();
         head.epoch += 1;
         self.disk.put(HEAD_KEY, head_bytes(head));
         self.disk.sync();
+        self.pages += cost.pages;
+        self.ops.meter.wal += cost.wal + commit();
+        self.ops.claimed(head);
         Ok(head)
     }
 
@@ -89,57 +297,39 @@ impl Store for PgStore {
         gate: &[u8],
         chunks: &[Chunk],
     ) -> Result<Appended, Crashed> {
-        self.ops.step()?;
-        self.ops.meter.statements += 1;
-        let Some(mut head) = self.read_head() else {
-            return Ok(Appended::Fenced);
+        let request = Request {
+            epoch,
+            seq,
+            root,
+            gate: gate.to_vec(),
+            chunks: chunks.to_vec(),
         };
-        if head.epoch != epoch || head.last + 1 != seq {
-            return Ok(Appended::Fenced);
-        }
-        self.disk.put(
-            Key {
-                table: GATE,
-                a: seq,
-                b: 0,
-            },
-            gate.to_vec(),
+        let (disk, pages, toasted, mutation) = (
+            &mut self.disk,
+            &mut self.pages,
+            &mut self.toasted,
+            self.mutation,
         );
-        for (ord, chunk) in chunks.iter().enumerate() {
-            self.disk.put(
-                Key {
-                    table: CHUNK,
-                    a: seq,
-                    b: ord as u64,
-                },
-                [chunk.hash.as_slice(), &chunk.body].concat(),
-            );
+        let appended = self.ops.append(request, &mut |request, meter| {
+            land(disk, pages, toasted, mutation, request, meter)
+        });
+        if self.toasted {
+            self.ops.cover("pg_toasted");
         }
-        head.last = seq;
-        if root {
-            head.root = seq;
-        }
-        self.disk.put(HEAD_KEY, head_bytes(head));
-        self.disk.sync();
-        self.ops.meter.rows += 1 + chunks.len() as u64;
-        self.ops.meter.written += (gate.len()
-            + chunks
-                .iter()
-                .map(|chunk| HASH_BYTES + chunk.body.len())
-                .sum::<usize>()) as u64;
-        Ok(Appended::Durable)
+        appended
     }
 
     fn head(&mut self) -> Result<Option<Head>, Crashed> {
         self.ops.step()?;
         self.ops.meter.statements += 1;
-        Ok(self.read_head())
+        self.ops.resolve();
+        Ok(read_head(&self.disk))
     }
 
     fn live(&mut self, sink: &mut dyn FnMut(u64, &[u8])) -> Result<Head, Crashed> {
         self.ops.step()?;
         self.ops.meter.statements += 1;
-        let head = self.read_head().unwrap_or_default();
+        let head = read_head(&self.disk).unwrap_or_default();
         for (key, body) in self.disk.table(GATE, head.root) {
             if key.a > head.last {
                 break;
@@ -170,9 +360,17 @@ impl Store for PgStore {
         self.ops.arm(at);
     }
 
+    fn fault(&mut self, at: u64, fault: Fault) {
+        self.ops.fault(at, fault);
+    }
+
+    fn audit(&mut self) -> Audit {
+        self.ops.take()
+    }
+
     fn meter(&self) -> StoreMeter {
         StoreMeter {
-            disk: self.disk.bytes(),
+            disk: self.pages,
             ..self.ops.meter
         }
     }
@@ -181,6 +379,8 @@ impl Store for PgStore {
         Box::new(Self {
             disk: self.disk.clone(),
             ops: self.ops.fork(),
+            pages: self.pages,
+            toasted: self.toasted,
             mutation: self.mutation,
         })
     }
