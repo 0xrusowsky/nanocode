@@ -696,6 +696,7 @@ default_table='
 1 canary_write_set_head_holds_ref_list canary:16 --scenario write_set --store pg --mutation head_holds_ref_list
 
 # write_set current layout
+1 write_set_current pass --scenario write_set --layout current
 
 # write_set exhaustive gates
 
