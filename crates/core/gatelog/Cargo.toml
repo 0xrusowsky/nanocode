@@ -10,6 +10,10 @@ description = "Minimum write set durability: gate records, content chunks, the l
 autotests = false
 autobenches = false
 
+[dependencies]
+nanocode-digest.workspace = true
+nanocode-zstd.workspace = true
+
 [lints]
 workspace = true
 

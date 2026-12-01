@@ -773,6 +773,10 @@ dependencies = [
 [[package]]
 name = "nanocode-gatelog"
 version = "0.7.0"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-zstd",
+]
 
 [[package]]
 name = "nanocode-gif"

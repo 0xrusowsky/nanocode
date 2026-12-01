@@ -1,1 +1,15 @@
 pub mod formats;
+pub mod sim;
+
+mod dictionary;
+mod wire;
+
+pub use dictionary::{
+    Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
+};
+pub use wire::{
+    Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
+    ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX, HASH_BYTES, Hash, Header, ID_BYTES,
+    InputClass, Kind, Outcome, Status, VARINT_MAX, ValueKind, WireError, chunk_body, decode,
+    decode_entries, encode, entries_body, put_entry, put_var, session_key, var_len,
+};
