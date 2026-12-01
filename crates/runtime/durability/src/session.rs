@@ -3508,6 +3508,11 @@ impl DurableSession {
     }
 
     #[must_use]
+    pub fn facts_only(&self) -> bool {
+        StateStore::facts_only(&self.store)
+    }
+
+    #[must_use]
     pub fn facts(&self) -> Option<Arc<dyn crate::FactLog>> {
         let logs = StateStore::facts(&self.store)?;
         let lineage = self

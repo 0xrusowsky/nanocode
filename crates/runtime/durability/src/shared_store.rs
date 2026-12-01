@@ -191,6 +191,7 @@ pub struct SharedStore {
     colocation: Option<std::sync::Arc<dyn crate::Colocation>>,
     children: Option<std::sync::Arc<dyn crate::ChildScopes>>,
     facts: Option<std::sync::Arc<dyn crate::FactLogs>>,
+    facts_only: bool,
     batches_companion_acquisition: bool,
     supports_events: bool,
     supports_summaries: bool,
@@ -247,6 +248,7 @@ impl SharedStore {
         let colocation = store.colocation();
         let children = store.child_scopes();
         let facts = store.facts();
+        let facts_only = store.facts_only();
         let readers = store.handles();
         let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
@@ -260,6 +262,7 @@ impl SharedStore {
             colocation,
             children,
             facts,
+            facts_only,
             batches_companion_acquisition,
             supports_events,
             supports_summaries,
@@ -1538,6 +1541,10 @@ impl StateStore for SharedStore {
 
     fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
         self.facts.clone()
+    }
+
+    fn facts_only(&self) -> bool {
+        self.facts_only
     }
 
     fn batches_companion_acquisition(&self) -> bool {
