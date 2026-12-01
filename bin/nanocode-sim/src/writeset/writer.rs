@@ -4,10 +4,11 @@ use nanocode_digest::blake3;
 
 use super::{
     Invariant, Run, WriteSetMutation, disk,
-    meter::TurnMeter,
+    meter::{self, TurnMeter},
     record::{self, Block, Content, Entry, Gate, HASH_BYTES, ID_BYTES, InputClass, Kind, Status},
     render,
     resume::{self, Live},
+    scale,
     store::{self, Appended, Chunk, Crashed, Head, Store},
     workload::{Call, Effect, Turn, Workload},
     world::{Owed, Recovery, World},
@@ -282,11 +283,13 @@ impl Writer {
             turn: self.live.next_turn(),
             entries,
         };
+        let gate = meter::derive(run, gate, &self.live);
         let bytes = record::encode(&gate, run.key);
         let chunks = std::mem::take(&mut self.chunks);
         run.meter.gate(&gate, bytes.len(), chunks.len());
+        run.meter.chunked(&chunks);
         run.mix(&bytes);
-        let compaction = kind == Kind::Compaction;
+        let compaction = scale::rolls(run, kind);
         disk::power(
             run,
             store,
@@ -338,6 +341,7 @@ impl Writer {
         if compaction {
             self.head.root = seq;
         }
+        run.meter.stored(store.meter(), self.head);
         ledger(run, world, seq, &gate.entries);
         for id in self.unacked.drain(..) {
             world.ack(id);

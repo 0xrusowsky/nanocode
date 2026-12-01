@@ -687,6 +687,13 @@ default_table='
 1 canary_write_set_resume_reads_from_start canary:16 --scenario write_set --mutation resume_reads_from_start
 
 # write_set meter and scale
+1 canary_write_set_writes_intent canary:16 --scenario write_set --mutation writes_intent
+1 canary_write_set_writes_event canary:16 --scenario write_set --mutation writes_event
+1 canary_write_set_writes_request canary:16 --scenario write_set --mutation writes_request
+1 canary_write_set_writes_snapshot canary:16 --scenario write_set --mutation writes_snapshot
+1 canary_write_set_rewrites_tail canary:16 --scenario write_set --mutation rewrites_tail
+1 canary_write_set_compaction_never_rolls canary:16 --scenario write_set --mutation compaction_never_rolls
+1 canary_write_set_head_holds_ref_list canary:16 --scenario write_set --store pg --mutation head_holds_ref_list
 
 # write_set current layout
 

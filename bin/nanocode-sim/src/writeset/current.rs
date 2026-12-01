@@ -155,6 +155,7 @@ impl Today {
             derivable: commit.derivable,
             allowance: GATE_ENVELOPE_MAX as u64 + ENTRY_ENVELOPE_MAX as u64 * commit.entries,
             compaction: false,
+            ..GateMeter::default()
         });
     }
 

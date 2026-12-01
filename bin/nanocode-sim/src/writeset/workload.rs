@@ -176,6 +176,7 @@ pub fn turns(run: &mut Run) -> Workload {
             }
         })
         .collect::<Vec<_>>();
+    turns = scale::shaped(run, turns);
     let sends = sends(run, &turns, seen_window);
     cover(run, &turns, &sends);
     record::reread(&mut run.rng, &mut turns);

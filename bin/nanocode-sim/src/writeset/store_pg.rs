@@ -1,8 +1,10 @@
 use super::{
     Invariant, WriteSetMutation,
     disk::{self, Disk, Key},
+    meter,
     record::HASH_BYTES,
     resume,
+    scale,
     store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
 };
 
@@ -229,6 +231,7 @@ fn land(
         },
         request.gate.clone(),
     );
+    meter::rewrite_tail(mutation, disk, GATE, request.seq);
     let (mut cost, mut toast) = Cost::row(GATE_KEY, GATE_KEY, request.gate.len() as u64);
     for (ord, chunk) in request.chunks.iter().enumerate() {
         disk.put(
@@ -251,7 +254,7 @@ fn land(
     if request.root {
         head.root = request.seq;
     }
-    disk.put(HEAD_KEY, head_bytes(head));
+    disk.put(HEAD_KEY, scale::head_row(mutation, head_bytes(head), head));
     disk.sync();
     cost = cost.add(Cost::hot(HEAD_DATA));
     *toasted |= toast;
@@ -382,6 +385,7 @@ impl Store for PgStore {
     fn meter(&self) -> StoreMeter {
         StoreMeter {
             disk: self.pages,
+            put: self.disk.written,
             ..self.ops.meter
         }
     }

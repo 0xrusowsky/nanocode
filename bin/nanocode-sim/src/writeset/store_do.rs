@@ -1,6 +1,7 @@
 use super::{
     Invariant, WriteSetMutation,
     disk::{Disk, Key},
+    meter,
     record::HASH_BYTES,
     resume,
     store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
@@ -110,6 +111,7 @@ fn land(
         },
         request.gate.clone(),
     );
+    meter::rewrite_tail(mutation, disk, GATES, request.seq);
     if request.root {
         dirty += pages(ROWID);
         disk.put(ROOT_KEY, request.seq.to_le_bytes().to_vec());
@@ -220,6 +222,7 @@ impl Store for DoStore {
     fn meter(&self) -> StoreMeter {
         StoreMeter {
             disk: self.disk.bytes(),
+            put: self.disk.written,
             ..self.ops.meter
         }
     }
