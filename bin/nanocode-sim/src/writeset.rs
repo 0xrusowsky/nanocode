@@ -10,6 +10,7 @@ mod current;
 mod disk;
 mod meter;
 mod real_core;
+mod real_sql;
 mod record;
 mod render;
 mod resume;
@@ -92,6 +93,7 @@ pub enum WriteSetMutation {
     Meter(meter::Mutation),
     Scale(scale::Mutation),
     Core(real_core::Mutation),
+    Sql(real_sql::Mutation),
 }
 
 impl WriteSetMutation {
@@ -110,6 +112,7 @@ impl WriteSetMutation {
         all.extend(meter::ALL.map(Self::Meter));
         all.extend(scale::ALL.map(Self::Scale));
         all.extend(real_core::ALL.map(Self::Core));
+        all.extend(real_sql::ALL.map(Self::Sql));
         all
     }
 
@@ -135,6 +138,7 @@ impl WriteSetMutation {
             Self::Meter(mutation) => mutation.name(),
             Self::Scale(mutation) => mutation.name(),
             Self::Core(mutation) => mutation.name(),
+            Self::Sql(mutation) => mutation.name(),
         }
     }
 
@@ -154,6 +158,7 @@ impl WriteSetMutation {
             Self::Meter(mutation) => mutation.target(),
             Self::Scale(mutation) => mutation.target(),
             Self::Core(mutation) => mutation.target(),
+            Self::Sql(mutation) => mutation.target(),
         })
     }
 
@@ -177,6 +182,7 @@ pub enum Layout {
 pub enum Subject {
     Model,
     Core,
+    Sql,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +224,7 @@ impl WriteSetArgs {
                 self.subject = match value {
                     "model" => Subject::Model,
                     "core" => Subject::Core,
+                    "sql" => Subject::Sql,
                     _ => return None,
                 }
             }
@@ -310,7 +317,12 @@ pub struct Run {
 impl Run {
     fn new(seed: u64, args: WriteSetArgs) -> Self {
         let mut rng = Rng::derive(seed, SCENARIO);
-        let shape = args.store.unwrap_or_else(|| store::Shape::pick(&mut rng));
+        let shape = match args.subject {
+            Subject::Sql => store::Shape::Pg,
+            Subject::Model | Subject::Core => {
+                args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
+            }
+        };
         let key = rng.draw();
         Self {
             seed,
@@ -374,6 +386,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
         Layout::Mws => match run.args.subject {
             Subject::Model => writer::drive(&mut run, &turns),
             Subject::Core => real_core::drive(&mut run, &turns),
+            Subject::Sql => real_sql::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -423,6 +436,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Core {
         command.push_str(" --subject core");
+    }
+    if args.subject == Subject::Sql {
+        command.push_str(" --subject sql");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));

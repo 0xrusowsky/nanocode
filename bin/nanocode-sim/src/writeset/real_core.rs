@@ -383,9 +383,18 @@ pub fn drive(run: &mut Run, workload: &Workload) {
         .into_iter()
         .find(|mutation| run.is(super::WriteSetMutation::Core(*mutation)))
         .map_or(gatelog::sim::Mutation::None, Mutation::crate_mutation);
-    gatelog::sim::mutate(mutation);
     let mut store = store::open(run.shape, run.args.mutation, run.seed);
-    let mut core = match open(run, store.as_mut()) {
+    drive_on(run, workload, store.as_mut(), mutation);
+}
+
+pub fn drive_on(
+    run: &mut Run,
+    workload: &Workload,
+    store: &mut dyn Store,
+    mutation: gatelog::sim::Mutation,
+) {
+    gatelog::sim::mutate(mutation);
+    let mut core = match open(run, store) {
         Ok(core) => core,
         Err(stop) => {
             run.fail(Invariant::D1, format!("the first open stopped: {stop}"));
@@ -394,7 +403,7 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     };
     let mut world = World::default();
     for turn in &workload.turns {
-        if let Err(stop) = core.turn(run, store.as_mut(), &mut world, workload, turn) {
+        if let Err(stop) = core.turn(run, store, &mut world, workload, turn) {
             run.fail(
                 Invariant::D1,
                 format!("a turn stopped ({stop}) with no fault armed"),
