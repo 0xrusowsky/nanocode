@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use nanocode_tool_host::ToolOutput;
-use nanocode_turnlog::{Fold, Point, Writing};
+use nanocode_turnlog::{CacheRead, Fold, Point, Writing};
 use serde_json::value::RawValue;
 
 use super::OneLog;
@@ -237,14 +237,14 @@ pub(crate) struct Scope {
 
 enum Cached {
     Remembered(Snapshot),
-    Stored(Option<Snapshot>),
+    Stored(Option<Snapshot>, CacheRead),
 }
 
 impl Cached {
     const fn snapshot(&self) -> Option<&Snapshot> {
         match self {
             Self::Remembered(snapshot) => Some(snapshot),
-            Self::Stored(snapshot) => snapshot.as_ref(),
+            Self::Stored(snapshot, _) => snapshot.as_ref(),
         }
     }
 }
@@ -295,7 +295,7 @@ impl FactSink for Observed<'_> {
 
 impl OneLog {
     async fn replayed(&self, scope: &Scope) -> Result<Replay, StoreError> {
-        self.replayed_after(scope, None, Counted::Not)
+        self.replayed_after(scope, (None, CacheRead::default()), Counted::Not)
             .await
             .map(|(replay, _)| replay)
     }
@@ -315,12 +315,10 @@ impl OneLog {
         nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
             monotonic_counter.nc.facts.replays_cached = 1_u64
         });
-        let cached = self
-            .log
-            .cached_state(&scope.state)
-            .await?
-            .filter(|snapshot| snapshot.family == family && snapshot.format == format);
-        Ok(Cached::Stored(cached))
+        let (cached, cache) = self.log.cached_state_read(&scope.state).await?;
+        let cached =
+            cached.filter(|snapshot| snapshot.family == family && snapshot.format == format);
+        Ok(Cached::Stored(cached, cache))
     }
 
     async fn replayed_from(
@@ -339,11 +337,15 @@ impl OneLog {
                 Ok((replay, head))
             }
             Cached::Remembered(remembered) => {
-                self.replayed_after(scope, Some(remembered), Counted::Not)
-                    .await
+                self.replayed_after(
+                    scope,
+                    (Some(remembered), CacheRead::default()),
+                    Counted::Not,
+                )
+                .await
             }
-            Cached::Stored(stored) => {
-                self.replayed_after(scope, stored, Counted::PastStored)
+            Cached::Stored(stored, cache) => {
+                self.replayed_after(scope, (stored, cache), Counted::PastStored)
                     .await
             }
         }
@@ -445,7 +447,7 @@ impl OneLog {
     async fn replayed_after(
         &self,
         scope: &Scope,
-        snapshot: Option<Snapshot>,
+        (snapshot, cache): (Option<Snapshot>, CacheRead),
         counted: Counted,
     ) -> Result<(Replay, u64), StoreError> {
         let mut after = snapshot.as_ref().map_or(0, |snapshot| snapshot.seq);
@@ -459,8 +461,8 @@ impl OneLog {
         let held = scope.clone();
         let ((facts, stated), read) = self
             .log
-            .facts_read(
-                after,
+            .facts_read_cached(
+                (after, cache),
                 (Vec::new(), Vec::new()),
                 move |(facts, stated), seq, state, fact| {
                     if in_scope(&held, state, fact) {
