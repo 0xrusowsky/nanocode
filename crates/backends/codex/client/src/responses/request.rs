@@ -564,6 +564,12 @@ impl<'a> Iterator for ResponseHistoryRevIter<'a> {
 impl ExactSizeIterator for ResponseHistoryRevIter<'_> {}
 
 #[derive(Clone, Copy)]
+pub(crate) struct Continuation<'a> {
+    pub(crate) previous_response_id: &'a str,
+    pub(crate) sent: usize,
+}
+
+#[derive(Clone, Copy)]
 pub struct ResponsesInput<'a> {
     first: &'a [ResponseItem],
     second: &'a [ResponseItem],
@@ -616,6 +622,27 @@ impl<'a> ResponsesInput<'a> {
             history: Some(history),
             history_start,
             tail,
+        }
+    }
+
+    #[must_use]
+    pub fn after(self, sent: usize) -> Self {
+        let first = sent.min(self.first.len());
+        let second = (sent - first).min(self.second.len());
+        Self {
+            first: self
+                .first
+                .get(first..)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&[]),
+            second: self
+                .second
+                .get(second..)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&[]),
+            history: self.history,
+            history_start: self.history_start + (sent - first - second),
+            tail: self.tail,
         }
     }
 
@@ -1074,19 +1101,19 @@ impl<'a> ResponseCreate<'a> {
         )
     }
 
-    pub(crate) fn generation_with_policy(
+    pub(crate) fn render(
         config: &'a ModelConfig,
         policy: CreatePolicy,
-        input: ResponsesInput<'a>,
-        previous_response_id: Option<&'a str>,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
     ) -> Self {
         Self::new(
             config,
             policy,
-            input,
-            previous_response_id,
+            canonical,
+            continuation,
             None,
             profile,
             turn_state,
@@ -1102,12 +1129,19 @@ impl<'a> ResponseCreate<'a> {
     fn new(
         config: &'a ModelConfig,
         policy: CreatePolicy,
-        input: ResponsesInput<'a>,
-        previous_response_id: Option<&'a str>,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
         generate: Option<bool>,
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
     ) -> Self {
+        let (input, previous_response_id) = match continuation {
+            Some(continuation) => (
+                canonical.after(continuation.sent),
+                Some(continuation.previous_response_id),
+            ),
+            None => (canonical, None),
+        };
         let websocket = matches!(
             policy.transport,
             crate::client::ResponsesTransport::WebSocket
