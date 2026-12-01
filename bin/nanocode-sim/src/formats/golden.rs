@@ -1,5 +1,6 @@
 mod antigravity;
 mod layouts;
+mod rows;
 mod session;
 mod state;
 
@@ -30,8 +31,9 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 4] = [
+const FAMILIES: [Family; 5] = [
     state::FAMILY,
+    rows::FAMILY,
     layouts::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
