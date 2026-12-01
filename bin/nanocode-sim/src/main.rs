@@ -116,6 +116,7 @@ mod threadwarm;
 mod tidy;
 mod tidy_formats;
 mod tidy_meter;
+mod tidy_probes;
 mod tidy_stamps;
 mod tidy_switches;
 mod tidy_wiring;

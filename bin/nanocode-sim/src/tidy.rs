@@ -308,6 +308,7 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
     problems.extend(opens::problems(root)?);
     problems.extend(crate::tidy_switches::check(root)?);
     problems.extend(crate::tidy_meter::check(root)?);
+    problems.extend(crate::tidy_probes::check(root)?);
     problems.extend(crate::tidy_formats::check(root)?);
     problems.extend(crate::tidy_stamps::check(root)?);
     problems.extend(crate::tidy_wiring::check(root)?);
