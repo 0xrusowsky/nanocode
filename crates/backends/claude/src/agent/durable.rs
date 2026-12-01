@@ -1957,12 +1957,26 @@ struct TemplatePrompt<'a> {
 
 const BODY_READS_IN_BUDGET: u64 = 4;
 const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
+const RECORD_READ_IN_BUDGET: u64 = 2;
 
-fn read_cost(bytes: u64) -> u64 {
+fn read_bytes_per_value_byte() -> u64 {
     if crate::sim::mutated(crate::sim::Mutation::RecordReadUnreserved) {
         return 0;
     }
-    bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE)
+    RECORD_READ_BYTES_PER_VALUE_BYTE
+}
+
+fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
+    let cost = bytes.saturating_mul(read_bytes_per_value_byte());
+    if crate::sim::mutated(crate::sim::Mutation::RecordReadUncapped) {
+        return cost;
+    }
+    let capped = cost.min(bytes_max / RECORD_READ_IN_BUDGET);
+    assert!(
+        capped <= bytes_max,
+        "a record read reserves at most the whole budget"
+    );
+    capped
 }
 
 pub(super) struct StoredRecords {
@@ -1989,7 +2003,7 @@ impl crate::RecordSource for StoredRecords {
             .bytes_max()
             .expect("stored records read under a bounded budget")
             / BODY_READS_IN_BUDGET
-            / read_cost(1).max(1)
+            / read_bytes_per_value_byte().max(1)
     }
 
     fn read(
@@ -2002,9 +2016,13 @@ impl crate::RecordSource for StoredRecords {
     > {
         Box::pin(async move {
             let wanted = keys.len();
+            let bytes_max = self
+                .budget
+                .bytes_max()
+                .expect("stored records read under a bounded budget");
             let reading = self
                 .budget
-                .reserve(read_cost(bytes))
+                .reserve(read_cost(bytes, bytes_max))
                 .await
                 .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
             let loaded = self

@@ -666,10 +666,11 @@ pub enum MemoryMutation {
     BuildFromExecutable,
     ResponseTypedKept,
     ResumableReadsHistory,
+    RecordReadUncapped,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -686,6 +687,7 @@ impl MemoryMutation {
         Self::BuildFromExecutable,
         Self::ResponseTypedKept,
         Self::ResumableReadsHistory,
+        Self::RecordReadUncapped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -712,6 +714,7 @@ impl MemoryMutation {
             Self::BuildFromExecutable => "build_from_executable",
             Self::ResponseTypedKept => "response_typed_kept",
             Self::ResumableReadsHistory => "resumable_reads_history",
+            Self::RecordReadUncapped => "record_read_uncapped",
         }
     }
 
@@ -745,6 +748,10 @@ impl MemoryMutation {
             Self::ResumableReadsHistory => {
                 entry.combo == "claude/memo" && entry.case.compact.is_some() && entry.gated()
             }
+            Self::RecordReadUncapped => entry
+                .case
+                .budget
+                .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES),
         }
     }
 
@@ -759,6 +766,7 @@ impl MemoryMutation {
             | Self::ModelOutInline
             | Self::ContentsCopied
             | Self::ThreadReadsHistory => &[],
+            Self::RecordReadUncapped => &["ERROR"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
             Self::FactsResident | Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
@@ -788,6 +796,7 @@ impl MemoryMutation {
             Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
             Self::RecordReadUnreserved => ClaudeMutation::RecordReadUnreserved,
             Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
+            Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
             Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
     }
@@ -809,7 +818,8 @@ impl MemoryMutation {
             | Self::RecordReadUnreserved
             | Self::BuildFromExecutable
             | Self::ResponseTypedKept
-            | Self::ResumableReadsHistory => TurnLogMutation::None,
+            | Self::ResumableReadsHistory
+            | Self::RecordReadUncapped => TurnLogMutation::None,
         }
     }
 
