@@ -673,7 +673,9 @@ pub(super) fn run_rounds<'a>(
                 output_config: None,
             };
             let (assistant, assistant_view) = match record {
-                Some(record) => HistoryMessage::recorded_view(assistant, record),
+                Some(record) => {
+                    HistoryMessage::recorded_view(assistant, record, state.memory_budget.is_some())
+                }
                 None => {
                     let assistant = HistoryMessage::from(assistant);
                     let view = assistant.view();

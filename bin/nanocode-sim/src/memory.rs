@@ -108,7 +108,17 @@ const PROFILES: &[Profile] = &[
             input: (3_700_000, 3_700_000),
         }),
     },
+    Profile {
+        name: RESPONSE_PROFILE,
+        results: (200, 2 << 10),
+        thought: Some(Thought {
+            thinking: (2 << 20, 2 << 20),
+            signature: (512, 512),
+            input: (1_500_000, 1_500_000),
+        }),
+    },
 ];
+const RESPONSE_PROFILE: &str = "response";
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 const MODEL_OUT_INLINE: &str = "model_out_inline";
@@ -362,6 +372,12 @@ impl Gated {
             .profile
             .is_some_and(|profile| profile.thought.is_some())
     }
+
+    fn responds(&self) -> bool {
+        self.case
+            .profile
+            .is_some_and(|profile| profile.name == RESPONSE_PROFILE)
+    }
 }
 
 #[derive(Clone)]
@@ -596,7 +612,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -676,10 +692,11 @@ pub enum MemoryMutation {
     ResponseTypedKept,
     ResumableReadsHistory,
     RecordReadUncapped,
+    ResponseIndexParsed,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -697,6 +714,7 @@ impl MemoryMutation {
         Self::ResponseTypedKept,
         Self::ResumableReadsHistory,
         Self::RecordReadUncapped,
+        Self::ResponseIndexParsed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -724,6 +742,7 @@ impl MemoryMutation {
             Self::ResponseTypedKept => "response_typed_kept",
             Self::ResumableReadsHistory => "resumable_reads_history",
             Self::RecordReadUncapped => "record_read_uncapped",
+            Self::ResponseIndexParsed => "response_index_parsed",
         }
     }
 
@@ -747,20 +766,27 @@ impl MemoryMutation {
             }
             Self::ContentsCopied => peaked && entry.combo.starts_with("gemini/"),
             Self::ThreadReadsHistory => entry.case.threads,
-            Self::ReadRowsHeld
-            | Self::PlainsUnshared
-            | Self::RecordReadUnreserved
-            | Self::ResponseTypedKept => {
+            Self::ReadRowsHeld | Self::PlainsUnshared | Self::RecordReadUnreserved => {
+                referring
+                    && entry.peak.is_some()
+                    && entry.case.reopen.is_none()
+                    && !entry.responds()
+            }
+            Self::ResponseTypedKept => {
                 referring && entry.peak.is_some() && entry.case.reopen.is_none()
             }
             Self::BuildFromExecutable => entry.case.rebuilt && entry.gated(),
             Self::ResumableReadsHistory => {
                 entry.combo == "claude/memo" && entry.case.compact.is_some() && entry.gated()
             }
-            Self::RecordReadUncapped => entry
-                .case
-                .budget
-                .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES),
+            Self::RecordReadUncapped => {
+                entry
+                    .case
+                    .budget
+                    .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES)
+                    && !entry.responds()
+            }
+            Self::ResponseIndexParsed => entry.responds() && entry.peak.is_some(),
         }
     }
 
@@ -783,7 +809,8 @@ impl MemoryMutation {
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
             | Self::RecordReadUnreserved
-            | Self::ResponseTypedKept => &["PEAK"],
+            | Self::ResponseTypedKept
+            | Self::ResponseIndexParsed => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
         }
@@ -806,6 +833,7 @@ impl MemoryMutation {
             Self::RecordReadUnreserved => ClaudeMutation::RecordReadUnreserved,
             Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
             Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
+            Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
             Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
     }
@@ -828,7 +856,8 @@ impl MemoryMutation {
             | Self::BuildFromExecutable
             | Self::ResponseTypedKept
             | Self::ResumableReadsHistory
-            | Self::RecordReadUncapped => TurnLogMutation::None,
+            | Self::RecordReadUncapped
+            | Self::ResponseIndexParsed => TurnLogMutation::None,
         }
     }
 
