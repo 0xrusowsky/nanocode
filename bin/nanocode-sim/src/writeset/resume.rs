@@ -103,6 +103,10 @@ pub struct Resumed {
     pub torn: u64,
 }
 
+pub const fn sampled(seq: u64) -> bool {
+    seq.is_power_of_two()
+}
+
 pub fn read_from(mutation: WriteSetMutation, root: u64) -> u64 {
     if mutation == WriteSetMutation::Resume(Mutation::ResumeReadsFromStart) {
         0

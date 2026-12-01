@@ -97,6 +97,7 @@ pub struct Disk {
     lazy: bool,
     trust: bool,
     journal: Option<Vec<Event>>,
+    held: u64,
     pub written: u64,
     pub syncs: u64,
 }
@@ -112,6 +113,7 @@ impl Disk {
             lazy: mutation == WriteSetMutation::Disk(Mutation::AckBeforeSync),
             trust: mutation == WriteSetMutation::Disk(Mutation::ResumeTrustsTornTail),
             journal: None,
+            held: 0,
             written: 0,
             syncs: 0,
         }
@@ -134,7 +136,10 @@ impl Disk {
             key,
             before: before.clone(),
         }));
-        self.state.insert(key, value);
+        self.held += value.len() as u64;
+        if let Some(old) = self.state.insert(key, value) {
+            self.held -= old.len() as u64;
+        }
         self.unsynced.push(Write { key, before });
     }
 
@@ -150,10 +155,16 @@ impl Disk {
     }
 
     fn restore(&mut self, write: Write) {
-        match write.before {
-            Some(value) => self.state.insert(write.key, value),
+        let undone = match write.before {
+            Some(value) => {
+                self.held += value.len() as u64;
+                self.state.insert(write.key, value)
+            }
             None => self.state.remove(&write.key),
         };
+        if let Some(old) = undone {
+            self.held -= old.len() as u64;
+        }
     }
 
     pub fn lose(&mut self) -> Loss {
@@ -249,8 +260,8 @@ impl Disk {
         )
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.state.values().map(|value| value.len() as u64).sum()
+    pub const fn bytes(&self) -> u64 {
+        self.held
     }
 }
 
@@ -288,6 +299,9 @@ pub fn bodies(store: &mut dyn Store, live: &mut Live) -> Result<(), Crashed> {
 }
 
 pub fn power(run: &mut Run, store: &dyn Store, live: &Live, append: &Append<'_>) {
+    if !resume::sampled(append.seq) {
+        return;
+    }
     let Some(gate) = record::decode(append.gate, run.key) else {
         return;
     };

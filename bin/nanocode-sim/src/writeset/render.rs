@@ -438,7 +438,7 @@ pub fn check(
         .map(|audit| (audit.edits, audit.canonical.clone()));
     let mut fork = None;
     let image = match (previous, decoded) {
-        (Some(audit), Some(gate)) if !seq.is_power_of_two() && gate.seq == audit.image.last + 1 => {
+        (Some(audit), Some(gate)) if !resume::sampled(seq) && gate.seq == audit.image.last + 1 => {
             let mut image = audit.image;
             image.apply(gate.seq, gate);
             image

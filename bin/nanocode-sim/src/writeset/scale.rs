@@ -18,7 +18,13 @@ pub enum Mutation {
 
 pub const ALL: [Mutation; 2] = [Mutation::HeadHoldsRefList, Mutation::CompactionNeverRolls];
 
-pub const COVERAGE: &[&str] = &["scale_200", "scale_800", "scale_1600", "span_judged"];
+pub const COVERAGE: &[&str] = &[
+    "scale_200",
+    "scale_800",
+    "scale_1600",
+    "scale_6400",
+    "span_judged",
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
@@ -37,10 +43,11 @@ impl Mutation {
 
 const TURNS: (u64, u64) = (8, 48);
 const SCALE_EVERY: u64 = 8;
-const SCALES: [(u64, &str); 3] = [
+const SCALES: [(u64, &str); 4] = [
     (200, "scale_200"),
     (800, "scale_800"),
     (1_600, "scale_1600"),
+    (6_400, "scale_6400"),
 ];
 const HISTORY_VARINTS: u64 = 2;
 const VARINT_BITS: u32 = 7;

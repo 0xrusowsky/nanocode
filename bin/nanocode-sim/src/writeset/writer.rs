@@ -144,6 +144,7 @@ pub struct Writer {
     last: Option<Kind>,
     dispatched: bool,
     chunks: Vec<Chunk>,
+    compactions: u64,
 }
 
 fn blocks(call: &Call) -> (Vec<Block>, usize) {
@@ -198,6 +199,7 @@ impl Writer {
             last: None,
             dispatched: false,
             chunks: Vec::new(),
+            compactions: 0,
         }
     }
 
@@ -364,7 +366,12 @@ impl Writer {
         workload: &Workload,
         turn: &Turn,
     ) -> Result<(), Stop> {
-        settle(run, store, world);
+        self.compactions += 1;
+        if resume::sampled(self.compactions) {
+            settle(run, store, world);
+        } else {
+            owed(run, world, &self.live, self.head);
+        }
         let ids = if run.is(WriteSetMutation::Writer(Mutation::CompactionForgetsIds)) {
             Vec::new()
         } else {
