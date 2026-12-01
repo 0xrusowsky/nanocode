@@ -42,6 +42,13 @@ const SEAL_POLL_FIRST: Duration = Duration::from_millis(1);
 const SEAL_POLL_LONGEST: Duration = Duration::from_millis(100);
 const SHARED_RECORD: char = '\u{1}';
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JsonlSync {
+    #[default]
+    Commit,
+    Flush,
+}
+
 type Job = Box<dyn FnOnce(&mut Sessions) -> Option<Settled> + Send>;
 
 type Settled = Box<dyn FnOnce(Result<(), StoreError>) + Send>;
@@ -2002,7 +2009,7 @@ impl Journal {
 
     fn append_raw(&mut self, bytes: &[u8]) -> Result<u64, StoreError> {
         let length = self.file.metadata().map_err(backend)?.len();
-        let separated = length == 0 || {
+        let separated = length == 0 || length == self.index.offset || {
             let mut last = [0];
             self.reads
                 .seek(SeekFrom::Start(length - 1))
@@ -2778,6 +2785,12 @@ impl JsonlStore {
         Self::start(move || Sessions::open_home(&home, true)).map(|(store, _)| store)
     }
 
+    pub fn open_home_in_background_with(home: &Path, sync: JsonlSync) -> Result<Self, StoreError> {
+        let home = home.to_owned();
+        Self::start(move || Sessions::open_home(&home, true).map(|sessions| sessions.synced(sync)))
+            .map(|(store, _)| store)
+    }
+
     pub fn open_home_in_background_inline(home: &Path) -> Result<Self, StoreError> {
         let home = home.to_owned();
         Self::start(move || Sessions::open_home_with(&home, true, true)).map(|(store, _)| store)
@@ -2852,7 +2865,11 @@ impl JsonlStore {
                             job = receiver.try_recv().ok();
                         }
                     }
-                    let unsynced = sessions.unsynced();
+                    let unsynced = if sessions.deferred() {
+                        Vec::new()
+                    } else {
+                        sessions.unsynced()
+                    };
                     if written.is_empty() && unsynced.is_empty() {
                         continue;
                     }
@@ -2885,7 +2902,7 @@ impl JsonlStore {
                     drop(syncs);
                     drop(handle.join());
                 }
-                if let Err(error) = sessions.clear() {
+                if let Err(error) = sessions.harden().and_then(|()| sessions.clear()) {
                     return drop(failure.set(error));
                 }
                 drop(sessions);
@@ -3244,10 +3261,7 @@ impl StateStore for JsonlStore {
     }
 
     fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
-        self.write(|sessions| {
-            sessions.flush();
-            Ok(())
-        })
+        self.write(|sessions| sessions.flush())
     }
 }
 

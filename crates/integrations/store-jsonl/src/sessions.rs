@@ -19,8 +19,8 @@ use serde::Deserialize;
 use nanocode_digest::Sha256;
 
 use super::{
-    CompactionStats, JOURNAL_READ_BUFFER_BYTES, Journal, Replacement, archive, backend, briefs,
-    cores, identity,
+    CompactionStats, JOURNAL_READ_BUFFER_BYTES, Journal, JsonlSync, Replacement, archive, backend,
+    briefs, cores, identity,
     listing::Listing,
     process_alive,
     shared::Shared,
@@ -48,6 +48,8 @@ pub(super) struct Sessions {
     held: HashMap<String, fs::File>,
     resident: Option<String>,
     temporaries: Option<PathBuf>,
+    sync: JsonlSync,
+    flushed: bool,
 }
 
 struct Opened {
@@ -379,6 +381,8 @@ impl Sessions {
             held: HashMap::new(),
             resident,
             temporaries,
+            sync: JsonlSync::Commit,
+            flushed: false,
         })
     }
 
@@ -516,6 +520,24 @@ impl Sessions {
         Ok(sessions)
     }
 
+    pub(super) fn synced(mut self, sync: JsonlSync) -> Self {
+        if sync == JsonlSync::Flush {
+            self.shared = self.shared.take().map(Shared::inline);
+        }
+        self.sync = sync;
+        self
+    }
+
+    pub(super) fn deferred(&mut self) -> bool {
+        self.sync == JsonlSync::Flush && !std::mem::take(&mut self.flushed)
+    }
+
+    pub(super) fn harden(&mut self) -> Result<(), StoreError> {
+        self.journals
+            .values_mut()
+            .try_for_each(|opened| opened.journal.harden())
+    }
+
     pub(super) fn directory(&self) -> &Path {
         &self.directory
     }
@@ -572,7 +594,9 @@ impl Sessions {
             let opened = archive
                 .as_ref()
                 .map_or(path.as_path(), |archive| &archive.copy);
-            let sidecar = self.is_home(key) || self.resident.as_deref() == Some(key);
+            let sidecar = self.sync == JsonlSync::Flush
+                || self.is_home(key)
+                || self.resident.as_deref() == Some(key);
             let mut journal = if create && !opened.is_file() {
                 self.listing
                     .change(&names(opened), || Journal::open(opened, sidecar))?
@@ -645,10 +669,27 @@ impl Sessions {
         }
     }
 
-    pub(super) fn flush(&mut self) {
+    pub(super) fn flush(&mut self) -> Result<(), StoreError> {
+        if self.sync == JsonlSync::Flush {
+            let superseded: Vec<String> = self
+                .journals
+                .iter()
+                .filter(|(_, opened)| opened.archive.is_none() && opened.journal.superseded())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in superseded {
+                let path = self.path(&key);
+                let changed = [names(&path), names(&path.with_added_extension("index"))].concat();
+                if let Some(opened) = self.journals.get_mut(&key) {
+                    self.listing.change(&changed, || opened.journal.compact())?;
+                }
+            }
+        }
         for opened in self.journals.values_mut() {
             opened.journal.flush_index();
         }
+        self.flushed = true;
+        Ok(())
     }
 
     pub(super) fn unsynced(&mut self) -> Vec<std::sync::Arc<fs::File>> {
