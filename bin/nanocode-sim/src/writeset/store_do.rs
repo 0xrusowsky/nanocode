@@ -8,22 +8,25 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     DoTwoInstances,
+    DoShardAcksBeforeFlush,
 }
 
-pub const ALL: [Mutation; 1] = [Mutation::DoTwoInstances];
+pub const ALL: [Mutation; 2] = [Mutation::DoTwoInstances, Mutation::DoShardAcksBeforeFlush];
 
-pub const COVERAGE: &[&str] = &["do_overflow_page"];
+pub const COVERAGE: &[&str] = &["do_overflow_page", "shard_spilled", "shard_resume_packs"];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::DoTwoInstances => "do_two_instances",
+            Self::DoShardAcksBeforeFlush => "do_shard_acks_before_flush",
         }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
             Self::DoTwoInstances => Invariant::D4,
+            Self::DoShardAcksBeforeFlush => Invariant::D1,
         }
     }
 }
@@ -233,3 +236,362 @@ impl Store for DoStore {
         })
     }
 }
+
+const ROWS: u8 = 3;
+const PACKS: u8 = 4;
+const NO_ROW: u64 = u64::MAX;
+const ROOT_FLAG: u8 = 1;
+const AGENT: u64 = 1;
+const MS_PER_S: u64 = 1_000;
+const S_PER_DAY: u64 = 86_400;
+const MIB: u64 = 1 << 20;
+pub const FLUSH_WINDOW_MS: u64 = 50;
+pub const GATE_INTERVAL_MS: u64 = 20 * MS_PER_S;
+pub const SPILL_AGE_MS: u64 = S_PER_DAY * MS_PER_S;
+pub const PACK_MIN: u64 = 4 * MIB;
+pub const PACK_MAX: u64 = 8 * MIB;
+const WORD: usize = 8;
+const LEN: usize = 4;
+const FRAME_HEADER: usize = 3 * WORD + 1 + LEN;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tip {
+    row: u64,
+    seq: u64,
+}
+
+struct Frame {
+    agent: u64,
+    prev: u64,
+    root: bool,
+    seq: u64,
+    gate: Vec<u8>,
+}
+
+fn word(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + WORD].try_into().expect("a word is eight bytes"))
+}
+
+fn frames(row: &[u8]) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    let mut at = WORD;
+    while at + FRAME_HEADER <= row.len() {
+        let len = u32::from_le_bytes(
+            row[at + 3 * WORD + 1..at + FRAME_HEADER]
+                .try_into()
+                .expect("a length is four bytes"),
+        ) as usize;
+        if at + FRAME_HEADER + len > row.len() {
+            break;
+        }
+        frames.push(Frame {
+            agent: word(row, at),
+            prev: word(row, at + WORD),
+            root: row[at + 3 * WORD] & ROOT_FLAG != 0,
+            seq: word(row, at + 2 * WORD),
+            gate: row[at + FRAME_HEADER..at + FRAME_HEADER + len].to_vec(),
+        });
+        at += FRAME_HEADER + len;
+    }
+    frames
+}
+
+fn encode_row(time: u64, frame: &Frame) -> Vec<u8> {
+    let mut row = time.to_le_bytes().to_vec();
+    row.extend_from_slice(&frame.agent.to_le_bytes());
+    row.extend_from_slice(&frame.prev.to_le_bytes());
+    row.extend_from_slice(&frame.seq.to_le_bytes());
+    row.push(if frame.root { ROOT_FLAG } else { 0 });
+    row.extend_from_slice(&u32::try_from(frame.gate.len()).expect("a gate fits a frame").to_le_bytes());
+    row.extend_from_slice(&frame.gate);
+    row
+}
+
+fn row_of(disk: &Disk, row: u64) -> Option<(Vec<u8>, bool)> {
+    if let Some(body) = disk.get(&Key { table: ROWS, a: row, b: 0 }).filter(|body| !body.is_empty()) {
+        return Some((body.to_vec(), false));
+    }
+    let (_, pack) = disk.table(PACKS, 0).take_while(|(key, _)| key.a <= row).last()?;
+    let mut at = 0;
+    while at + WORD + LEN <= pack.len() {
+        let id = word(pack, at);
+        let len = u32::from_le_bytes(pack[at + WORD..at + WORD + LEN].try_into().expect("a length is four bytes")) as usize;
+        let Some(body) = pack.get(at + WORD + LEN..at + WORD + LEN + len) else {
+            break;
+        };
+        if id == row {
+            return Some((body.to_vec(), true));
+        }
+        at += WORD + LEN + len;
+    }
+    None
+}
+
+fn tip_of(disk: &Disk) -> Option<Tip> {
+    let own = |body: &[u8]| frames(body).into_iter().rfind(|frame| frame.agent == AGENT);
+    for (key, body) in disk.table(ROWS, 0).rev() {
+        if let Some(frame) = (!body.is_empty()).then(|| own(body)).flatten() {
+            return Some(Tip { row: key.a, seq: frame.seq });
+        }
+    }
+    let (_, pack) = disk.table(PACKS, 0).next_back()?;
+    let mut found = None;
+    let mut at = 0;
+    while at + WORD + LEN <= pack.len() {
+        let id = word(pack, at);
+        let len = u32::from_le_bytes(pack[at + WORD..at + WORD + LEN].try_into().expect("a length is four bytes")) as usize;
+        let Some(body) = pack.get(at + WORD + LEN..at + WORD + LEN + len) else {
+            break;
+        };
+        if let Some(frame) = own(body) {
+            found = Some(Tip { row: id, seq: frame.seq });
+        }
+        at += WORD + LEN + len;
+    }
+    found
+}
+
+pub struct DoShardStore {
+    disk: Disk,
+    ops: Ops,
+    instance: u64,
+    clock: u64,
+    tip: Option<Tip>,
+    mutation: WriteSetMutation,
+}
+
+struct ShardState<'a> {
+    disk: &'a mut Disk,
+    instance: u64,
+    clock: &'a mut u64,
+    tip: &'a mut Option<Tip>,
+    mutation: WriteSetMutation,
+}
+
+fn spill(disk: &mut Disk, clock: u64, meter: &mut StoreMeter) -> bool {
+    let due: Vec<(u64, Vec<u8>)> = disk
+        .table(ROWS, 0)
+        .filter(|(_, body)| !body.is_empty())
+        .take_while(|(_, body)| word(body, 0) + SPILL_AGE_MS <= clock)
+        .map(|(key, body)| (key.a, body.clone()))
+        .collect();
+    if due.is_empty() {
+        return false;
+    }
+    let mut packs: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (row, body) in &due {
+        let entry = WORD + LEN + body.len();
+        match packs.last_mut() {
+            Some((_, pack))
+                if (pack.len() as u64) < PACK_MIN && (pack.len() + entry) as u64 <= PACK_MAX => {}
+            _ => packs.push((*row, Vec::new())),
+        }
+        let (_, pack) = packs.last_mut().expect("a pack was just opened");
+        pack.extend_from_slice(&row.to_le_bytes());
+        pack.extend_from_slice(&u32::try_from(body.len()).expect("a row fits a pack").to_le_bytes());
+        pack.extend_from_slice(body);
+    }
+    for (first, pack) in packs {
+        meter.written += pack.len() as u64;
+        disk.put(Key { table: PACKS, a: first, b: 0 }, pack);
+    }
+    disk.sync();
+    for (row, _) in due {
+        disk.put(Key { table: ROWS, a: row, b: 0 }, Vec::new());
+    }
+    disk.sync();
+    true
+}
+
+fn land_shard(state: &mut ShardState<'_>, request: &Request, meter: &mut StoreMeter) -> Appended {
+    let last = state.tip.map_or(0, |tip| tip.seq);
+    let single = request.epoch == state.instance
+        || state.mutation == WriteSetMutation::Do(Mutation::DoTwoInstances);
+    if !single || last + 1 != request.seq {
+        return Appended::Fenced;
+    }
+    state.disk.sync();
+    let mut dirty = 0;
+    for (ord, chunk) in request.chunks.iter().enumerate() {
+        let body = [chunk.hash.as_slice(), &chunk.body].concat();
+        dirty += pages(body.len() as u64);
+        state.disk.put(Key { table: CONTENT, a: request.seq, b: ord as u64 }, body);
+    }
+    *state.clock += GATE_INTERVAL_MS;
+    let row = state.disk.table(ROWS, 0).next_back().map_or(0, |(key, _)| key.a + 1);
+    let frame = Frame {
+        agent: AGENT,
+        prev: state.tip.map_or(NO_ROW, |tip| tip.row),
+        root: request.root,
+        seq: request.seq,
+        gate: request.gate.clone(),
+    };
+    let body = encode_row(state.clock.div_ceil(FLUSH_WINDOW_MS) * FLUSH_WINDOW_MS, &frame);
+    dirty += pages(body.len() as u64);
+    state.disk.put(Key { table: ROWS, a: row, b: 0 }, body);
+    if state.mutation != WriteSetMutation::Do(Mutation::DoShardAcksBeforeFlush) {
+        state.disk.sync();
+    }
+    *state.tip = Some(Tip { row, seq: request.seq });
+    meter.rows += 1 + request.chunks.len() as u64;
+    meter.wal += replicated(dirty);
+    meter.written += (request.gate.len() + FRAME_HEADER) as u64;
+    Appended::Durable
+}
+
+impl DoShardStore {
+    pub const fn new(disk: Disk, mutation: WriteSetMutation) -> Self {
+        Self {
+            disk,
+            ops: Ops::new(),
+            instance: 0,
+            clock: 0,
+            tip: None,
+            mutation,
+        }
+    }
+
+    fn walk(&mut self, sink: &mut dyn FnMut(u64, &[u8])) -> Head {
+        let mut gates = Vec::new();
+        let mut root = 0;
+        let mut row = self.tip.map_or(NO_ROW, |tip| tip.row);
+        let mut packed = false;
+        while row != NO_ROW {
+            let Some((body, from_pack)) = row_of(&self.disk, row) else {
+                break;
+            };
+            packed |= from_pack;
+            let Some(frame) = frames(&body).into_iter().rfind(|frame| frame.agent == AGENT) else {
+                break;
+            };
+            row = frame.prev;
+            let stop = frame.root;
+            if stop {
+                root = frame.seq;
+            }
+            gates.push((frame.seq, frame.gate));
+            if stop {
+                break;
+            }
+        }
+        if packed {
+            self.ops.cover("shard_resume_packs");
+        }
+        for (seq, gate) in gates.iter().rev() {
+            sink(*seq, gate);
+        }
+        Head {
+            epoch: self.instance,
+            last: self.tip.map_or(0, |tip| tip.seq),
+            root,
+        }
+    }
+}
+
+impl Store for DoShardStore {
+    fn claim(&mut self) -> Result<Head, Crashed> {
+        self.ops.step()?;
+        self.instance += 1;
+        self.clock += SPILL_AGE_MS;
+        if spill(&mut self.disk, self.clock, &mut self.ops.meter) {
+            self.ops.cover("shard_spilled");
+        }
+        let head = self.walk(&mut |_, _| {});
+        self.ops.claimed(head);
+        Ok(head)
+    }
+
+    fn append(
+        &mut self,
+        epoch: u64,
+        seq: u64,
+        root: bool,
+        gate: &[u8],
+        chunks: &[Chunk],
+    ) -> Result<Appended, Crashed> {
+        let request = Request {
+            epoch,
+            seq,
+            root,
+            gate: gate.to_vec(),
+            chunks: chunks.to_vec(),
+        };
+        let mut state = ShardState {
+            disk: &mut self.disk,
+            instance: self.instance,
+            clock: &mut self.clock,
+            tip: &mut self.tip,
+            mutation: self.mutation,
+        };
+        self.ops
+            .append(request, &mut |request, meter| land_shard(&mut state, request, meter))
+    }
+
+    fn head(&mut self) -> Result<Option<Head>, Crashed> {
+        self.ops.step()?;
+        self.ops.resolve();
+        Ok(Some(self.walk(&mut |_, _| {})))
+    }
+
+    fn live(&mut self, sink: &mut dyn FnMut(u64, &[u8])) -> Result<Head, Crashed> {
+        self.ops.step()?;
+        let mut read = 0;
+        let head = self.walk(&mut |seq, gate| {
+            read += gate.len() as u64;
+            sink(seq, gate);
+        });
+        self.ops.meter.read += read;
+        Ok(head)
+    }
+
+    fn chunk(&mut self, hash: &[u8; HASH_BYTES]) -> Result<Option<Vec<u8>>, Crashed> {
+        self.ops.step()?;
+        let found = self
+            .disk
+            .table(CONTENT, 0)
+            .find(|(_, body)| body.starts_with(hash))
+            .map(|(_, body)| body[HASH_BYTES..].to_vec());
+        Ok(found)
+    }
+
+    fn crash(&mut self) {
+        self.disk.lose();
+        self.tip = tip_of(&self.disk);
+        self.ops.arm(None);
+    }
+
+    fn arm(&mut self, at: Option<u64>) {
+        self.ops.arm(at);
+    }
+
+    fn fault(&mut self, at: u64, fault: Fault) {
+        self.ops.fault(at, fault);
+    }
+
+    fn audit(&mut self) -> Audit {
+        self.ops.take()
+    }
+
+    fn meter(&self) -> StoreMeter {
+        StoreMeter {
+            disk: self.disk.bytes(),
+            ..self.ops.meter
+        }
+    }
+
+    fn disk(&mut self) -> &mut Disk {
+        &mut self.disk
+    }
+
+    fn fork(&self) -> Box<dyn Store> {
+        Box::new(Self {
+            disk: self.disk.clone(),
+            ops: self.ops.fork(),
+            instance: self.instance,
+            clock: self.clock,
+            tip: self.tip,
+            mutation: self.mutation,
+        })
+    }
+}
+

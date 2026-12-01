@@ -2,7 +2,7 @@ use super::{
     Invariant, Run, WriteSetMutation,
     disk::Disk,
     record::{self, Gate, HASH_BYTES, Kind},
-    store_do::DoStore,
+    store_do::{DoShardStore, DoStore},
     store_pg::PgStore,
 };
 use crate::rng::Rng;
@@ -23,8 +23,10 @@ pub const COVERAGE: &[&str] = &[
     "takeover",
     "stale_fenced",
     "twin_matched",
+    "idle_matched",
     "shape_pg",
     "shape_do",
+    "shape_do_shard",
 ];
 
 impl Mutation {
@@ -157,6 +159,7 @@ pub enum Shape {
 
 impl Shape {
     const PICKED: [Self; 2] = [Self::Pg, Self::Do];
+    const OBJECTS: [Self; 2] = [Self::Do, Self::DoShard];
 
     pub fn parse(name: &str) -> Option<Self> {
         [Self::Pg, Self::Do, Self::DoShard]
@@ -180,6 +183,14 @@ impl Shape {
         }
     }
 
+    const fn points(self) -> &'static [&'static str] {
+        match self {
+            Self::Pg => &["shape_pg", "pg_toasted"],
+            Self::Do => &["shape_do", "do_overflow_page"],
+            Self::DoShard => &["shape_do_shard", "shard_spilled", "shard_resume_packs"],
+        }
+    }
+
     const fn twin(self) -> Self {
         match self {
             Self::Pg => Self::Do,
@@ -188,7 +199,10 @@ impl Shape {
     }
 
     pub fn pick(rng: &mut Rng) -> Self {
-        Self::PICKED[rng.pick(Self::PICKED.len())]
+        match Self::PICKED[rng.pick(Self::PICKED.len())] {
+            Self::Pg => Self::Pg,
+            Self::Do | Self::DoShard => Self::OBJECTS[rng.pick(Self::OBJECTS.len())],
+        }
     }
 }
 
@@ -369,7 +383,8 @@ impl Ops {
 pub fn open(shape: Shape, mutation: WriteSetMutation, seed: u64) -> Box<dyn Store> {
     match shape {
         Shape::Pg => Box::new(PgStore::new(Disk::new(seed, mutation), mutation)),
-        Shape::Do | Shape::DoShard => Box::new(DoStore::new(Disk::new(seed, mutation), mutation)),
+        Shape::Do => Box::new(DoStore::new(Disk::new(seed, mutation), mutation)),
+        Shape::DoShard => Box::new(DoShardStore::new(Disk::new(seed, mutation), mutation)),
     }
 }
 
@@ -540,8 +555,48 @@ fn twin(run: &mut Run, store: &dyn Store, landed: &[Request]) {
     }
 }
 
+fn idle(run: &mut Run, store: &dyn Store) {
+    let Some((head, before)) = gates(store) else {
+        return;
+    };
+    let mut woken = store.fork();
+    if woken.claim().is_err() {
+        return;
+    }
+    run.checked(Invariant::D11);
+    match gates(woken.as_ref()) {
+        Some((after, gates)) if (after.last, after.root) == (head.last, head.root) && gates == before => {
+            run.cover("idle_matched");
+        }
+        Some((after, gates)) => run.fail(
+            Invariant::D11,
+            format!(
+                "{} resumes {} gates to last {} root {} after a wake but {} gates to last {} root {} before",
+                run.shape.name(),
+                gates.len(),
+                after.last,
+                after.root,
+                before.len(),
+                head.last,
+                head.root
+            ),
+        ),
+        None => {}
+    }
+    absorb(run, woken.audit());
+}
+
 pub fn audit(run: &mut Run, store: &mut dyn Store) {
     run.cover(run.shape.point());
+    if run.args.store.is_some() {
+        for shape in [Shape::Pg, Shape::Do, Shape::DoShard] {
+            if shape != run.shape {
+                for point in shape.points() {
+                    run.cover(point);
+                }
+            }
+        }
+    }
     let audit = store.audit();
     let claims = audit.claims.clone();
     let landed = audit.landed.clone();
@@ -550,4 +605,5 @@ pub fn audit(run: &mut Run, store: &mut dyn Store) {
     reachable(run, store, &claims);
     survives(run, store, acked);
     twin(run, store, &landed);
+    idle(run, store);
 }
