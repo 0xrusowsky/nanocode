@@ -894,6 +894,8 @@ default_table='
 1 canary_durable_fold_every_sweep canary:16 --scenario durable --mutation fold_every_sweep
 1 canary_durable_share_duplicates canary:16 --scenario durable --mutation share_duplicates
 1 canary_durable_sweep_drops_shared canary:16 --scenario durable --mutation sweep_drops_shared
+1 canary_durable_evicts_written canary:16 --scenario durable --mutation evicts_written
+1 canary_durable_fold_reloads canary:16 --scenario durable --mutation fold_reloads
 4 scale pass --scenario scale
 1 scale_twice pass --scenario scale --twice
 1 canary_scale_global_lock canary:16 --scenario scale --mutation global_lock

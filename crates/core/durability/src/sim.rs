@@ -35,6 +35,8 @@ pub enum Mutation {
     NodeListsLeaves,
     ProbeReadsPartitions,
     PartitionsInline,
+    RowsEvictsWritten,
+    RowsFoldReloads,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -64,10 +64,12 @@ pub enum DurableMutation {
     FoldEverySweep,
     ShareDuplicates,
     SweepDropsShared,
+    EvictsWritten,
+    FoldReloads,
 }
 
 impl DurableMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::WriteSkipsFence,
         Self::ClaimStealsLive,
@@ -90,6 +92,8 @@ impl DurableMutation {
         Self::FoldEverySweep,
         Self::ShareDuplicates,
         Self::SweepDropsShared,
+        Self::EvictsWritten,
+        Self::FoldReloads,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -122,6 +126,8 @@ impl DurableMutation {
             Self::FoldEverySweep => "fold_every_sweep",
             Self::ShareDuplicates => "share_duplicates",
             Self::SweepDropsShared => "sweep_drops_shared",
+            Self::EvictsWritten => "evicts_written",
+            Self::FoldReloads => "fold_reloads",
         }
     }
 

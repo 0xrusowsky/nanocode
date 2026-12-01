@@ -32,6 +32,10 @@ const FAIL_PPM: u64 = 100_000;
 const RETRIES_MAX: u64 = 64;
 const COLD_CALLS_MAX: u64 = 2;
 const PAGE_SELECT: &str = "INSERT INTO state_pages (id, page, keys, body) SELECT id, ";
+const LISTINGS: [&str; 2] = [
+    "SELECT CAST(page AS TEXT), CASE WHEN page IN",
+    "SELECT id, CAST(page AS TEXT), keys FROM state_pages",
+];
 const TAIL_PAGES: u64 = (i64::MAX as u64 >> 1) + 1;
 pub(super) const SHARED_PAGE: u64 = i64::MAX as u64;
 const LONG_PPM: u64 = 750_000;
@@ -75,6 +79,7 @@ pub(super) struct TailHost {
     pub(super) tables: Atom<Tables>,
     rng: Atom<Rng>,
     calls: AtomicU64,
+    listed: AtomicU64,
     effect: Atom<Effect>,
     ledger: Atom<Ledger>,
 }
@@ -111,6 +116,7 @@ impl TailHost {
             tables: Atom::new(Tables::default()),
             rng: Atom::new(Rng::derive(seed, name)),
             calls: AtomicU64::new(0),
+            listed: AtomicU64::new(0),
             effect: Atom::new(Effect::default()),
             ledger: Atom::new(Ledger::default()),
         })
@@ -130,12 +136,14 @@ impl TailHost {
         let mut ledger = *self.ledger.get();
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            results.push(Self::statement(
-                &mut tables,
-                statement,
-                &mut effect,
-                &mut ledger,
-            )?);
+            let rows = Self::statement(&mut tables, statement, &mut effect, &mut ledger)?;
+            if LISTINGS
+                .iter()
+                .any(|listing| statement.sql.starts_with(listing))
+            {
+                self.listed.fetch_add(rows.len() as u64, Ordering::Relaxed);
+            }
+            results.push(rows);
         }
         if writes {
             let after = tables.heads.get(STATE).cloned().unwrap_or_default();
@@ -469,6 +477,8 @@ const fn rule(mutation: DurableMutation) -> DurabilityRule {
         DurableMutation::FoldDropsTail => DurabilityRule::RowsFoldDropsTail,
         DurableMutation::FoldSkipsBound => DurabilityRule::RowsFoldSkipsBound,
         DurableMutation::FoldEverySweep => DurabilityRule::RowsFoldEverySweep,
+        DurableMutation::EvictsWritten => DurabilityRule::RowsEvictsWritten,
+        DurableMutation::FoldReloads => DurabilityRule::RowsFoldReloads,
         _ => DurabilityRule::None,
     }
 }
@@ -478,6 +488,7 @@ struct Writer {
     tail: Tail,
     owner: OwnerToken,
     revision: u64,
+    warm: bool,
 }
 
 fn store(host: &Arc<TailHost>, rng: &mut Rng, tail: Tail) -> Result<RowStore<TailHost>, String> {
@@ -507,6 +518,7 @@ fn writer(
                     tail,
                     owner: owned.owner,
                     revision: owned.state.revision,
+                    warm: false,
                 });
             }
             Err(StoreError::Busy) => {}
@@ -585,6 +597,9 @@ fn committed(
 ) -> Result<(), String> {
     let payload = format!("payload-{}", writer.revision + 1);
     for _ in 0..RETRIES_MAX {
+        let calls = host.calls.load(Ordering::Relaxed);
+        let listed = host.listed.load(Ordering::Relaxed);
+        let folds = host.ledger.get().folds;
         match block_on(writer.store.replace(
             STATE,
             &writer.owner,
@@ -594,6 +609,15 @@ fn committed(
         )) {
             Ok(revision) => {
                 writer.revision = revision;
+                let calls = host.calls.load(Ordering::Relaxed) - calls;
+                let listed = host.listed.load(Ordering::Relaxed) - listed;
+                let folded = host.ledger.get().folds != folds;
+                if writer.warm && (listed > 0 || (!folded && calls != 1)) {
+                    return Err(format!(
+                        "an append to a warm writer took {calls} round trips and read {listed} listed pages (folded {folded}), where it reads none and takes one round trip unless it folds"
+                    ));
+                }
+                writer.warm = true;
                 let effect = *host.effect.get();
                 let fresh = records.iter().any(|record| !model.contains_key(&record.key));
                 for record in records {

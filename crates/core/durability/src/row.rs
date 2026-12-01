@@ -409,7 +409,7 @@ struct Held {
     revision: u64,
     sealed: HashMap<Arc<str>, u64>,
     shared: HashMap<Arc<str>, u64>,
-    listed: HashSet<u64>,
+    listed: BTreeSet<u64>,
     recent: VecDeque<(Arc<str>, usize)>,
     recent_bytes: usize,
     used: u64,
@@ -482,6 +482,13 @@ enum Applied {
         page: u64,
         records: Vec<(Arc<str>, Arc<str>, bool)>,
     },
+    Folded {
+        state: Arc<str>,
+        revision: u64,
+        pages: u64,
+        rows: Vec<u64>,
+        written: Vec<(u64, Vec<Entry>)>,
+    },
 }
 
 impl Applied {
@@ -491,7 +498,8 @@ impl Applied {
             | Self::Appended { state, .. }
             | Self::Sealed { state, .. }
             | Self::Put { state, .. }
-            | Self::Tailed { state, .. } => state,
+            | Self::Tailed { state, .. }
+            | Self::Folded { state, .. } => state,
         }
     }
 }
@@ -531,12 +539,9 @@ impl Index {
     }
 
     fn tail_rows(&self, state: &str) -> usize {
-        self.states.get(state).map_or(0, |held| {
-            held.listed
-                .iter()
-                .filter(|page| **page >= TAIL_PAGES)
-                .count()
-        })
+        self.states
+            .get(state)
+            .map_or(0, |held| held.listed.range(TAIL_PAGES..).count())
     }
 
     fn current(&self, state: &str, bytes: usize, pages: u64, revision: u64) -> Option<bool> {
@@ -662,6 +667,40 @@ impl Index {
                 }
                 false
             }
+            Applied::Folded {
+                revision,
+                pages,
+                rows,
+                written,
+                ..
+            } => {
+                let stale = held.revision != revision || held.pages != pages;
+                if !stale {
+                    for row in &rows {
+                        held.listed.remove(row);
+                    }
+                    held.pages = pages + written.len() as u64;
+                    for (page, entries) in written {
+                        held.listed.insert(page);
+                        for entry in entries {
+                            match entry {
+                                Entry::Held(key) => {
+                                    held.sealed.insert(key.into(), page);
+                                }
+                                Entry::Shared([key]) => {
+                                    held.shared.insert(key.into(), page);
+                                }
+                            }
+                        }
+                    }
+                    held.tail.clear();
+                    held.bytes = 0;
+                    held.values.clear();
+                    held.recent.clear();
+                    held.recent_bytes = 0;
+                }
+                stale
+            }
         };
         held.used = clock;
         let after = held.keys();
@@ -703,7 +742,7 @@ impl Index {
             .into_iter()
             .filter(|(page, _)| !(skips && *page >= TAIL_PAGES))
             .collect();
-        let present: HashSet<u64> = listed.iter().map(|(page, _)| *page).collect();
+        let present: BTreeSet<u64> = listed.iter().map(|(page, _)| *page).collect();
         if held.listed.iter().any(|page| !present.contains(page)) {
             held.sealed.retain(|_, page| present.contains(page));
             held.shared.retain(|_, page| present.contains(page));
@@ -729,12 +768,12 @@ impl Index {
         Ok(())
     }
 
-    fn evict(&mut self, limit: usize, keep: &str) {
+    fn evict(&mut self, limit: usize, keep: &[Arc<str>]) {
         while self.keys > limit {
             let Some(oldest) = self
                 .states
                 .iter()
-                .filter(|(state, _)| &***state != keep)
+                .filter(|(state, _)| !keep.contains(state))
                 .min_by_key(|(_, held)| held.used)
                 .map(|(state, _)| Arc::clone(state))
             else {
@@ -1194,7 +1233,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     revision,
                     listed,
                 })?;
-                index.evict(limit, &kept);
+                index.evict(limit, std::slice::from_ref(&kept));
                 Ok(())
             })
             .await
@@ -1815,6 +1854,12 @@ impl<H: Sql + ?Sized> RowStore<H> {
             return Ok(());
         }
         let limit = self.limit.load(Ordering::Acquire);
+        let evicts = crate::sim::mutated(crate::sim::Mutation::RowsEvictsWritten);
+        let written: Vec<Arc<str>> = applied
+            .iter()
+            .filter(|_| !evicts)
+            .map(|applied| Arc::clone(applied.state()))
+            .collect();
         let stale = self
             .index
             .call(move |index| {
@@ -1822,7 +1867,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     .into_iter()
                     .filter_map(|applied| index.apply(applied))
                     .collect();
-                index.evict(limit, "");
+                index.evict(limit, &written);
                 stale
             })
             .await;
@@ -2325,7 +2370,33 @@ impl<H: Sql + ?Sized> RowStore<H> {
             return Ok(None);
         }
         if !self.lent {
-            self.load(state_id).await?;
+            let folded = match &examined.plan {
+                Plan::Fold {
+                    pages,
+                    rows,
+                    released: 0,
+                    unshare,
+                } if unshare.is_empty()
+                    && !crate::sim::mutated(crate::sim::Mutation::RowsFoldReloads) =>
+                {
+                    let mut written = Vec::with_capacity(pages.len());
+                    for (page, (keys, _)) in (examined.pages..).zip(pages) {
+                        written.push((page, page_keys(keys)?));
+                    }
+                    Some(Applied::Folded {
+                        state: state_id.into(),
+                        revision: examined.revision,
+                        pages: examined.pages,
+                        rows: rows.clone(),
+                        written,
+                    })
+                }
+                _ => None,
+            };
+            match folded {
+                Some(folded) => self.apply(vec![folded]).await?,
+                None => self.load(state_id).await?,
+            }
         }
         Ok(Some(collected))
     }
