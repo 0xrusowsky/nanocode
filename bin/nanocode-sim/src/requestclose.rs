@@ -44,6 +44,7 @@ const CHILD_A: &str = "CHILDA";
 const CHILD_B: &str = "CHILDB";
 const RESULT_A: &str = "found-alpha";
 const RESULT_B: &str = "found-bravo";
+const ADDENDUM: &str = "one more detail";
 const COMPLETION_MARK: &str = "<subagent_completion";
 const RUNNING_MARK: &str = "Script running with cell ID ";
 const COMPLETION_PREFIX: &str = "subagent-completion:";
@@ -57,13 +58,15 @@ pub enum RequestCloseMutation {
     OwnedRequestHeld,
     OwnedCancelCloses,
     CancelHoldKept,
+    LatePassReplacesAnswer,
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
+        Self::LatePassReplacesAnswer,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -72,6 +75,7 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => "owned_request_held",
             Self::OwnedCancelCloses => "owned_cancel_closes",
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
+            Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
         }
     }
 
@@ -85,6 +89,7 @@ impl RequestCloseMutation {
         inbox_sim::mutate(match self {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
+            Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
             Self::None | Self::CancelHoldKept => inbox_sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(if self == Self::CancelHoldKept {
@@ -132,9 +137,10 @@ enum Case {
     HostOwned,
     HostOwnedCancel,
     HostOwnedCancelLate,
+    WaitRead,
 }
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 9] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
@@ -143,6 +149,7 @@ const CASES: [Case; 8] = [
     Case::HostOwned,
     Case::HostOwnedCancel,
     Case::HostOwnedCancelLate,
+    Case::WaitRead,
 ];
 
 #[derive(Default)]
@@ -152,6 +159,8 @@ struct Wire {
     released: AtomicBool,
     held: AtomicBool,
     late: AtomicBool,
+    waits: AtomicBool,
+    answered: AtomicBool,
     hang: Atom<Option<(String, String)>>,
 }
 
@@ -225,6 +234,15 @@ impl Wire {
             ));
         }
         self.root_calls.update(|calls| calls.push(last.clone()));
+        if self.answered.load(Ordering::Acquire) {
+            return say(ADDENDUM);
+        }
+        if self.waits.load(Ordering::Acquire) && last.contains("spawned 2") {
+            self.released.store(true, Ordering::Release);
+            return exec(
+                "const first = await tools.wait_agent({ agent_ids: [1], timeout_ms: 600000 });\nconst second = await tools.wait_agent({ agent_ids: [2], timeout_ms: 600000 });\ntext(JSON.stringify([first, second]));",
+            );
+        }
         let fresh = messages.len() == 1 || last.contains(PROMPT) && !last.contains("spawned");
         if fresh && !last.contains(COMPLETION_MARK) {
             return exec(&format!(
@@ -237,6 +255,9 @@ impl Wire {
             .filter(|result| history.contains(result))
             .collect();
         let text = format!("answer using [{}]", seen.join(","));
+        if self.waits.load(Ordering::Acquire) && seen.len() == 2 {
+            self.answered.store(true, Ordering::Release);
+        }
         if !self.held.load(Ordering::Acquire) {
             self.released.store(true, Ordering::Release);
         }
@@ -602,6 +623,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             wire.hang
                 .set(Some((PROMPT.to_owned(), "spawned".to_owned())));
         }
+        Case::WaitRead => wire.waits.store(true, Ordering::Release),
     }
     let mut run = Run::default();
     let mut done = false;
@@ -750,6 +772,16 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             if woke != 1 {
                 run.wrong.push(format!(
                     "child B's result reached the root {woke} times after the request closed instead of once"
+                ));
+            }
+        }
+        Case::WaitRead => {
+            if state != Some(TurnState::Completed)
+                || !message.contains(RESULT_A)
+                || !message.contains(RESULT_B)
+            {
+                run.wrong.push(format!(
+                    "a request whose root answered after reading both results through wait_agent ended {state:?} with {message:?} instead of that answer"
                 ));
             }
         }

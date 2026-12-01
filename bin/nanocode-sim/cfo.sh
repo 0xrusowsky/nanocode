@@ -283,6 +283,7 @@ default_table='
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held
 1 canary_request_close_owned_cancel_closes canary:8 --scenario request_close --mutation owned_cancel_closes
 1 canary_request_close_cancel_hold_kept canary:8 --scenario request_close --mutation subagents_cancel_hold_kept
+1 canary_request_close_late_pass_replaces_answer canary:100 --scenario request_close --mutation late_pass_replaces_answer
 4 host_interrupt pass --scenario host_interrupt
 2 host_interrupt_twice pass --scenario host_interrupt --twice
 1 canary_host_interrupt_ignored canary:8 --scenario host_interrupt --mutation interrupt_ignored

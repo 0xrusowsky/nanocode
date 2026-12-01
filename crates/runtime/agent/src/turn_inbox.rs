@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use nanocode_subagents::{AgentId, AgentUpdate, COMPLETION_REQUEST_PREFIX, ScopedAgentUpdate};
+use nanocode_subagents::{
+    AgentId, AgentUpdate, COMPLETION_REQUEST_PREFIX, Restoration, ScopedAgentUpdate,
+};
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Mailbox, Signal, oneshot};
 use nanocode_tool_host::embedded::HostFuture;
@@ -39,6 +41,7 @@ pub mod sim {
         OwnedRequestHeld,
         OwnedCancelCloses,
         PassEndSkipsSteerRead,
+        LatePassReplacesAnswer,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -1692,7 +1695,10 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             };
         };
         let outcome = match self.execute(id, prompt, cancel, Run::Inbox).await {
-            DurableOutcome::Completed(message) if held => self.children(id, message).await,
+            DurableOutcome::Completed(message) if held => {
+                self.children(id, message, previous != TurnState::Running)
+                    .await
+            }
             outcome => outcome,
         };
         let closes = !owned || sim::mutated(sim::Mutation::OwnedCancelCloses);
@@ -1734,11 +1740,18 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         }
     }
 
-    async fn children(&self, id: &str, message: String) -> DurableOutcome {
+    async fn children(&self, id: &str, message: String, live: bool) -> DurableOutcome {
         let Some(delegates) = self.runtime.delegates() else {
             return DurableOutcome::Completed(message);
         };
         let root = self.session_id();
+        let answered = live && {
+            let activity = delegates.activity(root).await;
+            activity.active.is_empty()
+                && activity.resuming.is_empty()
+                && activity.pending_messages.is_empty()
+                && !matches!(activity.restoration, Restoration::Restoring)
+        };
         loop {
             if self.shared.state.read(|state| state.cancelled(id)) {
                 return DurableOutcome::Cancelled;
@@ -1762,6 +1775,9 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         else {
             return DurableOutcome::Completed(message);
         };
+        if answered && !sim::mutated(sim::Mutation::LatePassReplacesAnswer) {
+            return DurableOutcome::Completed(message);
+        }
         match self
             .runtime
             .durable_outcome(root, &last, Err(NanocodeError::TurnStopped))
