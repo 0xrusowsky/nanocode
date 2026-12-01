@@ -5506,7 +5506,7 @@ pub struct FactBlobs {
 
 #[derive(Clone)]
 enum Held {
-    Stored(Arc<str>),
+    Stored(nanocode_durability_core::Text),
     Body(Body),
 }
 
@@ -6315,7 +6315,7 @@ impl FactSink for Writing {
         }
         self.push(Record::Stored {
             key,
-            value: Arc::from(json.get()),
+            value: json.get().into(),
         })
         .map_err(FoldError::Sink)
     }

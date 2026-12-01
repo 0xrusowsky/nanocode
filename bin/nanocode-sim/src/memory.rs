@@ -109,6 +109,15 @@ const PROFILES: &[Profile] = &[
         }),
     },
     Profile {
+        name: INPUT_PROFILE,
+        results: (200, 2 << 10),
+        thought: Some(Thought {
+            thinking: (64 << 10, 64 << 10),
+            signature: (512, 512),
+            input: (6_000_000, 6_000_000),
+        }),
+    },
+    Profile {
         name: RESPONSE_PROFILE,
         results: (200, 2 << 10),
         thought: Some(Thought {
@@ -120,6 +129,7 @@ const PROFILES: &[Profile] = &[
 ];
 const RESPONSE_PROFILE: &str = "response";
 const RECORD_PROFILE: &str = "record";
+const INPUT_PROFILE: &str = "input";
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 const MODEL_OUT_INLINE: &str = "model_out_inline";
@@ -374,10 +384,6 @@ impl Gated {
             .is_some_and(|profile| profile.thought.is_some())
     }
 
-    fn responds(&self) -> bool {
-        self.profiled(RESPONSE_PROFILE)
-    }
-
     fn profiled(&self, name: &str) -> bool {
         self.case
             .profile
@@ -621,7 +627,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking|record|response|input] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -702,10 +708,11 @@ pub enum MemoryMutation {
     ResumableReadsHistory,
     RecordReadUncapped,
     ResponseIndexParsed,
+    ChunksCopied,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -724,6 +731,7 @@ impl MemoryMutation {
         Self::ResumableReadsHistory,
         Self::RecordReadUncapped,
         Self::ResponseIndexParsed,
+        Self::ChunksCopied,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -752,6 +760,7 @@ impl MemoryMutation {
             Self::ResumableReadsHistory => "resumable_reads_history",
             Self::RecordReadUncapped => "record_read_uncapped",
             Self::ResponseIndexParsed => "response_index_parsed",
+            Self::ChunksCopied => "chunks_copied",
         }
     }
 
@@ -795,7 +804,9 @@ impl MemoryMutation {
                     .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES)
                     && entry.reads_back()
             }
-            Self::ResponseIndexParsed => entry.responds() && entry.peak.is_some(),
+            Self::ResponseIndexParsed | Self::ChunksCopied => {
+                entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
+            }
         }
     }
 
@@ -819,7 +830,8 @@ impl MemoryMutation {
             | Self::PlainsUnshared
             | Self::RecordReadUnreserved
             | Self::ResponseTypedKept
-            | Self::ResponseIndexParsed => &["PEAK"],
+            | Self::ResponseIndexParsed
+            | Self::ChunksCopied => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
         }
@@ -843,7 +855,7 @@ impl MemoryMutation {
             Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
             Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
-            Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
+            Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
 
@@ -866,7 +878,15 @@ impl MemoryMutation {
             | Self::ResponseTypedKept
             | Self::ResumableReadsHistory
             | Self::RecordReadUncapped
-            | Self::ResponseIndexParsed => TurnLogMutation::None,
+            | Self::ResponseIndexParsed
+            | Self::ChunksCopied => TurnLogMutation::None,
+        }
+    }
+
+    const fn durability_core(self) -> nanocode_durability_core::sim::Mutation {
+        match self {
+            Self::ChunksCopied => nanocode_durability_core::sim::Mutation::ChunksCopied,
+            _ => nanocode_durability_core::sim::Mutation::None,
         }
     }
 
@@ -1279,6 +1299,7 @@ async fn session(
     nanocode::claude::sim::mutate(options.claude);
     nanocode_turnlog::sim::mutate(options.turnlog);
     nanocode_durability::sim::mutate(options.mutation.durability());
+    nanocode_durability_core::sim::mutate(options.mutation.durability_core());
     release_formats(options.released, options.budget.is_some());
     if options.gemini_copies {
         nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
@@ -1295,6 +1316,7 @@ async fn session(
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
+    nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     nanocode_backend_antigravity::sim::mutate(GeminiMutation::None);
     let mut report = outcome?;
     report.written = written?;

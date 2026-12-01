@@ -10,6 +10,7 @@ mod sql;
 mod staged;
 mod state;
 mod store;
+mod text;
 
 pub use blob::{BlobKey, BlobStore, BlobUrl, SharedBlobStore, base64_data_url, get_blob};
 pub use fact::{
@@ -21,6 +22,7 @@ pub use fact::{
 pub use fact_log::{Append, FactLog, FactLogs, Opening, Replay, commit_fact, fold_facts};
 pub use kv::{KeyValue, KeyValueStore, Versioned};
 pub use payload::EncodedPayload;
+pub use text::Text;
 pub use row::{COLD_TAIL_ROWS, Examined, PageCodec, RowStore, Tail};
 pub use migrated::Migrated;
 pub use sql::{

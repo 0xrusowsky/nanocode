@@ -1830,7 +1830,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
         let records = || {
             fresh
                 .clone()
-                .map(|record| (record.key.as_str().into(), Arc::clone(&record.value)))
+                .map(|record| (record.key.as_str().into(), record.value.clone().into_arc()))
                 .collect()
         };
         Some(match &planned.shape {
@@ -1856,7 +1856,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     records: fresh
                         .zip(&row.listed)
                         .map(|(record, shared)| {
-                            (record.key.as_str().into(), Arc::clone(&record.value), *shared)
+                            (record.key.as_str().into(), record.value.clone().into_arc(), *shared)
                         })
                         .collect(),
                 }

@@ -304,15 +304,15 @@ fn records(rng: &mut Rng, shape: Shape, at: u64) -> Vec<StoreRecord> {
     vec![
         StoreRecord {
             key: key(1, at),
-            value: Arc::from(format!("={message}")),
+            value: Arc::<str>::from(format!("={message}")).into(),
         },
         StoreRecord {
             key: key(2, at),
-            value: Arc::from(format!("={}", json!({"messages": messages}))),
+            value: Arc::<str>::from(format!("={}", json!({"messages": messages}))).into(),
         },
         StoreRecord {
             key: key(3, at),
-            value: Arc::from(format!("={}", json!({"pages": pages}))),
+            value: Arc::<str>::from(format!("={}", json!({"pages": pages}))).into(),
         },
     ]
 }

@@ -205,7 +205,7 @@ impl RecordCache {
 fn written(records: &[StoreRecord]) -> Vec<(String, Arc<str>)> {
     records
         .iter()
-        .map(|record| (record.key.clone(), Arc::clone(&record.value)))
+        .map(|record| (record.key.clone(), record.value.clone().into_arc()))
         .collect()
 }
 

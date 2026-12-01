@@ -416,8 +416,8 @@ fn put(writing: &mut Writing, state: &str, records: &[StoreRecord]) -> Result<()
         let value = shared::staged(writing.fold(), state, record);
         if writing.fold().stored(&key) != Some(&*value) {
             let value = match value {
-                std::borrow::Cow::Borrowed(_) => Arc::clone(&record.value),
-                std::borrow::Cow::Owned(spliced) => Arc::from(spliced),
+                std::borrow::Cow::Borrowed(_) => record.value.clone(),
+                std::borrow::Cow::Owned(spliced) => spliced.into(),
             };
             writing.push(Record::Stored { key, value })?;
         }

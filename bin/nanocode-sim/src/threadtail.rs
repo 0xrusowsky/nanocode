@@ -67,8 +67,8 @@ fn hash(kind: u64, at: usize) -> String {
     format!("b3:{:064x}", (kind << 48) + at as u64)
 }
 
-fn inline(value: &Value) -> Arc<str> {
-    Arc::from(format!("={value}"))
+fn inline(value: &Value) -> nanocode_durability_core::Text {
+    format!("={value}").into()
 }
 
 fn records(shape: Shape, at: usize) -> Vec<StoreRecord> {

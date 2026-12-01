@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::{Bound, Range},
-    sync::Arc,
 };
 
 use nanocode_durability_core::{
@@ -828,7 +827,7 @@ pub struct Fold {
     chains: BTreeMap<u64, u64>,
     cells: BTreeMap<(String, u64), Vec<Box<RawValue>>>,
     checkpoints: BTreeMap<String, Checkpoint>,
-    dead: BTreeMap<String, Arc<str>>,
+    dead: BTreeMap<String, nanocode_durability_core::Text>,
     ends: u64,
     events: Vec<Event>,
     facts: Vec<StoredFact>,
@@ -884,7 +883,7 @@ pub struct Fold {
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
-    stored: BTreeMap<String, Arc<str>>,
+    stored: BTreeMap<String, nanocode_durability_core::Text>,
     released: BTreeMap<String, u64>,
     released_through: u64,
     released_end: u64,
@@ -940,7 +939,7 @@ fn legacy_owner_of(record: &Record) -> Option<&str> {
 pub(crate) fn legacy_name(key: &str) -> Option<String> {
     let record = Record::Stored {
         key: key.to_owned(),
-        value: Arc::from(""),
+        value: "".into(),
     };
     legacy_owner_of(&record)
         .filter(|owner| *owner != key)
@@ -3046,7 +3045,7 @@ impl Fold {
                     if let Some(value) = self.stored_shared(key) {
                         take(Record::Stored {
                             key: key.clone(),
-                            value: Arc::clone(value),
+                            value: value.clone(),
                         })?;
                     }
                 }
@@ -3090,7 +3089,7 @@ impl Fold {
             if let Some(value) = self.stored_shared(owner) {
                 take(Record::Stored {
                     key: owner.to_owned(),
-                    value: Arc::clone(value),
+                    value: value.clone(),
                 })?;
             }
             return Ok(false);
@@ -3309,7 +3308,7 @@ impl Fold {
             fences.push(format!("{:032x}", chunk[0].0));
             records.push(Record::Stored {
                 key: run.leaf_key(leaf),
-                value: Arc::from(
+                value: nanocode_durability_core::Text::from(
                     retired_value_of(chunk.iter().map(|(id, retired)| (id, retired)))?.get(),
                 ),
             });
@@ -4804,7 +4803,7 @@ impl Fold {
         self.stored_shared(key).map(|value| &**value)
     }
 
-    pub(crate) fn stored_shared(&self, key: &str) -> Option<&Arc<str>> {
+    pub(crate) fn stored_shared(&self, key: &str) -> Option<&nanocode_durability_core::Text> {
         self.stored.get(key).or_else(|| self.dead.get(key))
     }
 
