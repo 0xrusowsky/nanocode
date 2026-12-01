@@ -145,6 +145,7 @@ impl Store for DoStore {
         self.ops.step()?;
         self.instance += 1;
         let head = read_head(&self.disk, self.instance);
+        meter::rewrite_on_claim(self.mutation, &mut self.disk, GATES, head.last);
         self.ops.claimed(head);
         Ok(head)
     }

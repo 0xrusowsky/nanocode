@@ -294,7 +294,10 @@ impl Store for PgStore {
         };
         let mut head = found.unwrap_or_default();
         head.epoch += 1;
-        self.disk.put(HEAD_KEY, head_bytes(head));
+        let row = head_bytes(head);
+        self.ops.meter.claimed += row.len() as u64;
+        self.disk.put(HEAD_KEY, row);
+        meter::rewrite_on_claim(self.mutation, &mut self.disk, GATE, head.last);
         self.disk.sync();
         self.pages += cost.pages;
         self.ops.meter.wal += cost.wal + commit();

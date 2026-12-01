@@ -117,6 +117,7 @@ pub struct StoreMeter {
     pub wal: u64,
     pub disk: u64,
     pub put: u64,
+    pub claimed: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -228,6 +229,7 @@ impl Ops {
                 wal: 0,
                 disk: 0,
                 put: 0,
+                claimed: 0,
             },
             armed: None,
             unresolved: None,

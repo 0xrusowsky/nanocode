@@ -311,12 +311,16 @@ impl Writer {
                 store.append(self.epoch, seq, compaction, &bytes, &chunks)
             };
             let Ok(appended) = appended else {
+                run.meter.attempted(store.meter());
                 self.crashed(run, kind);
                 return Err(Stop::Crashed);
             };
             match appended {
                 Appended::Durable => break,
-                Appended::Fenced => return Err(Stop::Fenced),
+                Appended::Fenced => {
+                    run.meter.attempted(store.meter());
+                    return Err(Stop::Fenced);
+                }
                 Appended::Uncertain
                     if run.is(WriteSetMutation::Store(
                         store::Mutation::UncertainRetriedBlind,
@@ -328,13 +332,17 @@ impl Writer {
                         store.head()
                     };
                     let Ok(head) = head else {
+                        run.meter.attempted(store.meter());
                         self.crashed(run, kind);
                         return Err(Stop::Crashed);
                     };
                     match head {
                         Some(head) if head.epoch == self.epoch && head.last == seq => break,
                         Some(head) if head.epoch == self.epoch && head.last + 1 == seq => {}
-                        Some(_) | None => return Err(Stop::Fenced),
+                        Some(_) | None => {
+                            run.meter.attempted(store.meter());
+                            return Err(Stop::Fenced);
+                        }
                     }
                 }
             }

@@ -19,14 +19,16 @@ pub enum Mutation {
     WritesRequest,
     WritesSnapshot,
     RewritesTail,
+    RecoveryRewritesTail,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 6] = [
     Mutation::WritesIntent,
     Mutation::WritesEvent,
     Mutation::WritesRequest,
     Mutation::WritesSnapshot,
     Mutation::RewritesTail,
+    Mutation::RecoveryRewritesTail,
 ];
 
 impl Mutation {
@@ -37,6 +39,7 @@ impl Mutation {
             Self::WritesRequest => "writes_request",
             Self::WritesSnapshot => "writes_snapshot",
             Self::RewritesTail => "rewrites_tail",
+            Self::RecoveryRewritesTail => "recovery_rewrites_tail",
         }
     }
 
@@ -46,10 +49,13 @@ impl Mutation {
             | Self::WritesEvent
             | Self::WritesRequest
             | Self::WritesSnapshot
-            | Self::RewritesTail => Invariant::D6,
+            | Self::RewritesTail
+            | Self::RecoveryRewritesTail => Invariant::D6,
         }
     }
 }
+
+pub const COVERAGE: &[&str] = &["recovery_bounded"];
 
 const INTENT: u8 = 1;
 const EVENT: u8 = 2;
@@ -146,9 +152,17 @@ impl Meter {
         }
     }
 
+    pub fn attempted(&mut self, store: StoreMeter) {
+        if let Some(gate) = self.gates.last_mut() {
+            gate.put += store.put - self.seen.put - (store.claimed - self.seen.claimed);
+            gate.rows += store.rows - self.seen.rows;
+        }
+        self.seen = store;
+    }
+
     pub fn stored(&mut self, store: StoreMeter, head: Head) {
         if let Some(gate) = self.gates.last_mut() {
-            gate.put += store.put - self.seen.put;
+            gate.put += store.put - self.seen.put - (store.claimed - self.seen.claimed);
             gate.rows += store.rows - self.seen.rows;
             gate.seq = head.last;
             gate.root = head.root;
@@ -232,7 +246,7 @@ pub fn derive(run: &Run, mut gate: Gate, live: &Live) -> Gate {
         Mutation::WritesEvent => Some((EVENT, event(&gate))),
         Mutation::WritesRequest => outputs.then(|| (REQUEST, image(live))),
         Mutation::WritesSnapshot => (gate.kind == Kind::Reply).then(|| (SNAPSHOT, image(live))),
-        Mutation::RewritesTail => None,
+        Mutation::RewritesTail | Mutation::RecoveryRewritesTail => None,
     };
     if let Some((class, bytes)) = derived {
         gate.entries.push(Entry::Derivable { class, bytes });
@@ -251,6 +265,21 @@ pub fn rewrite_tail(mutation: WriteSetMutation, disk: &mut Disk, table: u8, seq:
     };
     if let Some(row) = disk.get(&tail).map(<[u8]>::to_vec) {
         disk.put(tail, row);
+    }
+}
+
+pub fn rewrite_on_claim(mutation: WriteSetMutation, disk: &mut Disk, table: u8, last: u64) {
+    if mutation != WriteSetMutation::Meter(Mutation::RecoveryRewritesTail) || last == 0 {
+        return;
+    }
+    let tail = Key {
+        table,
+        a: last,
+        b: 0,
+    };
+    if let Some(row) = disk.get(&tail).map(<[u8]>::to_vec) {
+        disk.put(tail, row);
+        disk.sync();
     }
 }
 
@@ -290,8 +319,8 @@ fn d6(run: &mut Run) {
         }
     }
     for (turn, written, budget, derivable) in turns {
-        if crashed.contains(&turn) && derivable == 0 {
-            continue;
+        if crashed.contains(&turn) {
+            run.cover("recovery_bounded");
         }
         run.checked(Invariant::D6);
         if derivable > 0 {
@@ -302,7 +331,10 @@ fn d6(run: &mut Run) {
         } else if written > budget {
             run.fail(
                 Invariant::D6,
-                format!("turn {turn} wrote {written} plain bytes over its must plus envelope budget {budget}"),
+                format!(
+                    "turn {turn}{} wrote {written} plain bytes over its must plus envelope budget {budget}",
+                    if crashed.contains(&turn) { " (recovered)" } else { "" }
+                ),
             );
         }
     }

@@ -278,6 +278,7 @@ impl WriteSetStats {
     fn uncovered(&self) -> Vec<&'static str> {
         [
             disk::COVERAGE,
+            meter::COVERAGE,
             store::COVERAGE,
             store_pg::COVERAGE,
             store_do::COVERAGE,
