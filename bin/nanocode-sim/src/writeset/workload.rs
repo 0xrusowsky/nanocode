@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{
     Invariant, Run,
     record::{ID_BYTES, InputClass},
@@ -10,7 +12,13 @@ pub enum Mutation {}
 
 pub const ALL: [Mutation; 0] = [];
 
-pub const COVERAGE: &[&str] = &[];
+pub const COVERAGE: &[&str] = &[
+    "workload_steer",
+    "workload_harness",
+    "workload_thinking",
+    "workload_resend",
+    "workload_receiptless",
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
@@ -37,6 +45,9 @@ const HARNESS_PPM: u64 = 250_000;
 const THINKING_PPM: u64 = 250_000;
 const COMPACT_AT: (u64, u64) = (16 << 10, 64 << 10);
 const SEEN_WINDOW: (u64, u64) = (2, 8);
+const STEER_PPM: u64 = 150_000;
+const RECEIPT_PPM: u64 = 500_000;
+const ACK_LOST_PPM: u64 = 100_000;
 const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,11 +70,13 @@ pub struct Tool {
     pub input: Vec<u8>,
     pub effect: Effect,
     pub recording: Recording,
+    pub receipt: bool,
     pub output: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Call {
+    pub steer: Option<([u8; ID_BYTES], Vec<u8>)>,
     pub text: Vec<u8>,
     pub thinking: Option<(Vec<u8>, Vec<u8>)>,
     pub tools: Vec<Tool>,
@@ -82,6 +95,7 @@ pub struct Turn {
 #[derive(Clone, Debug)]
 pub struct Workload {
     pub turns: Vec<Turn>,
+    pub sends: Vec<usize>,
     pub compact_at: u64,
     pub seen_window: usize,
 }
@@ -108,12 +122,14 @@ fn tool(rng: &mut Rng, turn: usize, call: usize, at: u64) -> Tool {
             [Recording::Reproducible, Recording::Recorded][rng.pick(2)]
         }
     };
+    let receipt = effect == Effect::External && rng.chance(RECEIPT_PPM);
     Tool {
         id: format!("toolu_{turn}_{call}_{at}").into_bytes(),
         tool: rng.below(TOOL_TABLE),
         input: sized(rng, TOOL_INPUT_BYTES),
         effect,
         recording,
+        receipt,
         output: sized(rng, TOOL_OUTPUT_BYTES),
     }
 }
@@ -141,6 +157,8 @@ pub fn turns(run: &mut Run) -> Workload {
                     .map(|call| {
                         let at = usize::try_from(call).expect("a call index fits");
                         Call {
+                            steer: (call > 0 && rng.chance(STEER_PPM))
+                                .then(|| (id(rng), sized(rng, PROMPT_BYTES))),
                             text: sized(rng, TEXT_BYTES),
                             thinking: thinking
                                 .then(|| (sized(rng, THINKING_BYTES), sized(rng, SIGNATURE_BYTES))),
@@ -157,10 +175,80 @@ pub fn turns(run: &mut Run) -> Workload {
                 summary: sized(rng, SUMMARY_BYTES),
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let sends = sends(run, &turns, seen_window);
+    cover(run, &turns, &sends);
     Workload {
         turns,
+        sends,
         compact_at,
         seen_window,
+    }
+}
+
+impl Turn {
+    pub fn steers(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|call| call.steer.is_some())
+            .count()
+    }
+}
+
+fn sends(run: &mut Run, turns: &[Turn], window: usize) -> Vec<usize> {
+    let mut due: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (at, turn) in turns.iter().enumerate() {
+        if !run.rng.chance(ACK_LOST_PPM) {
+            continue;
+        }
+        let mut after = turn.steers();
+        let mut reach = at;
+        while after < window && reach + 1 < turns.len() {
+            let next = after + 1 + turns[reach + 1].steers();
+            if next >= window {
+                break;
+            }
+            after = next;
+            reach += 1;
+        }
+        if after >= window {
+            continue;
+        }
+        let delay = run.rng.range(0, (reach - at) as u64);
+        due.entry(at + usize::try_from(delay).expect("a delay fits"))
+            .or_default()
+            .push(at);
+    }
+    let mut sends = Vec::new();
+    for at in 0..turns.len() {
+        sends.push(at);
+        sends.extend(due.remove(&at).unwrap_or_default());
+    }
+    sends
+}
+
+fn cover(run: &mut Run, turns: &[Turn], sends: &[usize]) {
+    if sends.len() > turns.len() {
+        run.cover("workload_resend");
+    }
+    for turn in turns {
+        if turn.steers() > 0 {
+            run.cover("workload_steer");
+        }
+        if !turn.harness.is_empty() {
+            run.cover("workload_harness");
+        }
+        for call in &turn.calls {
+            if call.thinking.is_some() {
+                run.cover("workload_thinking");
+            }
+            if call
+                .tools
+                .iter()
+                .any(|tool| tool.effect == Effect::External && !tool.receipt)
+            {
+                run.cover("workload_receiptless");
+            }
+        }
     }
 }

@@ -662,6 +662,15 @@ default_table='
 1 canary_write_set_uncertain_retried_blind canary:16 --scenario write_set --mutation uncertain_retried_blind
 
 # write_set workload, writer and world
+1 canary_write_set_effect_before_gate canary:16 --scenario write_set --mutation effect_before_gate
+1 canary_write_set_reply_before_gate canary:16 --scenario write_set --mutation reply_before_gate
+1 canary_write_set_ack_input_before_gate canary:16 --scenario write_set --mutation ack_input_before_gate
+1 canary_write_set_dedupe_in_memory_only canary:16 --scenario write_set --mutation dedupe_in_memory_only
+1 canary_write_set_compaction_forgets_ids canary:16 --scenario write_set --mutation compaction_forgets_ids
+1 canary_write_set_redispatch_on_resume canary:16 --scenario write_set --mutation redispatch_on_resume
+1 canary_write_set_unknown_not_surfaced canary:16 --scenario write_set --mutation unknown_not_surfaced
+1 canary_write_set_gate_per_call canary:16 --scenario write_set --mutation gate_per_call
+1 canary_write_set_extra_gate_per_read_batch canary:16 --scenario write_set --mutation extra_gate_per_read_batch
 
 # write_set render and resume
 

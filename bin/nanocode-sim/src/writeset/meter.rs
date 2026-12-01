@@ -23,6 +23,7 @@ impl Mutation {
 pub struct GateMeter {
     pub turn: u64,
     pub reply: bool,
+    pub compaction: bool,
     pub plain: u64,
     pub must: u64,
     pub entries: u64,
@@ -30,9 +31,17 @@ pub struct GateMeter {
     pub allowance: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TurnMeter {
+    pub turn: u64,
+    pub batches: u64,
+    pub crashed: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Meter {
     pub gates: Vec<GateMeter>,
+    pub turns: Vec<TurnMeter>,
     pub store: StoreMeter,
 }
 
@@ -41,6 +50,7 @@ impl Meter {
         self.gates.push(GateMeter {
             turn: gate.turn,
             reply: gate.kind == Kind::Reply,
+            compaction: gate.kind == Kind::Compaction,
             plain: plain as u64,
             must: gate
                 .entries
@@ -62,6 +72,7 @@ impl Meter {
 }
 
 pub fn judge(run: &mut Run) {
+    super::writer::judge(run);
     let gates = run.meter.gates.len() as u64;
     let plain = run.meter.gates.iter().map(|gate| gate.plain).sum();
     let must = run.meter.gates.iter().map(|gate| gate.must).sum();

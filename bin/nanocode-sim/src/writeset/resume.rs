@@ -28,6 +28,7 @@ pub struct Live {
     pub plain: u64,
     pub turn: u64,
     pub closed: bool,
+    pub epoch: u64,
 }
 
 impl Live {
@@ -38,6 +39,7 @@ impl Live {
             self.root = seq;
         }
         self.turn = gate.turn;
+        self.epoch = gate.epoch;
         self.closed = gate
             .entries
             .iter()
