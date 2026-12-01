@@ -112,7 +112,7 @@ pub(super) fn request_response<'a>(
             .wire_cleared(messages, &suffix, request.effort_updates)
             .await?;
         let render = state.render(&client);
-        let (mut sent, mut wire) = render.wire(&client, &mut request, cleared, floors, true)?;
+        let (mut sent, mut wire) = render.wire(&mut request, cleared, floors, true)?;
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
             &request,
@@ -215,7 +215,7 @@ pub(super) fn request_response<'a>(
             let (cleared, floors) = state
                 .wire_cleared(messages, &suffix, request.effort_updates)
                 .await?;
-            (sent, wire) = render.wire(&client, &mut request, cleared, floors, false)?;
+            (sent, wire) = render.wire(&mut request, cleared, floors, false)?;
 
             recovery = Some(ServerRecovery {
                 retirement_notice: Some(upgrade.notice.clone()),
@@ -251,7 +251,7 @@ pub(super) fn request_response<'a>(
 
         let inlined = images::inline_images(&state.images, &sent).await?;
         if let Some(inlined) = &inlined {
-            wire = render.body(&client, &request, inlined)?;
+            wire = render.body(&request, inlined)?;
         }
         if crate::sim::request_bodies_verified() {
             let assembled = client
@@ -856,15 +856,15 @@ pub(super) fn request_response<'a>(
 pub(super) struct Render<'a> {
     images: ImageWindow,
     cache: &'a crate::WireCache,
-    subscription: bool,
+    profile: crate::WireProfile<'a>,
 }
 
 impl State {
-    pub(super) fn render(&self, client: &crate::ClaudeClient) -> Render<'_> {
+    pub(super) fn render<'a>(&'a self, client: &'a crate::ClaudeClient) -> Render<'a> {
         Render {
             images: request_images(&self.model, self.context_window_tokens),
             cache: &self.wire_cache,
-            subscription: client.uses_subscription(),
+            profile: client.wire_profile(),
         }
     }
 }
@@ -872,12 +872,12 @@ impl State {
 impl Render<'_> {
     pub(super) fn wire(
         &self,
-        client: &crate::ClaudeClient,
         request: &mut MessagesRequest,
         cleared: Vec<HistoryMessage>,
         floors: [Option<usize>; 2],
         prefix: bool,
     ) -> Result<(Vec<HistoryMessage>, crate::PreparedWire)> {
+        let subscription = self.profile.uses_subscription();
         let (mut sent, kept) = images::evict_images(self.images, cleared);
         let kept = if kept.iter().any(Option::is_some) {
             kept
@@ -889,31 +889,25 @@ impl Render<'_> {
                 self.cache.layout(&sent),
                 &mut sent,
                 kept,
-                self.subscription,
+                subscription,
                 |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
             )
             .map_err(provider_error)?;
         if prefix {
             request
-                .cache_prefix_with(self.cache.layout(&sent), self.subscription)
+                .cache_prefix_with(self.cache.layout(&sent), subscription)
                 .map_err(provider_error)?;
         }
-        let wire = self.body(client, request, &sent)?;
+        let wire = self.body(request, &sent)?;
         Ok((sent, wire))
     }
 
     pub(super) fn body(
         &self,
-        client: &crate::ClaudeClient,
         request: &MessagesRequest,
         sent: &[HistoryMessage],
     ) -> Result<crate::PreparedWire> {
-        assert_eq!(
-            client.uses_subscription(),
-            self.subscription,
-            "a body renders under the wire profile its cache markers were placed for"
-        );
-        client
+        self.profile
             .prepare_cached_wire(request, sent, true, Some(self.cache))
             .map_err(provider_error)
     }
