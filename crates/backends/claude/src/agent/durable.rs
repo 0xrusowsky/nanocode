@@ -2541,23 +2541,7 @@ fn paged_cursor(
     Ok(EncodedState { json, records })
 }
 
-fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
-    if paged {
-        let mut detached = Detached::take(&mut cursor.snapshot.conversation);
-        let pending = std::mem::take(&mut cursor.pending);
-        let system = cursor.template.system.take();
-        let tools = std::mem::take(&mut cursor.template.tools);
-        let prompt = TemplatePrompt {
-            system: system.as_ref(),
-            tools: &tools,
-        };
-        let encoded = paged_cursor(cursor, &mut detached, &pending, &prompt, paging);
-        detached.restore(&mut cursor.snapshot.conversation);
-        cursor.pending = pending;
-        cursor.template.system = system;
-        cursor.template.tools = tools;
-        return encoded;
-    }
+fn pending_shared(cursor: &Cursor) -> (Option<u32>, usize) {
     let shared = cursor
         .snapshot
         .conversation
@@ -2567,8 +2551,41 @@ fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Resul
         .take_while(|(committed, pending)| committed.ptr_eq(pending))
         .count();
     let base = u32::try_from(shared).ok().filter(|base| *base > 0);
+    let skipped = base.map_or(0, |_| shared);
+    assert!(
+        skipped <= cursor.pending.len(),
+        "a pending base is a prefix of the pending list"
+    );
+    assert!(
+        skipped <= cursor.snapshot.conversation.messages.len(),
+        "a pending base is a prefix of the conversation"
+    );
+    (base, skipped)
+}
+
+fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
+    let (base, skipped) = pending_shared(cursor);
+    if paged {
+        let mut detached = Detached::take(&mut cursor.snapshot.conversation);
+        let pending = std::mem::take(&mut cursor.pending);
+        let system = cursor.template.system.take();
+        let tools = std::mem::take(&mut cursor.template.tools);
+        let prompt = TemplatePrompt {
+            system: system.as_ref(),
+            tools: &tools,
+        };
+        cursor.pending_base = base;
+        let unshared = pending.get(skipped..).unwrap_or_default();
+        let encoded = paged_cursor(cursor, &mut detached, unshared, &prompt, paging);
+        cursor.pending_base = None;
+        detached.restore(&mut cursor.snapshot.conversation);
+        cursor.pending = pending;
+        cursor.template.system = system;
+        cursor.template.tools = tools;
+        return encoded;
+    }
     let pending = std::mem::take(&mut cursor.pending);
-    cursor.pending = pending[base.map_or(0, |_| shared)..].to_vec();
+    cursor.pending = pending.get(skipped..).unwrap_or_default().to_vec();
     cursor.pending_base = base;
     let encoded = serde_json::value::to_raw_value(&*cursor);
     cursor.pending = pending;
