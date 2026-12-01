@@ -63,10 +63,11 @@ pub enum FormatsMutation {
     ConversionOneWrite,
     NodeListsLeaves,
     ProbeReadsPartitions,
+    PartitionsInline,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -86,6 +87,7 @@ impl FormatsMutation {
         Self::ConversionOneWrite,
         Self::NodeListsLeaves,
         Self::ProbeReadsPartitions,
+        Self::PartitionsInline,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -115,6 +117,7 @@ impl FormatsMutation {
             Self::ConversionOneWrite => "conversion_one_write",
             Self::NodeListsLeaves => "node_lists_leaves",
             Self::ProbeReadsPartitions => "probe_reads_partitions",
+            Self::PartitionsInline => "partitions_inline",
         }
     }
 
@@ -140,7 +143,8 @@ impl FormatsMutation {
             | Self::ConversionRepeats
             | Self::ConversionOneWrite
             | Self::NodeListsLeaves
-            | Self::ProbeReadsPartitions => Rule::None,
+            | Self::ProbeReadsPartitions
+            | Self::PartitionsInline => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -170,7 +174,8 @@ impl FormatsMutation {
             | Self::ConversionRepeats
             | Self::ConversionOneWrite
             | Self::NodeListsLeaves
-            | Self::ProbeReadsPartitions => Gate::Deployed,
+            | Self::ProbeReadsPartitions
+            | Self::PartitionsInline => Gate::Deployed,
         }
     }
 
@@ -197,6 +202,7 @@ impl FormatsMutation {
             Self::ConversionOneWrite => durability_sim::Mutation::ConversionOneWrite,
             Self::NodeListsLeaves => durability_sim::Mutation::NodeListsLeaves,
             Self::ProbeReadsPartitions => durability_sim::Mutation::ProbeReadsPartitions,
+            Self::PartitionsInline => durability_sim::Mutation::PartitionsInline,
         }
     }
 

@@ -558,6 +558,7 @@ default_table='
 1 canary_formats_conversion_one_write canary:8 --scenario formats --mutation conversion_one_write
 1 canary_formats_node_lists_leaves canary:8 --scenario formats --mutation node_lists_leaves
 1 canary_formats_probe_reads_partitions canary:8 --scenario formats --mutation probe_reads_partitions
+1 canary_formats_partitions_inline canary:8 --scenario formats --mutation partitions_inline
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 1 canary_memory_model_out_inline canary:2:2 --scenario memory --mutation model_out_inline
 1 canary_memory_budget_overrun canary:1:1 --scenario memory --mutation budget_overrun

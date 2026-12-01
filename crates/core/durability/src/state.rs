@@ -776,6 +776,48 @@ impl<'de> serde::Deserialize<'de> for Entries {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Prints(Arc<[u32]>);
+
+impl serde::Serialize for Prints {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = self
+            .0
+            .iter()
+            .flat_map(|print| print.to_le_bytes())
+            .collect();
+        serializer.serialize_str(&STANDARD.encode(&bytes))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Prints {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = std::borrow::Cow::<'_, str>::deserialize(deserializer)?;
+        let bytes = STANDARD.decode(&*text).map_err(serde::de::Error::custom)?;
+        let (prints, rest) = bytes.as_chunks::<{ size_of::<u32>() }>();
+        if !rest.is_empty() {
+            return Err(serde::de::Error::custom(
+                "receipt node prints hold a partial print",
+            ));
+        }
+        let prints: Vec<u32> = prints
+            .iter()
+            .map(|print| u32::from_le_bytes(*print))
+            .collect();
+        if !prints.is_sorted_by(|left, right| left < right) {
+            return Err(serde::de::Error::custom(
+                "receipt node prints are not strictly ascending",
+            ));
+        }
+        Ok(Self(prints.into()))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Known {
     Marked(Marks),
@@ -877,6 +919,11 @@ impl Stored {
 
 #[derive(Clone, Debug)]
 enum NodeLevel {
+    Inline {
+        directory: EncodedPayload,
+        nodes: Vec<EncodedPayload>,
+        entries: Vec<Entry>,
+    },
     Stored(Stored),
     Merged {
         nodes: Vec<EncodedPayload>,
@@ -897,7 +944,7 @@ impl NodeLevel {
     fn nodes(&self) -> u64 {
         match self {
             Self::Stored(stored) => stored.nodes,
-            Self::Merged { nodes, .. } => nodes.len() as u64,
+            Self::Merged { nodes, .. } | Self::Inline { nodes, .. } => nodes.len() as u64,
         }
     }
 
@@ -908,7 +955,15 @@ impl NodeLevel {
                 .iter()
                 .map(|list| list.page().clone())
                 .collect(),
-            Self::Merged { nodes, .. } => nodes.clone(),
+            Self::Merged { nodes, .. } | Self::Inline { nodes, .. } => nodes.clone(),
+        }
+    }
+
+    const fn directory(&self) -> Option<&EncodedPayload> {
+        match self {
+            Self::Inline { directory, .. } => Some(directory),
+            Self::Stored(stored) => Some(&stored.directory),
+            Self::Merged { .. } => None,
         }
     }
 
@@ -930,14 +985,16 @@ impl NodeLevel {
             Self::Stored(stored) => stored.lists.iter().any(|list| {
                 matches!(list, Part::Read(_, nodes) if nodes.iter().any(|node| node.key() == key))
             }),
-            Self::Merged { nodes, .. } => nodes.iter().any(|node| node.key() == key),
+            Self::Merged { nodes, .. } | Self::Inline { nodes, .. } => {
+                nodes.iter().any(|node| node.key() == key)
+            }
         }
     }
 
     fn reads(&self, print: u32, reads: &mut Vec<EncodedPayload>, held: &mut Vec<EncodedPayload>) {
         let stored = match self {
             Self::Stored(stored) => stored,
-            Self::Merged { nodes, entries } => {
+            Self::Merged { nodes, entries } | Self::Inline { nodes, entries, .. } => {
                 held.extend(
                     entries
                         .iter()
@@ -970,7 +1027,9 @@ impl NodeLevel {
 
     fn merged(self, level: usize) -> Result<(Vec<EncodedPayload>, Vec<Entry>)> {
         let stored = match self {
-            Self::Merged { nodes, entries } => return Ok((nodes, entries)),
+            Self::Merged { nodes, entries } | Self::Inline { nodes, entries, .. } => {
+                return Ok((nodes, entries));
+            }
             Self::Stored(stored) => stored,
         };
         let unread = || {
@@ -1040,11 +1099,61 @@ fn partition_count(
     Ok(balanced.min(widest).max(fewest))
 }
 
+fn inline_level(
+    nodes: &[EncodedPayload],
+    entries: &[Entry],
+    staged: &mut Vec<StoreRecord>,
+) -> Result<Option<EncodedPayload>> {
+    let mut held = vec![Vec::new(); nodes.len()];
+    for entry in entries {
+        held.get_mut(entry.node as usize)
+            .ok_or_else(|| {
+                Error::InvalidState(format!(
+                    "a sealed receipt entry names node {} of {}",
+                    entry.node,
+                    nodes.len()
+                ))
+            })?
+            .push(entry.print);
+    }
+    let prints: Vec<Prints> = held
+        .into_iter()
+        .map(|mut held| {
+            held.sort_unstable();
+            held.dedup();
+            Prints(held.into())
+        })
+        .collect();
+    let printed = prints.iter().map(|prints| prints.0.len()).sum::<usize>() * size_of::<u32>();
+    let inline = crate::payload::INLINE_BYTES;
+    if crate::sim::mutated(crate::sim::Mutation::PartitionsInline)
+        || nanocode_sys::base64::encoded_length(printed, true).is_none_or(|length| length >= inline)
+    {
+        return Ok(None);
+    }
+    let mut page = EncodedPayload::encode(&InlineLevelRef {
+        pages: nodes,
+        prints: &prints,
+    })?;
+    if page.json()?.len() >= inline {
+        return Ok(None);
+    }
+    page.stage(staged);
+    Ok(Some(page.reference()))
+}
+
 fn store_level(
     nodes: Vec<EncodedPayload>,
     mut entries: Vec<Entry>,
     staged: &mut Vec<StoreRecord>,
-) -> Result<Stored> {
+) -> Result<NodeLevel> {
+    if let Some(directory) = inline_level(&nodes, &entries, staged)? {
+        return Ok(NodeLevel::Inline {
+            directory,
+            nodes,
+            entries,
+        });
+    }
     let count = nodes.len() as u64;
     let Some(first) = nodes.first() else {
         let mut directory = EncodedPayload::encode(&DirectoryRef {
@@ -1054,13 +1163,13 @@ fn store_level(
             lists: &[],
         })?;
         directory.stage(staged);
-        return Ok(Stored {
+        return Ok(NodeLevel::Stored(Stored {
             directory: directory.reference(),
             nodes: 0,
             width: 0,
             partitions: Vec::new(),
             lists: Vec::new(),
-        });
+        }));
     };
     let step = reference_bytes(first)?;
     let empty = EncodedPayload::encode(&NodePage {
@@ -1111,13 +1220,13 @@ fn store_level(
         lists: &list_refs,
     })?;
     directory.stage(staged);
-    Ok(Stored {
+    Ok(NodeLevel::Stored(Stored {
         directory: directory.reference(),
         nodes: count,
         width: width as u64,
         partitions: parts,
         lists,
-    })
+    }))
 }
 
 fn merge_reach(levels: &[NodeLevel], made: usize) -> Result<usize> {
@@ -1215,6 +1324,26 @@ struct SpinePage {
 struct SpinePageRef<'a> {
     pages: &'a [EncodedPayload],
     marks: &'a [Marks],
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum LevelPage {
+    Inline(InlineLevel),
+    Partitioned(Directory),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InlineLevel {
+    pages: Vec<EncodedPayload>,
+    prints: Vec<Prints>,
+}
+
+#[derive(serde::Serialize)]
+struct InlineLevelRef<'a> {
+    pages: &'a [EncodedPayload],
+    prints: &'a [Prints],
 }
 
 #[derive(serde::Deserialize)]
@@ -1970,18 +2099,53 @@ impl JournalState {
         }
         let mut levels = Vec::with_capacity(directories.len());
         for (level, page) in (1..).zip(directories) {
-            let Directory {
-                nodes,
-                width,
-                partitions,
-                lists,
-            } = page.decode()?;
-            let group = level_width(level - 1)? as u64;
-            let shaped = if nodes == 0 {
-                width == 0 && partitions.is_empty() && lists.is_empty()
-            } else {
-                width != 0 && !partitions.is_empty() && lists.len() as u64 == nodes.div_ceil(width)
+            let (shaped, read) = match page.decode()? {
+                LevelPage::Inline(InlineLevel { pages, prints }) => {
+                    let mut entries = Vec::new();
+                    for (node, prints) in prints.iter().enumerate() {
+                        let node = u32::try_from(node).map_err(|_| {
+                            Error::InvalidState(format!(
+                                "sealed receipt level {level} holds more nodes than an entry indexes"
+                            ))
+                        })?;
+                        entries.extend(prints.0.iter().map(|print| Entry {
+                            print: *print,
+                            node,
+                        }));
+                    }
+                    (
+                        pages.len() == prints.len(),
+                        NodeLevel::Inline {
+                            directory: page.reference(),
+                            nodes: pages,
+                            entries,
+                        },
+                    )
+                }
+                LevelPage::Partitioned(Directory {
+                    nodes,
+                    width,
+                    partitions,
+                    lists,
+                }) => (
+                    if nodes == 0 {
+                        width == 0 && partitions.is_empty() && lists.is_empty()
+                    } else {
+                        width != 0
+                            && !partitions.is_empty()
+                            && lists.len() as u64 == nodes.div_ceil(width)
+                    },
+                    NodeLevel::Stored(Stored {
+                        directory: page.reference(),
+                        nodes,
+                        width,
+                        partitions: partitions.into_iter().map(Part::Unread).collect(),
+                        lists: lists.into_iter().map(Part::Unread).collect(),
+                    }),
+                ),
             };
+            let nodes = read.nodes();
+            let group = level_width(level - 1)? as u64;
             if !shaped || !nodes.is_multiple_of(group) || nodes / group >= RECEIPT_PAGE as u64 {
                 return Err(Error::InvalidState(format!(
                     "receipt directory {} must list fewer than {RECEIPT_PAGE} groups of {group} nodes in its partitions and lists",
@@ -1991,13 +2155,7 @@ impl JournalState {
             held = held.and_then(|held| {
                 held.checked_add(nodes.checked_mul((RECEIPT_PAGE * RECEIPT_LEAF) as u64)?)
             });
-            levels.push(NodeLevel::Stored(Stored {
-                directory: page.reference(),
-                nodes,
-                width,
-                partitions: partitions.into_iter().map(Part::Unread).collect(),
-                lists: lists.into_iter().map(Part::Unread).collect(),
-            }));
+            levels.push(read);
         }
         let top = levels.last().map_or(leaves.len() as u64, NodeLevel::nodes);
         if held != Some(self.sealed.count) || top == 0 {
@@ -2569,14 +2727,17 @@ impl JournalState {
         let mut spine = Vec::with_capacity(1 + paged.levels.len());
         spine.push(page.reference());
         for level in &mut paged.levels {
-            let stored = match std::mem::take(level) {
-                NodeLevel::Stored(stored) => stored,
-                NodeLevel::Merged { nodes, entries } => {
-                    store_level(nodes, entries, &mut self.staged)?
-                }
-            };
-            spine.push(stored.directory.clone());
-            *level = NodeLevel::Stored(stored);
+            if let NodeLevel::Merged { nodes, entries } = level {
+                *level = store_level(
+                    std::mem::take(nodes),
+                    std::mem::take(entries),
+                    &mut self.staged,
+                )?;
+            }
+            let directory = level.directory().ok_or_else(|| {
+                Error::InvalidState("a merged receipt level is not stored".to_owned())
+            })?;
+            spine.push(directory.clone());
         }
         paged.spine = Spine::Read(spine);
         self.sealed.levels = std::iter::once(leaves)

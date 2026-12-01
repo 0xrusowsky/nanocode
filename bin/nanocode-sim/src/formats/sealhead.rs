@@ -7,7 +7,8 @@ use std::{
 use nanocode_durability::MemoryStore;
 use nanocode_durability_core::{
     EncodedPayload, JournalState, OwnedState, OwnerId, OwnerToken, RetainedCheckpoint, StateStore,
-    StoreError, StoreFuture, StoreRecord, StoredState, Transition, sim as durability_sim,
+    StoreError, StoreFuture, StoreRecord, StoredState, Transition, VALUE_INLINE_BYTES,
+    sim as durability_sim,
 };
 
 use super::FormatsStats;
@@ -25,9 +26,16 @@ const STEER_PPM: u64 = 200_000;
 const FANOUT: u64 = 16;
 const SPINE_TRIPS: u64 = 1;
 const PARTITION_TRIPS: u64 = 1;
-const DESCENT_TRIPS: u64 = 2;
+const LIST_TRIPS: u64 = 1;
+const NODE_TRIPS: u64 = 1;
+const DESCENT_TRIPS: u64 = LIST_TRIPS + NODE_TRIPS;
 const NEW_TRIPS: u64 = SPINE_TRIPS + PARTITION_TRIPS;
 const SEALED_TRIPS: u64 = NEW_TRIPS + DESCENT_TRIPS;
+const INLINE_SEALED_TRIPS: u64 = SPINE_TRIPS + NODE_TRIPS;
+const PRINT_BYTES: u64 = 4;
+const BASE64_GROUP: u64 = 3;
+const BASE64_CHARS: u64 = 4;
+const QUOTED: u64 = 3;
 const PROBE_BYTES: u64 = 64 * 1024;
 const CONVERTED: u64 = FANOUT * FANOUT + POINTS[0];
 const CONTINUED: u64 = 2 * FANOUT * FANOUT + FANOUT;
@@ -142,6 +150,7 @@ struct Live {
     owner: OwnerToken,
     journal: JournalState,
     steers: Vec<String>,
+    steered: HashSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +200,7 @@ async fn open(rng: &mut Rng, turns: u64) -> Result<Live, String> {
         owner,
         journal: JournalState::default(),
         steers: Vec::new(),
+        steered: HashSet::new(),
     };
     for number in 0..turns {
         turn(rng, &mut live, number).await?;
@@ -282,6 +292,7 @@ async fn turn(rng: &mut Rng, live: &mut Live, number: u64) -> Result<(u64, u64),
         .await?;
         written += bytes;
         live.steers.push(message_id);
+        live.steered.insert(number);
     }
     for step in 0..ADVANCES {
         let (_, bytes) = write(
@@ -341,6 +352,35 @@ fn new_pages(sealed: u64) -> u64 {
     2 * levels(sealed) - 1
 }
 
+fn inline_fits(live: &Live, sealed: u64) -> Result<bool, String> {
+    let reference = spine_ref_bytes()?;
+    let empty = serde_json::json!({"pages": [], "prints": []})
+        .to_string()
+        .len() as u64;
+    let mut end = sealed - sealed % FANOUT;
+    let mut span = FANOUT;
+    let mut rest = sealed / FANOUT;
+    while rest != 0 {
+        let held = (rest % FANOUT) * span;
+        let start = end - held;
+        let mut page = empty;
+        for node in (0..held / FANOUT).map(|index| start + index * FANOUT) {
+            let ids = FANOUT
+                + (node..node + FANOUT)
+                    .filter(|number| live.steered.contains(number))
+                    .count() as u64;
+            page += reference + QUOTED + (ids * PRINT_BYTES).div_ceil(BASE64_GROUP) * BASE64_CHARS;
+        }
+        if page >= VALUE_INLINE_BYTES as u64 {
+            return Ok(false);
+        }
+        end = start;
+        span *= FANOUT;
+        rest /= FANOUT;
+    }
+    Ok(true)
+}
+
 async fn hydrate(live: &mut Live) -> Result<(), String> {
     let mut pages = live.journal.receipt_pages();
     while !pages.is_empty() {
@@ -355,12 +395,20 @@ async fn hydrate(live: &mut Live) -> Result<(), String> {
     Ok(())
 }
 
+fn sealed_bounds(live: &Live, sealed: u64) -> Result<(u64, u64), String> {
+    Ok(if inline_fits(live, sealed)? {
+        (levels(sealed) + NODE_TRIPS, INLINE_SEALED_TRIPS)
+    } else {
+        (new_pages(sealed) + DESCENT_TRIPS, SEALED_TRIPS)
+    })
+}
+
 async fn refuses(live: &mut Live, operation_id: &str, sealed: u64) -> Result<(u64, u64), String> {
+    let (pages_bound, trips) = sealed_bounds(live, sealed)?;
     let (state, pages, reads, _) = probe(live, operation_id).await?;
-    let pages_bound = new_pages(sealed) + DESCENT_TRIPS;
-    if pages > pages_bound || reads > SEALED_TRIPS {
+    if pages > pages_bound || reads > trips {
         return Err(format!(
-            "sealed head: a cold admission of sealed {operation_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips, over {pages_bound} pages in {SEALED_TRIPS}"
+            "sealed head: a cold admission of sealed {operation_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips, over {pages_bound} pages in {trips}"
         ));
     }
     if state.operation(operation_id).is_none() || !state.receipts_exclude(operation_id) {
@@ -385,16 +433,13 @@ async fn refuses(live: &mut Live, operation_id: &str, sealed: u64) -> Result<(u6
 }
 
 async fn steer_found(live: &mut Live, message_id: &str, sealed: u64) -> Result<u64, String> {
+    let (pages_bound, trips) = sealed_bounds(live, sealed)?;
     let (state, pages, reads, _) = probe(live, message_id).await?;
     let found = state
         .operations()
         .values()
         .any(|operation| operation.steer_receipts.contains_key(message_id));
-    if pages > new_pages(sealed) + DESCENT_TRIPS
-        || reads > SEALED_TRIPS
-        || !found
-        || !state.receipts_exclude_steer(message_id)
-    {
+    if pages > pages_bound || reads > trips || !found || !state.receipts_exclude_steer(message_id) {
         return Err(format!(
             "sealed head: a cold probe for steer {message_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips and finds it: {found}"
         ));
@@ -402,37 +447,45 @@ async fn steer_found(live: &mut Live, message_id: &str, sealed: u64) -> Result<u
     Ok(reads)
 }
 
-async fn excludes_fresh(live: &mut Live, sealed: u64) -> Result<(u64, u64), String> {
+async fn excludes_fresh(live: &mut Live, sealed: u64, spine: u64) -> Result<(u64, u64), String> {
     let fresh = format!("fresh-{sealed}");
+    let (pages_bound, trips, bytes_bound) = if inline_fits(live, sealed)? {
+        (levels(sealed), SPINE_TRIPS, spine)
+    } else {
+        (new_pages(sealed), NEW_TRIPS, PROBE_BYTES)
+    };
     let (state, pages, reads, bytes) = probe(live, &fresh).await?;
-    if pages > new_pages(sealed)
-        || reads > NEW_TRIPS
-        || bytes > PROBE_BYTES
+    if pages > pages_bound
+        || reads > trips
+        || bytes > bytes_bound
         || !state.receipts_exclude(&fresh)
         || state.operation(&fresh).is_some()
     {
         return Err(format!(
-            "sealed head: a cold admission of new operation {fresh} after {sealed} sealed operations reads {pages} pages ({bytes} bytes, bound {PROBE_BYTES}) in {reads} round trips and is not excluded"
+            "sealed head: a cold admission of new operation {fresh} after {sealed} sealed operations reads {pages} pages ({bytes} bytes) in {reads} round trips and is not excluded, over {pages_bound} pages ({bytes_bound} bytes) in {trips}"
         ));
     }
     Ok((reads, bytes))
 }
 
-async fn reopen(live: &mut Live, sealed: u64) -> Result<(), String> {
+async fn reopen(live: &mut Live, sealed: u64) -> Result<u64, String> {
     let mut reopened = cold(live).await?;
     let before = durability_sim::record_reads();
+    let read = live.store.read;
     reopened
         .read_receipt_spine(&mut live.store, STATE, &mut HashSet::new())
         .await
         .map_err(|error| format!("sealed head: the receipt spine is read: {error}"))?;
     let reads = durability_sim::record_reads() - before;
-    if reads > SPINE_TRIPS {
+    let spine = live.store.read - read;
+    let bound = levels(sealed) * VALUE_INLINE_BYTES as u64;
+    if reads > SPINE_TRIPS || spine > bound {
         return Err(format!(
-            "sealed head: a cold load after {sealed} sealed operations reads the receipt spine in {reads} round trips"
+            "sealed head: a cold load after {sealed} sealed operations reads the receipt spine ({spine} bytes, bound {bound}) in {reads} round trips"
         ));
     }
     live.journal = reopened;
-    Ok(())
+    Ok(spine)
 }
 
 async fn dedupes(
@@ -440,7 +493,8 @@ async fn dedupes(
     live: &mut Live,
     sealed: u64,
     stats: &mut FormatsStats,
-) -> Result<u64, String> {
+) -> Result<(u64, u64), String> {
+    let spine = reopen(live, sealed).await?;
     let sampled = format!("op-{}", rng.below(sealed));
     let mut reads = 0;
     for operation_id in ["op-0".to_owned(), sampled] {
@@ -451,12 +505,11 @@ async fn dedupes(
     if let Some(message_id) = live.steers.first().cloned() {
         reads = reads.max(steer_found(live, &message_id, sealed).await?);
     }
-    let (fresh, bytes) = excludes_fresh(live, sealed).await?;
+    let (fresh, bytes) = excludes_fresh(live, sealed, spine).await?;
     reads = reads.max(fresh);
     stats.paged_round_trips = stats.paged_round_trips.max(reads);
     stats.paged_probe_bytes = stats.paged_probe_bytes.max(bytes);
-    reopen(live, sealed).await?;
-    Ok(bytes)
+    Ok((bytes, spine))
 }
 
 async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
@@ -509,13 +562,21 @@ async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
         } else {
             first = Some(at);
         }
-        let bytes = dedupes(rng, &mut live, sealed, stats).await?;
-        let (from, read) = *first_probe.get_or_insert((sealed, bytes));
-        if u128::from(bytes).pow(2) * u128::from(from)
-            > u128::from(read).pow(2) * u128::from(sealed)
+        let (bytes, spine) = dedupes(rng, &mut live, sealed, stats).await?;
+        let past = bytes.checked_sub(spine).ok_or_else(|| {
+            format!(
+                "sealed head: a cold probe for a new id reads {bytes} bytes after {sealed} sealed operations, less than its {spine} byte spine"
+            )
+        })?;
+        if past == 0 {
+            continue;
+        }
+        let (from, read) = *first_probe.get_or_insert((sealed, past));
+        if u128::from(past).pow(2) * u128::from(from)
+            > u128::from(read).pow(2) * u128::from(sealed) * u128::from(levels(sealed))
         {
             return Err(format!(
-                "sealed head: a cold probe for a new id reads {bytes} bytes after {sealed} sealed operations, more than the square root growth from {read} after {from}"
+                "sealed head: a cold probe for a new id reads {past} bytes past its spine after {sealed} sealed operations, more than the square root growth per level from {read} after {from}"
             ));
         }
     }
@@ -564,8 +625,8 @@ async fn converted(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String
     for message_id in live.steers.clone() {
         steer_found(&mut live, &message_id, sealed).await?;
     }
-    excludes_fresh(&mut live, sealed).await?;
-    reopen(&mut live, sealed).await?;
+    let spine = reopen(&mut live, sealed).await?;
+    excludes_fresh(&mut live, sealed, spine).await?;
     for number in sealed..CONTINUED {
         turn(rng, &mut live, number).await?;
     }
