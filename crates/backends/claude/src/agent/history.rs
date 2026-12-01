@@ -80,6 +80,7 @@ struct Stored {
     splices: Arc<[Splice]>,
     cleared: Option<MessageDigests>,
     paged: Option<Arc<str>>,
+    tool_uses: Arc<[String]>,
     loaded: Option<Arc<str>>,
 }
 
@@ -286,6 +287,14 @@ impl Entry {
             splices,
             cleared,
             paged,
+            tool_uses: typed
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect(),
             loaded: None,
         })
     }
@@ -765,6 +774,10 @@ impl HistoryMessage {
             .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(stored)))));
     }
 
+    pub(super) fn stored_tool_uses(&self) -> Option<Arc<[String]>> {
+        self.0.stored(|stored| Arc::clone(&stored.tool_uses))
+    }
+
     pub(super) fn is_stored(&self) -> bool {
         self.0.stored(|_| ()).is_some()
     }
@@ -832,6 +845,14 @@ impl HistoryMessage {
             Arc::new(Entry::new(&typed, Some(Arc::clone(&typed)), Some(record))),
             wire_id(),
         )
+    }
+
+    pub(super) fn restored(
+        record: EncodedPayload,
+    ) -> std::result::Result<Self, nanocode_durability::Error> {
+        let message = serde_json::from_str::<Message>(record.json()?)
+            .map_err(nanocode_durability::Error::InvalidPayload)?;
+        Ok(Self::recorded(message, record))
     }
 
     pub(super) fn recorded_view(
@@ -1285,6 +1306,9 @@ impl<'de> Deserialize<'de> for AdmittedIds {
 pub(super) fn tool_use_ids(message: &HistoryMessage) -> Vec<String> {
     if message.role() != Role::Assistant || !message.mentions("tool_use") {
         return Vec::new();
+    }
+    if let Some(ids) = message.stored_tool_uses() {
+        return ids.to_vec();
     }
     message
         .view()

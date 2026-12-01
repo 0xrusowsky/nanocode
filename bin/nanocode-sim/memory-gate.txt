@@ -10,7 +10,8 @@
 # model_out_refs, and gates the peak at BYTES. In log mode the outputs must be written by reference.
 # threads=on sends Claude's requests through message threads.
 # --scenario memory runs each report line with a budget, judged on its wire prefix and its references.
-# reopen_bytes=N gates the heap of each reopen (mode warm) at N and flat within 2x; row_bytes=N is the
+# reopen_bytes=N gates the heap of each reopen (warm, cold) at N and flat within 2x of the first, or
+# with flat=plateau within 1.25x of the earlier half's highest, for a budget whose records fill a share; row_bytes=N is the
 # host's row limit (default Cloudflare's 8388608), and every combo gates its largest durable write at it.
 # formats=released runs the case with the unreleased formats released, as the sim runs them.
 # rebuilt=on reruns the line from a copy of the simulator with another modified time: a run whose durable
@@ -29,8 +30,8 @@ claude/replay peak_bytes=6916505 margin_bytes=6518
 codex/paged peak_bytes=22536513 margin_bytes=6518
 codex/memo peak_bytes=22447768 margin_bytes=6518
 codex/reload peak_bytes=22447514 margin_bytes=6518
-codex/replay peak_bytes=22661256 margin_bytes=6518
-claude/paged budget=67108864 peak_bytes=16032007 margin_bytes=6518
+codex/replay peak_bytes=22667000 margin_bytes=6518
+claude/paged budget=67108864 peak_bytes=16102267 margin_bytes=6518
 claude/memo turns=192 rounds=2 profile=tools compact=32 peak_bytes=2598454 margin_bytes=6518
 gemini/paged=peak peak_bytes=18423075 margin_bytes=1048576
 claude/log=limits turns=12 rounds=2 profile=agent budget=67108864 formats=released rebuilt=on
@@ -50,3 +51,4 @@ claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=released
 claude/log=report profile=thinking turns=3 rounds=3 budget=1048576 formats=released
 claude/log=limits turns=32 rounds=8 profile=agent rule=index budget=8388608 formats=released reads_per_turn=64
 claude/log=limits profile=thinking turns=6 rounds=6 rule=index budget=16777216 reads_per_turn=686
+claude/cold=limits turns=10 rounds=2 profile=thinking budget=16777216 formats=released reopen_bytes=33554432 flat=plateau

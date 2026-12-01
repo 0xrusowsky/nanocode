@@ -541,6 +541,54 @@ pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
                 .any(|tool| matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == *name))
         })
 }
+
+struct RestoreBatch {
+    count: usize,
+    largest: u64,
+}
+
+impl RestoreBatch {
+    fn read(&mut self, records: &[EncodedPayload], share: u64) {
+        assert!(!records.is_empty(), "a restore batch reads a record");
+        assert!(
+            records.len() <= self.count,
+            "a restore batch reads at most its count"
+        );
+        let largest = records
+            .iter()
+            .filter_map(|record| record.json().ok())
+            .map(|json| json.len() as u64)
+            .max()
+            .unwrap_or(0);
+        self.largest = self.largest.max(largest).max(1);
+        let fits = usize::try_from(share / self.largest).unwrap_or(usize::MAX);
+        self.count = (self.count * RESTORE_BATCH_GROWTH).min(fits).max(1);
+    }
+}
+
+struct Indexed {
+    messages: Vec<HistoryMessage>,
+    tool_uses: Vec<String>,
+    texts: Vec<String>,
+}
+
+impl Indexed {
+    fn scan(&mut self, session_id: &str, message: &HistoryMessage) {
+        self.texts
+            .extend(background_texts(session_id, std::slice::from_ref(message)));
+        self.tool_uses.extend(
+            message
+                .view()
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                }),
+        );
+    }
+}
+
 impl State {
     pub(super) async fn load_stored(
         &self,
@@ -629,19 +677,125 @@ impl State {
                 "the policy holds no stored Claude conversation to restore".into(),
             )
         })?;
-        let pages = continuation.pages.ok_or_else(|| {
+        let mut pages = continuation.pages.ok_or_else(|| {
             NanocodeError::InvalidCheckpoint("a stored Claude conversation has no pages".into())
         })?;
+        let admits = pages.admits.take();
+        let referenced =
+            admits.is_some() || pages.messages.iter().any(|message| message.json().is_err());
+        let payloads = match referenced {
+            true => std::mem::take(&mut pages.messages),
+            false => Vec::new(),
+        };
         let mut restored = Snapshot::decode_paged(continuation.head, pages)?.conversation;
+        let texts = match referenced {
+            true => {
+                let indexed = self.indexed_messages(policy, payloads).await?;
+                restored.messages = indexed.messages;
+                if let Some(unadmitted) = admits {
+                    restored.admitted_tool_ids.extend(
+                        indexed
+                            .tool_uses
+                            .into_iter()
+                            .filter(|id| !unadmitted.contains(id)),
+                    );
+                }
+                Some(indexed.texts)
+            }
+            false => None,
+        };
         if deferred.strip {
             strip_tool_changes(&mut restored.messages);
         }
-        let stopped = stopped_background_notices(
-            &self.session_id,
-            &restored.messages,
-            &self.developer_notices.get(),
-        );
+        let queued = self.developer_notices.get();
+        let stopped = match texts {
+            Some(texts) => stopped_in_texts(&self.session_id, &texts, &queued),
+            None => stopped_background_notices(&self.session_id, &restored.messages, &queued),
+        };
         Ok((restored, stopped))
+    }
+
+    async fn indexed_messages(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        payloads: Vec<EncodedPayload>,
+    ) -> Result<Indexed> {
+        let budget = self.memory_budget.as_ref().ok_or_else(|| {
+            recovery_error("stored Claude messages restore as an index only under a bounded budget")
+        })?;
+        let bytes_max = budget
+            .bytes_max()
+            .expect("a restore indexes under a bounded budget");
+        let wanted = payloads.len();
+        let mut indexed = Indexed {
+            messages: Vec::with_capacity(wanted),
+            tool_uses: Vec::new(),
+            texts: Vec::new(),
+        };
+        let share = bytes_max / BODY_READS_IN_BUDGET / read_bytes_per_value_byte().max(1);
+        let mut batch = RestoreBatch {
+            count: 1,
+            largest: 0,
+        };
+        let mut resident = 0;
+        let mut payloads = payloads.into_iter().peekable();
+        while let Some(payload) = payloads.next() {
+            if payload.json().is_ok() {
+                let message = decode_stored(vec![payload])?
+                    .pop()
+                    .expect("a decoded record is one message");
+                indexed.scan(&self.session_id, &message);
+                indexed.messages.push(message);
+                continue;
+            }
+            let mut keys = vec![payload];
+            while keys.len() < batch.count
+                && payloads.peek().is_some_and(|next| next.json().is_err())
+            {
+                keys.extend(payloads.next());
+            }
+            let wanted = keys.len();
+            let records = policy.load_records(keys).await?;
+            if records.len() != wanted {
+                return Err(recovery_error(format!(
+                    "loading {wanted} stored Claude messages returned {}",
+                    records.len()
+                )));
+            }
+            let bytes = records
+                .iter()
+                .map(|record| record.json().map(|json| json.len() as u64))
+                .sum::<std::result::Result<u64, _>>()
+                .map_err(provider_error)?;
+            batch.read(&records, share);
+            crate::sim::loaded(0, bytes);
+            let hold = budget
+                .reserve(read_cost(bytes, bytes_max))
+                .await
+                .map_err(provider_error)?;
+            for record in records {
+                let length = record.json().map_err(provider_error)?.len() as u64;
+                let message = HistoryMessage::restored(record).map_err(provider_error)?;
+                indexed.scan(&self.session_id, &message);
+                match resident + length <= share {
+                    true => resident += length,
+                    false => message.index_only(),
+                }
+                message.committed();
+                indexed.messages.push(message);
+            }
+            assert!(
+                resident <= share,
+                "restored owners stay within one read share"
+            );
+            drop(hold);
+        }
+        assert_eq!(
+            indexed.messages.len(),
+            wanted,
+            "a restore keeps one entry per stored message"
+        );
+        Ok(indexed)
     }
 
     pub(super) fn code_only_tools(&self) -> Vec<ClaudeToolSpec> {
@@ -2213,6 +2367,7 @@ struct TemplatePrompt<'a> {
 const BODY_READS_IN_BUDGET: u64 = 4;
 const RECORDS_KEPT_IN_BUDGET: u64 = 4;
 const RECORDS_STATE: &str = "";
+const RESTORE_BATCH_GROWTH: usize = 2;
 const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
 const RECORD_READ_IN_BUDGET: u64 = 2;
 

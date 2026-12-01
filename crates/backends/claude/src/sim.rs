@@ -43,6 +43,7 @@ pub enum Mutation {
     DeferredJournalOnStore,
     ReceiptsBelowWindow,
     CompactionForgetsLasting,
+    RestoredOwnersHeld,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

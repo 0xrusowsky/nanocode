@@ -2819,6 +2819,10 @@ fn stopped_background_notices(
     messages: &[HistoryMessage],
     queued: &[(String, String)],
 ) -> Vec<(String, String)> {
+    stopped_in_texts(session_id, &background_texts(session_id, messages), queued)
+}
+
+fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String> {
     let local = format!("{session_id}-bash-");
     // Every ID this looks for, and every marker that settles one, holds
     // `local`. When `local` is only characters JSON never escapes, a block's
@@ -2841,8 +2845,21 @@ fn stopped_background_notices(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    assert!(
+        !plain || texts.iter().all(|text| text.contains(&local)),
+        "a plain session's background texts hold its command prefix"
+    );
+    texts
+}
+
+fn stopped_in_texts(
+    session_id: &str,
+    texts: &[String],
+    queued: &[(String, String)],
+) -> Vec<(String, String)> {
+    let local = format!("{session_id}-bash-");
     let mut started = Vec::new();
-    for text in &texts {
+    for text in texts {
         for marker in BACKGROUND_STARTED {
             for (at, _) in text.match_indices(marker) {
                 let rest = &text[at + marker.len()..];
@@ -3061,6 +3078,7 @@ pub(crate) struct ContinuationPages {
     pub(crate) code_call_pages: Option<CodeCallPages>,
     pub(crate) compacted: Option<Vec<nanocode_durability::EncodedPayload>>,
     pub(crate) compacted_pages: Option<nanocode_durability::Sequence>,
+    pub(crate) admits: Option<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]

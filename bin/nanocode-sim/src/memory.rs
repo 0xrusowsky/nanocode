@@ -51,6 +51,8 @@ pub const TRANSIENT_PER_LARGEST_MESSAGE: usize = 4;
 pub const TRANSIENT_PER_REQUEST_BODY: usize = 1;
 pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
+const PLATEAU_GROWTH_NUMERATOR: usize = 5;
+const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
 const HOST_LIMITS: [&str; 8] = [
     "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS",
 ];
@@ -157,6 +159,7 @@ pub enum Reopen {
     Loaded,
     Replay,
     Marks,
+    Every,
 }
 
 pub struct Mode {
@@ -250,6 +253,13 @@ pub const MODES: &[Mode] = &[
         log: true,
         reopen: Reopen::Marks,
     },
+    Mode {
+        name: "cold",
+        durable: true,
+        memo: false,
+        log: true,
+        reopen: Reopen::Every,
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -290,6 +300,7 @@ struct Case {
     compact: Option<u64>,
     budget: Option<u64>,
     reopen: Option<usize>,
+    plateau: bool,
     row_bytes: Option<u64>,
     reads_per_turn: Option<u64>,
     released: bool,
@@ -335,6 +346,7 @@ impl Gated {
                 ("layout", "written_ahead") => case.ahead = true,
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
+                ("flat", "plateau") => case.plateau = true,
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
                 ("reads_per_turn", reads) => case.reads_per_turn = Some(reads.parse().ok()?),
                 ("threads", "on") => case.threads = true,
@@ -407,6 +419,7 @@ struct Options {
     compact: Option<u64>,
     budget: Option<u64>,
     reopen: Option<usize>,
+    plateau: bool,
     row_bytes: u64,
     reads_per_turn: Option<u64>,
     released: bool,
@@ -444,6 +457,7 @@ impl Options {
             ahead: false,
             budget: None,
             reopen: None,
+            plateau: false,
             row_bytes: CLOUDFLARE_VALUE_BYTES,
             reads_per_turn: None,
             seed: 1,
@@ -547,6 +561,7 @@ impl Options {
         options.ahead |= case.ahead;
         options.budget = case.budget.or(options.budget);
         options.reopen = case.reopen.or(options.reopen);
+        options.plateau |= case.plateau;
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
         options.reads_per_turn = case.reads_per_turn.or(options.reads_per_turn);
         options.threads |= case.threads;
@@ -719,10 +734,11 @@ pub enum MemoryMutation {
     RecordsUnkept,
     BatchReadsDropped,
     MergedResident,
+    RestoredOwnersHeld,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -747,6 +763,7 @@ impl MemoryMutation {
         Self::RecordsUnkept,
         Self::BatchReadsDropped,
         Self::MergedResident,
+        Self::RestoredOwnersHeld,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -781,6 +798,7 @@ impl MemoryMutation {
             Self::RecordsUnkept => "records_unkept",
             Self::BatchReadsDropped => "batch_reads_dropped",
             Self::MergedResident => "merged_resident",
+            Self::RestoredOwnersHeld => "restored_owners_held",
         }
     }
 
@@ -796,8 +814,9 @@ impl MemoryMutation {
             Self::ModelOutInline => referring,
             Self::BudgetOverrun => entry.case.budget.is_some() && entry.gated(),
             Self::FactsResident | Self::FirstTurnRehydrates => {
-                entry.case.reopen.is_some() && entry.gated()
+                entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
+            Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
             Self::RowsUnsplit => entry.case.row_bytes.is_some(),
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
@@ -860,7 +879,9 @@ impl MemoryMutation {
             Self::RecordReadUncapped => &["ERROR"],
             Self::BudgetOverrun => &["BUDGET"],
             Self::RowsUnsplit => &["WRITE"],
-            Self::FactsResident | Self::FirstTurnRehydrates => &["REOPEN", "FLAT", "BUDGET"],
+            Self::FactsResident | Self::FirstTurnRehydrates | Self::RestoredOwnersHeld => {
+                &["REOPEN", "FLAT", "BUDGET"]
+            }
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
@@ -900,6 +921,7 @@ impl MemoryMutation {
             Self::EventPayloadCopied => ClaudeMutation::EventPayloadCopied,
             Self::ToolInputKept => ClaudeMutation::ToolInputKept,
             Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
+            Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
@@ -929,7 +951,8 @@ impl MemoryMutation {
             | Self::EventPayloadCopied
             | Self::ToolInputKept
             | Self::RecordsUnkept
-            | Self::MergedResident => TurnLogMutation::None,
+            | Self::MergedResident
+            | Self::RestoredOwnersHeld => TurnLogMutation::None,
         }
     }
 
@@ -1133,6 +1156,7 @@ struct Report {
     write_limit: u64,
     reopens: Vec<(u64, usize)>,
     reopen_limit: Option<usize>,
+    plateau: bool,
     body: usize,
     requests: u64,
     unstable: u64,
@@ -1211,6 +1235,24 @@ impl Report {
             .any(|breach| gate_transient || *breach != "TRANSIENT")
     }
 
+    /// Whether the reopen heap grows with the session. A line gated on its first reopen breaches
+    /// past twice that heap. A flat=plateau line, whose budget lets a reopen keep records up to a
+    /// share of it, breaches when its later half of reopens peaks more than a quarter above its
+    /// earlier half: the heap may climb toward the budget, but must level off.
+    fn grew(&self) -> bool {
+        let heaps = self.reopens.iter().map(|(_, heap)| *heap).collect::<Vec<_>>();
+        if self.plateau {
+            let (early, late) = heaps.split_at(heaps.len() / 2);
+            let (Some(early), Some(late)) = (early.iter().max(), late.iter().max()) else {
+                return false;
+            };
+            return late * PLATEAU_GROWTH_DENOMINATOR > early * PLATEAU_GROWTH_NUMERATOR;
+        }
+        heaps
+            .first()
+            .is_some_and(|first| heaps.iter().any(|heap| *heap > REOPEN_GROWTH_MAX * first))
+    }
+
     fn breaches(&self) -> Vec<&'static str> {
         let mut breaches = Vec::new();
         if self.retained_over {
@@ -1239,12 +1281,7 @@ impl Report {
         {
             breaches.push("REOPEN");
         }
-        if let Some((_, first)) = self.reopens.first()
-            && self
-                .reopens
-                .iter()
-                .any(|(_, heap)| *heap > REOPEN_GROWTH_MAX * first)
-        {
+        if self.grew() {
             breaches.push("FLAT");
         }
         if self.rebuilt_differs {
@@ -1520,12 +1557,13 @@ async fn run(
             .budget
             .map(|bytes| usize::try_from(bytes).expect("a budget fits")),
         reopen_limit: options.reopen,
+        plateau: options.plateau,
         write_limit: options.row_bytes,
         reads_limit: options.reads_per_turn,
         ..Report::default()
     };
     let marks = marks(mode, options.turns);
-    let total = options.turns + u64::from(mode.reopen == Reopen::Marks);
+    let total = options.turns + u64::from(matches!(mode.reopen, Reopen::Marks | Reopen::Every));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
     for turn in 0..total {
         let start = Heap::reset_peak();
@@ -1574,6 +1612,9 @@ async fn run(
 }
 
 fn marks(mode: &Mode, turns: u64) -> Vec<u64> {
+    if mode.reopen == Reopen::Every {
+        return (1..=turns).collect();
+    }
     if mode.reopen != Reopen::Marks {
         return Vec::new();
     }

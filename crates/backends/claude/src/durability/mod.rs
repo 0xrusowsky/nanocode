@@ -179,6 +179,7 @@ impl DurableAgentExt for ClaudeBuilder {
                     stored,
                     &mut read,
                     format::Lazy::Compacted,
+                    format::Messages::Loaded,
                 )
                 .await
                 .map_err(agent_error)?;
@@ -219,6 +220,7 @@ impl DurableAgentExt for ClaudeBuilder {
                             decoded,
                             &mut read,
                             format::Lazy::Compacted,
+                            format::Messages::Loaded,
                         )
                         .instrument(span)
                         .await
@@ -1784,9 +1786,22 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             } else {
                 format::Lazy::Compacted
             };
-            let hydrated =
-                format::hydrate_paged(PayloadReader::from(&self.owner), stored, &mut read, lazy)
-                    .await;
+            let form = if self.session.memory_budget().is_bounded()
+                && lazy != format::Lazy::Whole
+                && !crate::sim::mutated(crate::sim::Mutation::RestoredOwnersHeld)
+            {
+                format::Messages::Referenced
+            } else {
+                format::Messages::Loaded
+            };
+            let hydrated = format::hydrate_paged(
+                PayloadReader::from(&self.owner),
+                stored,
+                &mut read,
+                lazy,
+                form,
+            )
+            .await;
             let keys = read.len().saturating_sub(known) as u64;
             self.stored.put(read);
             let (head, pages) = hydrated.map_err(agent_error)?;
