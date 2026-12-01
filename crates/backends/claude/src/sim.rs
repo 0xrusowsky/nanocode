@@ -24,6 +24,7 @@ pub enum Mutation {
     IdentifiedRefused,
     FormatUnreleasedDefault,
     RecordReadUnreserved,
+    ResponseTypedKept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -831,6 +831,44 @@ impl HistoryMessage {
             wire_id(),
         )
     }
+
+    pub(super) fn recorded_view(
+        mut message: Message,
+        record: EncodedPayload,
+    ) -> (Self, MessageView<'static>) {
+        if crate::sim::mutated(crate::sim::Mutation::ResponseTypedKept) {
+            let recorded = Self::recorded(message, record);
+            let view = recorded.view();
+            return (recorded, view);
+        }
+        assert!(
+            record.json().is_ok(),
+            "a recorded message keeps its owner bytes"
+        );
+        let entry = Entry::new(&message, None, Some(record));
+        for block in &mut message.content {
+            match block {
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                    ..
+                } => {
+                    drop(std::mem::take(thinking));
+                    drop(std::mem::take(signature));
+                }
+                ContentBlock::RedactedThinking { data, .. } => drop(std::mem::take(data)),
+                _ => {}
+            }
+        }
+        assert!(
+            entry.typed.load().is_none(),
+            "a recorded response keeps only its owner bytes"
+        );
+        (
+            Self(Arc::new(entry), wire_id()),
+            MessageView::Shared(Arc::new(message)),
+        )
+    }
 }
 
 impl From<Message> for HistoryMessage {

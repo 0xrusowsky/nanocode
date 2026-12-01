@@ -663,10 +663,11 @@ pub enum MemoryMutation {
     PlainsUnshared,
     RecordReadUnreserved,
     BuildFromExecutable,
+    ResponseTypedKept,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -681,6 +682,7 @@ impl MemoryMutation {
         Self::PlainsUnshared,
         Self::RecordReadUnreserved,
         Self::BuildFromExecutable,
+        Self::ResponseTypedKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -705,6 +707,7 @@ impl MemoryMutation {
             Self::PlainsUnshared => "plains_unshared",
             Self::RecordReadUnreserved => "record_read_unreserved",
             Self::BuildFromExecutable => "build_from_executable",
+            Self::ResponseTypedKept => "response_typed_kept",
         }
     }
 
@@ -728,7 +731,10 @@ impl MemoryMutation {
             }
             Self::ContentsCopied => peaked && entry.combo.starts_with("gemini/"),
             Self::ThreadReadsHistory => entry.case.threads,
-            Self::ReadRowsHeld | Self::PlainsUnshared | Self::RecordReadUnreserved => {
+            Self::ReadRowsHeld
+            | Self::PlainsUnshared
+            | Self::RecordReadUnreserved
+            | Self::ResponseTypedKept => {
                 referring && entry.peak.is_some() && entry.case.reopen.is_none()
             }
             Self::BuildFromExecutable => entry.case.rebuilt && entry.gated(),
@@ -752,7 +758,8 @@ impl MemoryMutation {
             Self::BufferRequestBody
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
-            | Self::RecordReadUnreserved => &["PEAK"],
+            | Self::RecordReadUnreserved
+            | Self::ResponseTypedKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
         }
     }
@@ -771,6 +778,7 @@ impl MemoryMutation {
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
             Self::ThreadReadsHistory => ClaudeMutation::ThreadReadsHistory,
             Self::RecordReadUnreserved => ClaudeMutation::RecordReadUnreserved,
+            Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
             Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
     }
@@ -790,7 +798,8 @@ impl MemoryMutation {
             | Self::ContentsCopied
             | Self::ThreadReadsHistory
             | Self::RecordReadUnreserved
-            | Self::BuildFromExecutable => TurnLogMutation::None,
+            | Self::BuildFromExecutable
+            | Self::ResponseTypedKept => TurnLogMutation::None,
         }
     }
 

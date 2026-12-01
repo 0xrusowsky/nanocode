@@ -672,11 +672,14 @@ pub(super) fn run_rounds<'a>(
                 content: std::mem::take(&mut response.content),
                 output_config: None,
             };
-            let assistant = match record {
-                Some(record) => HistoryMessage::recorded(assistant, record),
-                None => HistoryMessage::from(assistant),
+            let (assistant, assistant_view) = match record {
+                Some(record) => HistoryMessage::recorded_view(assistant, record),
+                None => {
+                    let assistant = HistoryMessage::from(assistant);
+                    let view = assistant.view();
+                    (assistant, view)
+                }
             };
-            let assistant_view = assistant.view();
             state.publish_side_view(Some(pending.iter().chain([&assistant]).cloned().collect()));
             if cursor.model_step_offset == 0 {
                 cursor.model_step_offset = 1;
@@ -748,7 +751,8 @@ pub(super) fn run_rounds<'a>(
                 if let Some(refreshed) = state.spent_aside() {
                     add_usage(usage, &refreshed);
                 }
-                let kept = assistant_view
+                let kept = assistant
+                    .view()
                     .content
                     .iter()
                     .filter(|block| {
@@ -980,7 +984,7 @@ pub(super) fn run_rounds<'a>(
                         const EVIDENCE_LIMIT: usize = 64 * 1024;
                         const TRUNCATED: &str =
                             "\n[provider content truncated; omitted effects remain unknown]";
-                        let mut evidence = serde_json::to_string(&assistant_view.content)
+                        let mut evidence = serde_json::to_string(&assistant.view().content)
                             .expect("content blocks serialize");
                         if evidence.len() > EVIDENCE_LIMIT {
                             evidence.truncate(
