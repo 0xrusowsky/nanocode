@@ -111,7 +111,11 @@ pub(super) fn request_response<'a>(
         let (cleared, floors) = state
             .wire_cleared(messages, &suffix, request.effort_updates)
             .await?;
-        let render = state.render(&client);
+        let render = state.render(
+            context
+                .wire_profile
+                .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
+        );
         let (mut sent, mut wire) = render.wire(&mut request, cleared, floors, true)?;
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
@@ -860,11 +864,11 @@ pub(super) struct Render<'a> {
 }
 
 impl State {
-    pub(super) fn render<'a>(&'a self, client: &'a crate::ClaudeClient) -> Render<'a> {
+    pub(super) fn render<'a>(&'a self, profile: crate::WireProfile<'a>) -> Render<'a> {
         Render {
             images: request_images(&self.model, self.context_window_tokens),
             cache: &self.wire_cache,
-            profile: client.wire_profile(),
+            profile,
         }
     }
 }

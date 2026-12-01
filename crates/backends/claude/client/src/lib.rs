@@ -2124,6 +2124,19 @@ pub struct FrozenWireProfile {
     cache_tail: bool,
 }
 
+impl FrozenWireProfile {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn view(&self) -> WireProfile<'_> {
+        WireProfile {
+            subscription: self.enabled,
+            identity: &self.identity,
+            session: &self.session,
+            cache_tail: self.cache_tail,
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct WireProfile<'a> {
