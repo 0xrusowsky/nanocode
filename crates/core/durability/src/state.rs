@@ -1533,6 +1533,51 @@ pub enum FirstReceipt {
     Page(EncodedPayload),
 }
 
+#[derive(Debug)]
+pub struct SteerScan {
+    index: SealedIndex,
+    operations: u64,
+    pending: Vec<EncodedPayload>,
+    through: u64,
+}
+
+impl SteerScan {
+    #[must_use]
+    pub fn next_pages(&mut self) -> Vec<EncodedPayload> {
+        let start = self.pending.len().saturating_sub(RECEIPT_PAGE);
+        let pages = self.pending.split_off(start);
+        assert!(
+            pages.len() <= RECEIPT_PAGE,
+            "a steer scan reads at most one receipt page of pages at once"
+        );
+        pages
+    }
+
+    pub fn absorb(&mut self, pages: &[EncodedPayload]) -> Result<()> {
+        assert!(
+            pages.len() <= RECEIPT_PAGE,
+            "a steer scan absorbs the pages it asked for"
+        );
+        for page in pages {
+            let (operations, children) = JournalState::receipt_page(page)?;
+            self.pending.extend(children.into_iter().rev());
+            for (operation_id, operation) in &operations {
+                validate_operation(operation_id, operation, self.through)?;
+                if !operation.status.is_terminal() {
+                    return Err(Error::InvalidState(format!(
+                        "sealed receipt page {} holds unfinished operation `{operation_id}`",
+                        page.key()
+                    )));
+                }
+                self.index
+                    .insert_operation(operation_id, operation, self.operations);
+                self.operations += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct JournalState {
     revision: u64,
@@ -2610,6 +2655,53 @@ impl JournalState {
             }
         }
         Ok(children)
+    }
+
+    #[must_use]
+    pub fn steer_scan(&self) -> Option<SteerScan> {
+        if self.unloaded == 0
+            || self.steers_indexed
+            || self.unindexed
+            || !matches!(self.layout, Layout::Levels { .. })
+        {
+            return None;
+        }
+        let mut pending = self.receipt_pages_oldest_first();
+        pending.reverse();
+        assert!(
+            !pending.is_empty(),
+            "unloaded sealed receipts have pages to scan"
+        );
+        Some(SteerScan {
+            index: SealedIndex::default(),
+            operations: 0,
+            pending,
+            through: self.sealed.through,
+        })
+    }
+
+    pub fn index_steers(&mut self, scan: SteerScan) -> Result<()> {
+        assert!(
+            scan.pending.is_empty(),
+            "a steer scan indexes once it has read every page"
+        );
+        assert!(
+            !self.steers_indexed,
+            "a steer scan runs only while steers are unindexed"
+        );
+        if scan.operations != self.sealed.count {
+            return Err(Error::InvalidState(format!(
+                "sealed receipt pages hold {} operations, not the {} their head records",
+                scan.operations, self.sealed.count
+            )));
+        }
+        self.sealed.index = Some(scan.index);
+        self.steers_indexed = true;
+        assert!(
+            self.receipts_indexed(),
+            "an indexed steer scan leaves the receipts indexed"
+        );
+        Ok(())
     }
 
     pub fn seal_receipts(&mut self) -> Result<()> {

@@ -863,6 +863,24 @@ impl Driver {
             return;
         }
         if self.needs_receipts(&command)
+            && matches!(
+                command,
+                Command::IdentifiedSteerAccepted { .. } | Command::SteerReceipt { .. }
+            )
+            && let Err(error) = self
+                .state
+                .index_steers(
+                    &mut *self.store,
+                    &self.state_id,
+                    &mut self.committed_records,
+                )
+                .await
+        {
+            self.poisoned = true;
+            command.reject(error);
+            return;
+        }
+        if self.needs_receipts(&command)
             && let Err(error) = self
                 .state
                 .hydrate(

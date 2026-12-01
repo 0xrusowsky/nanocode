@@ -1224,14 +1224,34 @@ struct Chains {
     plains: Plains,
     reads: Reads,
     streamed: bool,
+    touched: BTreeSet<u64>,
+    touched_before: BTreeSet<u64>,
 }
 
 impl Chains {
+    fn ended(&mut self) {
+        let touched = std::mem::take(&mut self.touched);
+        let before = std::mem::replace(&mut self.touched_before, touched);
+        self.held.retain(|keyframe, _| {
+            self.touched_before.contains(keyframe) || before.contains(keyframe)
+        });
+        assert!(
+            self.held.len() <= self.touched_before.len() + before.len(),
+            "a bounded job keeps only the chains its job or the one before used"
+        );
+        assert!(
+            self.touched.is_empty(),
+            "a job's used chains are counted once"
+        );
+    }
+
     fn clear(&mut self, reading: bool) {
         self.streamed = false;
         let per_job = crate::sim::mutated(crate::sim::Mutation::ReadsPerJob);
         if !reading || per_job {
             self.held.clear();
+            self.touched.clear();
+            self.touched_before.clear();
             self.plains.clear();
         }
         if per_job {
@@ -1241,6 +1261,7 @@ impl Chains {
 
     fn release(&mut self) {
         self.held.clear();
+        self.touched.clear();
         self.reads = Reads::default();
         self.plains.clear();
     }
@@ -1267,6 +1288,7 @@ impl Chains {
             return;
         }
         self.held.clear();
+        self.touched.clear();
         self.plains.clear();
         if self.plains.budget.is_bounded()
             && !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld)
@@ -1903,6 +1925,7 @@ async fn section_records(
         && history.keyframe() == Some(keyframe)
     {
         chains.held.insert(keyframe, (end, history));
+        chains.touched.insert(keyframe);
     }
     Ok(records)
 }
@@ -4420,6 +4443,10 @@ impl TurnLog {
                     Some(work.catch_unwind().instrument(span.clone()).await)
                 };
                 writing.grouped = false;
+                if writing.writer.chains.plains.budget.is_bounded() {
+                    writing.writer.chains.ended();
+                    writing.writer.fold.evict();
+                }
                 let deferred = std::mem::take(&mut writing.deferred);
                 job_ran(&span, taken);
                 if let Some(answer) = answer {

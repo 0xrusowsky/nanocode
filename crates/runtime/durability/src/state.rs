@@ -211,6 +211,36 @@ impl DurableState {
         Ok(sealed)
     }
 
+    pub(crate) async fn index_steers(
+        &mut self,
+        store: &mut dyn StateStore,
+        state_id: &str,
+        read: &mut HashSet<String>,
+    ) -> Result<()> {
+        let Some(mut scan) = self.journal.steer_scan() else {
+            return Ok(());
+        };
+        loop {
+            let pages = scan.next_pages();
+            if pages.is_empty() {
+                break;
+            }
+            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            assert_eq!(
+                loaded.len(),
+                pages.len(),
+                "a steer scan loads every page it reads"
+            );
+            scan.absorb(&loaded)?;
+        }
+        self.journal.index_steers(scan)?;
+        assert!(
+            self.journal.receipts_indexed(),
+            "a steer scan leaves the receipts indexed"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn hydrate(
         &mut self,
         store: &mut dyn StateStore,

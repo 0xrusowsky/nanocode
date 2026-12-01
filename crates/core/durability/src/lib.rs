@@ -31,7 +31,8 @@ pub use sql::{
 pub use staged::{StagedStore, StagedWrites};
 pub use state::{
     DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState, OperationState,
-    OperationStatus, Operations, RetainedCheckpoint, SteerState, StepState, StepStatus, Transition,
+    OperationStatus, Operations, RetainedCheckpoint, SteerScan, SteerState, StepState, StepStatus,
+    Transition,
 };
 pub use store::{
     BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation, Committed, EventCursor, EventHit, EventHits, EventOrder,
