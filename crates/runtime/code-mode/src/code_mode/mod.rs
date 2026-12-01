@@ -1109,7 +1109,7 @@ impl CodeModeRuntime {
                 record
             });
             if let Some(record) = &record {
-                record.persist(Vec::new()).await;
+                record.queue_persist();
             }
             if !self.cells.read(|registry| registry.admits(admission_epoch)) {
                 if let Some(record) = &record {
