@@ -1,4 +1,4 @@
-use crate::rng::fnv;
+use nanocode_digest::xxh64;
 
 use super::Invariant;
 
@@ -375,7 +375,7 @@ fn entry(entry: &Entry) -> (u8, Vec<u8>) {
 }
 
 pub fn check(key: u64, bytes: &[u8]) -> u64 {
-    fnv(key, bytes)
+    xxh64(bytes, key)
 }
 
 pub fn encode(gate: &Gate, key: u64) -> Vec<u8> {
