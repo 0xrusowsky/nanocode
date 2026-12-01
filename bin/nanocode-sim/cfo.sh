@@ -571,6 +571,8 @@ default_table='
 1 canary_memory_plains_unshared canary:2:2 --scenario memory --mutation plains_unshared
 1 canary_memory_record_read_unreserved canary:2:2 --scenario memory --mutation record_read_unreserved
 1 canary_memory_build_from_executable canary:1:1 --scenario memory --mutation build_from_executable
+1 canary_memory_facts_resident canary:8:8 --scenario memory --mutation facts_resident
+1 canary_memory_first_turn_rehydrates canary:2:2 --scenario memory --mutation first_turn_rehydrates
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged

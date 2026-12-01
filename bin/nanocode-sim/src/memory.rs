@@ -735,6 +735,10 @@ impl MemoryMutation {
         }
     }
 
+    const fn longest(self) -> bool {
+        matches!(self, Self::FactsResident | Self::FirstTurnRehydrates)
+    }
+
     const fn watched(self) -> &'static [&'static str] {
         match self {
             Self::None
@@ -824,10 +828,18 @@ fn gated_combo(gated: &Gated) -> Option<(&'static Backend, &'static Mode)> {
 }
 
 fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Option<String> {
-    let gated: Vec<Gated> = Gated::file()
+    let mut gated: Vec<Gated> = Gated::file()
         .into_iter()
         .filter(|entry| mutation.judges(entry))
         .collect();
+    if mutation.longest() {
+        let turns_max = gated.iter().map(|entry| entry.case.turns).max().flatten();
+        gated.retain(|entry| entry.case.turns == turns_max);
+        assert!(
+            gated.iter().all(|entry| entry.case.turns == turns_max),
+            "a reopen canary runs only on the longest gated warm line"
+        );
+    }
     if gated.is_empty() {
         return Some(format!(
             "memory-gate.txt lists no combo that mutation {} judges",
