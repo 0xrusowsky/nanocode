@@ -42,6 +42,8 @@ const HEAD_KEY: Key = Key {
     b: 0,
 };
 const WORD: usize = 8;
+const HEAD_WORDS: usize = 3;
+const HEAD_ROW: usize = HEAD_WORDS * WORD;
 
 const MAXALIGN: u64 = 8;
 const XLOG_RECORD: u64 = 24;
@@ -332,6 +334,13 @@ impl Store for PgStore {
         if self.toasted {
             self.ops.cover("pg_toasted");
         }
+        let row = self.disk.get(&HEAD_KEY).map_or(0, <[u8]>::len);
+        self.ops.judge(
+            Invariant::D8,
+            (row > HEAD_ROW).then(|| {
+                format!("the head row holds {row} bytes after gate {seq}, over the {HEAD_ROW} bytes of its epoch, last and root")
+            }),
+        );
         appended
     }
 

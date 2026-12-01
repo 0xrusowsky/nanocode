@@ -313,6 +313,13 @@ impl Ops {
         }
     }
 
+    pub fn judge(&mut self, invariant: Invariant, wrong: Option<String>) {
+        self.audit.checked.push(invariant);
+        if let Some(message) = wrong {
+            self.audit.wrong.push((invariant, message));
+        }
+    }
+
     pub fn claimed(&mut self, head: Head) {
         self.unresolved = None;
         self.audit.claims.push(head);
