@@ -45,6 +45,10 @@ pub(crate) fn counted(
 }
 
 impl Bounded {
+    fn one_call(&self) -> bool {
+        !self.host.splits_reads() || crate::sim::mutated(crate::sim::Mutation::SplitReadsBoundWhole)
+    }
+
     async fn timed<T>(
         &self,
         call: &'static str,
@@ -98,6 +102,10 @@ impl LogHost for Bounded {
         self.host.read_capacity()
     }
 
+    fn splits_reads(&self) -> bool {
+        self.host.splits_reads()
+    }
+
     fn row_bytes_max(&self) -> Option<u64> {
         self.host.row_bytes_max()
     }
@@ -115,6 +123,9 @@ impl LogHost for Bounded {
         &'a self,
         scans: &'a [(&'a str, u64)],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
+        if !self.one_call() {
+            return Box::pin(crate::host::scanned_each(self, scans));
+        }
         let scope = scans.first().map_or("", |(scope, _)| *scope);
         Box::pin(self.timed("scans", scope, self.host.scans(scans)))
     }
@@ -124,6 +135,9 @@ impl LogHost for Bounded {
         scope: &'a str,
         ranges: &'a [std::ops::Range<u64>],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
+        if !self.one_call() {
+            return Box::pin(crate::host::ranged_each(self, scope, ranges));
+        }
         Box::pin(self.timed("scan_ranges", scope, self.host.scan_ranges(scope, ranges)))
     }
 

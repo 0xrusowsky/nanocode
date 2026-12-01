@@ -55,6 +55,10 @@ pub trait LogHost: Send + Sync {
         1
     }
 
+    fn splits_reads(&self) -> bool {
+        false
+    }
+
     fn row_bytes_max(&self) -> Option<u64> {
         None
     }
@@ -72,13 +76,7 @@ pub trait LogHost: Send + Sync {
         &'a self,
         scans: &'a [(&'a str, u64)],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
-        Box::pin(async move {
-            let mut rows = Vec::with_capacity(scans.len());
-            for (scope, from) in scans {
-                rows.push(self.scan(scope, *from, SCAN_END).await?);
-            }
-            Ok(rows)
-        })
+        Box::pin(scanned_each(self, scans))
     }
 
     fn scan_ranges<'a>(
@@ -86,13 +84,7 @@ pub trait LogHost: Send + Sync {
         scope: &'a str,
         ranges: &'a [Range<u64>],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
-        Box::pin(async move {
-            let mut rows = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                rows.push(self.scan(scope, range.start, range.end).await?);
-            }
-            Ok(rows)
-        })
+        Box::pin(ranged_each(self, scope, ranges))
     }
 
     fn load<'a>(
@@ -148,6 +140,31 @@ pub trait LogHost: Send + Sync {
     ) -> Option<StoreFuture<'a, Result<(), StoreError>>> {
         None
     }
+}
+
+pub(crate) async fn scanned_each<H: LogHost + ?Sized>(
+    host: &H,
+    scans: &[(&str, u64)],
+) -> Result<Vec<ScopeRows>, StoreError> {
+    let mut rows = Vec::with_capacity(scans.len());
+    for (scope, from) in scans {
+        rows.push(host.scan(scope, *from, SCAN_END).await?);
+    }
+    assert_eq!(rows.len(), scans.len(), "one scan answers each scope");
+    Ok(rows)
+}
+
+pub(crate) async fn ranged_each<H: LogHost + ?Sized>(
+    host: &H,
+    scope: &str,
+    ranges: &[Range<u64>],
+) -> Result<Vec<ScopeRows>, StoreError> {
+    let mut rows = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        rows.push(host.scan(scope, range.start, range.end).await?);
+    }
+    assert_eq!(rows.len(), ranges.len(), "one scan answers each range");
+    Ok(rows)
 }
 
 /// How many bytes of a checkpoint's body one row holds: under the 2 MB a SQLite value may hold

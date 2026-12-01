@@ -76,10 +76,11 @@ pub enum SpawnBurstMutation {
     FacadeOnlyChildScope,
     NewChildReplaysHistory,
     ChildLoadsReleaseParent,
+    SplitReadsBoundWhole,
 }
 
 impl SpawnBurstMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::ChildNeverAnswers,
         Self::ReplayRespawns,
@@ -94,6 +95,7 @@ impl SpawnBurstMutation {
         Self::FacadeOnlyChildScope,
         Self::NewChildReplaysHistory,
         Self::ChildLoadsReleaseParent,
+        Self::SplitReadsBoundWhole,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -118,6 +120,7 @@ impl SpawnBurstMutation {
             Self::FacadeOnlyChildScope => "facade_only_child_scope",
             Self::NewChildReplaysHistory => "new_child_replays_history",
             Self::ChildLoadsReleaseParent => "child_loads_release_parent",
+            Self::SplitReadsBoundWhole => "split_reads_bound_whole",
         }
     }
 
@@ -791,6 +794,9 @@ fn simulate(seed: u64, mutation: SpawnBurstMutation, only: Option<&str>) -> Run 
     nanocode_turnlog::sim::mutate(match mutation {
         SpawnBurstMutation::QueuedUntyped => nanocode_turnlog::sim::Mutation::QueuedUntyped,
         SpawnBurstMutation::FactsScanOnWriter => nanocode_turnlog::sim::Mutation::FactsScanOnWriter,
+        SpawnBurstMutation::SplitReadsBoundWhole => {
+            nanocode_turnlog::sim::Mutation::SplitReadsBoundWhole
+        }
         _ => nanocode_turnlog::sim::Mutation::None,
     });
     nanocode::turnlog::thread_scope_sim::mutate(match mutation {

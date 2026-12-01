@@ -66,6 +66,10 @@ impl LogHost for Counted {
         self.log.call_bound()
     }
 
+    fn splits_reads(&self) -> bool {
+        self.log.splits_reads()
+    }
+
     fn read_capacity(&self) -> u32 {
         self.log.read_capacity()
     }

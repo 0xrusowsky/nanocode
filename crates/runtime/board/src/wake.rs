@@ -148,6 +148,10 @@ impl LogHost for Notifying {
         self.inner.call_bound()
     }
 
+    fn splits_reads(&self) -> bool {
+        self.inner.splits_reads()
+    }
+
     fn row_bytes_max(&self) -> Option<u64> {
         self.inner.row_bytes_max()
     }
@@ -166,6 +170,14 @@ impl LogHost for Notifying {
         scans: &'a [(&'a str, u64)],
     ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
         self.inner.scans(scans)
+    }
+
+    fn scan_ranges<'a>(
+        &'a self,
+        scope: &'a str,
+        ranges: &'a [std::ops::Range<u64>],
+    ) -> StoreFuture<'a, Result<Vec<ScopeRows>, StoreError>> {
+        self.inner.scan_ranges(scope, ranges)
     }
 
     fn load<'a>(

@@ -130,6 +130,10 @@ impl LogHost for AheadFaults {
         self.inner.call_bound()
     }
 
+    fn splits_reads(&self) -> bool {
+        self.inner.splits_reads()
+    }
+
     fn scan<'a>(
         &'a self,
         scope: &'a str,

@@ -93,6 +93,10 @@ impl LogHost for Moving {
         self.bound
     }
 
+    fn splits_reads(&self) -> bool {
+        self.log.splits_reads()
+    }
+
     fn read_capacity(&self) -> u32 {
         self.log.read_capacity()
     }

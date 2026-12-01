@@ -138,6 +138,10 @@ impl LogHost for Metered {
         self.inner.call_bound()
     }
 
+    fn splits_reads(&self) -> bool {
+        self.inner.splits_reads()
+    }
+
     fn read_capacity(&self) -> u32 {
         self.inner.read_capacity()
     }

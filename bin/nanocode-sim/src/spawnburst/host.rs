@@ -204,6 +204,10 @@ impl LogHost for FaultHost {
         Some(call_bound())
     }
 
+    fn splits_reads(&self) -> bool {
+        true
+    }
+
     fn scan<'a>(
         &'a self,
         scope: &'a str,

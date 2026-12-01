@@ -517,7 +517,9 @@ default_table='
 4 spawn_burst_writer_cliff pass --scenario spawn_burst --invariant writer_cliff
 4 spawn_burst_no_held_wait pass --scenario spawn_burst --invariant no_held_wait
 4 spawn_burst_started_or_queued pass --scenario spawn_burst --invariant started_or_queued
-1 canary_spawn_burst_facts_scan_on_writer_started_or_queued canary:64:1:4 --scenario spawn_burst --mutation facts_scan_on_writer --invariant started_or_queued
+1 spawn_burst_pinned_unbatched_restore pass --scenario spawn_burst --invariant started_or_queued --seed 11
+1 spawn_burst_pinned_unbatched_restore_parent pass --scenario spawn_burst --invariant started_or_queued --seed 24
+1 canary_spawn_burst_split_reads_bound_whole canary:1 --scenario spawn_burst --invariant started_or_queued --mutation split_reads_bound_whole --seed 11
 4 spawn_burst_new_scope_no_replay pass --scenario spawn_burst --invariant new_scope_no_replay
 1 canary_spawn_burst_new_child_replays_history canary:16 --scenario spawn_burst --mutation new_child_replays_history --invariant new_scope_no_replay
 1 spawn_burst_pinned_long_own pass:8:8:240 --scenario spawn_burst --invariant new_scope_no_replay --seed 33

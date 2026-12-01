@@ -342,6 +342,10 @@ impl LogHost for View {
         self.meter.host.read_capacity()
     }
 
+    fn splits_reads(&self) -> bool {
+        self.meter.host.splits_reads()
+    }
+
     fn row_bytes_max(&self) -> Option<u64> {
         self.meter.host.row_bytes_max()
     }
