@@ -293,11 +293,21 @@ impl State {
         let original = message
             .paged_original()
             .expect("a message that reaches the wire uncleared is paged");
-        let loaded = policy
+        let loaded = match policy
             .load_records(vec![nanocode_durability::EncodedPayload::from_key(
                 &original,
             )])
-            .await?;
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error) if missing_record(&error) => {
+                let (_, cleared) = message
+                    .paged_parts()
+                    .expect("a paged message holds its cleared form");
+                return Ok(crate::MessageDigests::of(&cleared));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let [record] =
             <[nanocode_durability::EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
                 durable::recovery_error(format!(
@@ -533,4 +543,21 @@ impl State {
         });
         facts.commit(fact).await.map(drop)
     }
+}
+
+fn missing_record(error: &NanocodeError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if matches!(
+            error.downcast_ref::<nanocode_durability_core::Error>(),
+            Some(nanocode_durability_core::Error::MissingPayload {
+                part: nanocode_durability_core::PayloadPart::Record,
+                ..
+            })
+        ) {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
