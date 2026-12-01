@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode::turnlog::thread_scope_sim::Mutation as ScopeMutation;
 use nanocode::{
     ClaudeClient, Nanocode, PromptRequest, Thinking, Tools,
     claude::{
@@ -35,6 +36,7 @@ use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
 };
 
+mod chains;
 mod disklog;
 mod rebuilt;
 mod scan;
@@ -51,8 +53,8 @@ pub const TRANSIENT_PER_LARGEST_MESSAGE: usize = 4;
 pub const TRANSIENT_PER_REQUEST_BODY: usize = 1;
 pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
-const HOST_LIMITS: [&str; 7] = [
-    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD",
+const HOST_LIMITS: [&str; 8] = [
+    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "CHAIN",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -667,10 +669,11 @@ pub enum MemoryMutation {
     ResponseTypedKept,
     ResumableReadsHistory,
     RecordReadUncapped,
+    ChainsUnbounded,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -688,6 +691,7 @@ impl MemoryMutation {
         Self::ResponseTypedKept,
         Self::ResumableReadsHistory,
         Self::RecordReadUncapped,
+        Self::ChainsUnbounded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -715,6 +719,7 @@ impl MemoryMutation {
             Self::ResponseTypedKept => "response_typed_kept",
             Self::ResumableReadsHistory => "resumable_reads_history",
             Self::RecordReadUncapped => "record_read_uncapped",
+            Self::ChainsUnbounded => "chains_unbounded",
         }
     }
 
@@ -729,7 +734,7 @@ impl MemoryMutation {
             Self::StepTransientAlloc => peaked,
             Self::ModelOutInline => referring,
             Self::BudgetOverrun => entry.case.budget.is_some() && entry.gated(),
-            Self::FactsResident | Self::FirstTurnRehydrates => {
+            Self::FactsResident | Self::FirstTurnRehydrates | Self::ChainsUnbounded => {
                 entry.case.reopen.is_some() && entry.gated()
             }
             Self::RowsUnsplit => entry.case.row_bytes.is_some(),
@@ -756,7 +761,10 @@ impl MemoryMutation {
     }
 
     const fn longest(self) -> bool {
-        matches!(self, Self::FactsResident | Self::FirstTurnRehydrates)
+        matches!(
+            self,
+            Self::FactsResident | Self::FirstTurnRehydrates | Self::ChainsUnbounded
+        )
     }
 
     const fn watched(self) -> &'static [&'static str] {
@@ -777,6 +785,7 @@ impl MemoryMutation {
             | Self::ResponseTypedKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
+            Self::ChainsUnbounded => &["CHAIN"],
         }
     }
 
@@ -789,7 +798,8 @@ impl MemoryMutation {
             | Self::FactsResident
             | Self::ContentsCopied
             | Self::BuildFromExecutable
-            | Self::ResumableReadsHistory => ClaudeMutation::None,
+            | Self::ResumableReadsHistory
+            | Self::ChainsUnbounded => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -819,7 +829,8 @@ impl MemoryMutation {
             | Self::BuildFromExecutable
             | Self::ResponseTypedKept
             | Self::ResumableReadsHistory
-            | Self::RecordReadUncapped => TurnLogMutation::None,
+            | Self::RecordReadUncapped
+            | Self::ChainsUnbounded => TurnLogMutation::None,
         }
     }
 
@@ -1022,6 +1033,7 @@ struct Report {
     references: Option<References>,
     written: u64,
     rebuilt_differs: bool,
+    chain_max: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1129,6 +1141,9 @@ impl Report {
         }
         if self.rebuilt_differs {
             breaches.push("BUILD");
+        }
+        if self.chain_max >= Policy::CHAIN_BYTES_MAX {
+            breaches.push("CHAIN");
         }
         breaches
     }
@@ -1238,11 +1253,19 @@ async fn session(
     }
     nanocode_turnlog::sim::release_written_ahead(options.ahead);
     crate::host::build_from_executable(options.mutation == MemoryMutation::BuildFromExecutable);
+    nanocode::turnlog::thread_scope_sim::mutate(
+        if options.mutation == MemoryMutation::ChainsUnbounded {
+            ScopeMutation::ChainsUnbounded
+        } else {
+            ScopeMutation::None
+        },
+    );
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
     let written = disk.digest();
     disk.remove();
     crate::host::build_from_executable(false);
+    nanocode::turnlog::thread_scope_sim::mutate(ScopeMutation::None);
     release_formats(false, false);
     nanocode_turnlog::sim::release_written_ahead(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
@@ -1265,6 +1288,7 @@ fn release_formats(released: bool, budgeted: bool) {
 struct Stores {
     session: Option<SessionStore>,
     log: Option<Arc<OneLog>>,
+    host: Option<Arc<dyn nanocode::turnlog::LogHost>>,
     largest: Arc<AtomicU64>,
 }
 
@@ -1276,19 +1300,20 @@ impl Stores {
             return Ok(Self {
                 session: None,
                 log: None,
+                host: None,
                 largest,
             });
         }
-        let (store, log) = if mode.log {
-            let log = logged(disk, &largest, options).await?;
+        let (store, log, host) = if mode.log {
+            let (log, host) = logged(disk, &largest, options).await?;
             let store = nanocode::session_store(log.store())
                 .map_err(|error| format!("session store: {error}"))?;
-            (store, Some(log))
+            (store, Some(log), Some(host))
         } else {
             let kv = FileKv::new(disk.0.clone(), Arc::clone(&largest));
             let store = nanocode::session_store(KeyValueStore::new(kv))
                 .map_err(|error| format!("session store: {error}"))?;
-            (store, None)
+            (store, None, None)
         };
         let store = if mode.memo {
             store.with_payload_memo()
@@ -1302,6 +1327,7 @@ impl Stores {
         Ok(Self {
             session: Some(session),
             log,
+            host,
             largest,
         })
     }
@@ -1344,7 +1370,7 @@ async fn logged(
     disk: &Disk,
     largest: &Arc<AtomicU64>,
     options: &Options,
-) -> Result<Arc<OneLog>, String> {
+) -> Result<(Arc<OneLog>, Arc<dyn nanocode::turnlog::LogHost>), String> {
     let key = LOG_SCOPE.len().max(nanocode::turnlog::CHILD_SCOPE_CHARS) + SEQ_DIGITS;
     let limit = usize::try_from(options.row_bytes).expect("a row limit fits");
     assert!(key < limit, "a row has room past its key");
@@ -1360,13 +1386,13 @@ async fn logged(
     )?);
     let policy = Policy {
         max_row_bytes: (!options.rows_unsplit).then_some(limit - key),
-        chain_bytes_max: Some(nanocode::turnlog::CHAIN_WINDOW_BYTES),
         snapshot_ratio: 1,
         ..Policy::default()
     };
-    nanocode::turnlog::thread_scope_sim::open(host, LOG_SCOPE, policy)
+    let log = nanocode::turnlog::thread_scope_sim::open(Arc::clone(&host), LOG_SCOPE, policy)
         .await
-        .map_err(|error| format!("the log does not open: {error}"))
+        .map_err(|error| format!("the log does not open: {error}"))?;
+    Ok((log, host))
 }
 
 async fn run(
@@ -1408,6 +1434,9 @@ async fn run(
         let transient = end.peak.saturating_sub(start.max(end.live).max(held));
         report.sample(options, (retained, transient, end.peak), &model);
         report.turns = turn + 1;
+        if let Some(host) = &stores.host {
+            report.chain_max = report.chain_max.max(chains::linked_max(&**host).await?);
+        }
         if options.verbose {
             println!(
                 "  turn {turn}: history {:.2} MiB retained {:.2} MiB transient {:.2} MiB peak {} B",

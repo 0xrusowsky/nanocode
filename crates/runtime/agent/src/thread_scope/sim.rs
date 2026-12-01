@@ -66,10 +66,11 @@ pub enum Mutation {
     DefaultUnbounded,
     ChildLoadsReleaseParent,
     CatalogsDecodedPerLoad,
+    ChainsUnbounded,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::PartDropped,
         Self::AdoptionSkipsRetired,
         Self::AdoptionSkipsBlobs,
@@ -116,6 +117,7 @@ impl Mutation {
         Self::DefaultUnbounded,
         Self::ChildLoadsReleaseParent,
         Self::CatalogsDecodedPerLoad,
+        Self::ChainsUnbounded,
     ];
 
     #[must_use]
@@ -182,6 +184,7 @@ impl Mutation {
             Self::DefaultUnbounded => "default_unbounded",
             Self::ChildLoadsReleaseParent => "child_loads_release_parent",
             Self::CatalogsDecodedPerLoad => "catalogs_decoded_per_load",
+            Self::ChainsUnbounded => "chains_unbounded",
         }
     }
 
