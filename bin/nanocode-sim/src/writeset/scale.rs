@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
+use crate::rng::{FNV_OFFSET, fnv};
+
 use super::{
     Invariant, Run, WriteSetMutation,
     meter::{self, GateMeter},
-    record::{ID_BYTES, Kind},
+    record::{Content, Entry, Gate, ID_BYTES, Kind},
     store::{Head, Shape},
     workload::Turn,
 };
@@ -104,6 +106,52 @@ pub fn head_row(mutation: WriteSetMutation, mut row: Vec<u8>, head: Head) -> Vec
     row
 }
 
+fn content_shape(content: &Content, words: &mut Vec<u64>) {
+    match content {
+        Content::Inline(bytes) => words.extend([0, bytes.len() as u64]),
+        Content::Chunks { refs, .. } => {
+            words.push(1);
+            words.extend(refs.iter().map(|(_, len)| *len));
+        }
+        Content::Same { .. } => words.push(2),
+        Content::Workspace { path, len, .. } => words.extend([3, path.len() as u64, *len]),
+    }
+}
+
+pub fn shape(gate: &Gate, chunks: usize) -> u64 {
+    let mut words = vec![
+        u64::from(gate.kind == Kind::Compaction),
+        u64::from(gate.kind == Kind::Reply),
+        chunks as u64,
+    ];
+    for entry in &gate.entries {
+        words.push(entry.payload() as u64);
+        match entry {
+            Entry::Input { content, .. } | Entry::Summary { content } => {
+                words.push(0);
+                content_shape(content, &mut words);
+            }
+            Entry::Result { content, .. } => {
+                words.push(1);
+                content_shape(content, &mut words);
+            }
+            Entry::Output { blocks, .. } => words.extend([2, blocks.len() as u64]),
+            Entry::Template { .. } => words.push(3),
+            Entry::Value { .. } => words.push(4),
+            Entry::Seen { ids } => words.extend([5, ids.len() as u64]),
+            Entry::Close { .. } => words.push(6),
+            Entry::Derivable { .. } => words.push(7),
+        }
+    }
+    fnv(
+        FNV_OFFSET,
+        &words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+}
+
 const fn varint_len(value: u64) -> u64 {
     let bits = u64::BITS - value.leading_zeros();
     if bits == 0 {
@@ -125,6 +173,7 @@ struct TurnWrites {
     refs: u64,
     first_seq: u64,
     last_seq: u64,
+    shape: u64,
 }
 
 impl TurnWrites {
@@ -142,6 +191,7 @@ fn per_turn(gates: &[GateMeter]) -> Vec<TurnWrites> {
                 turns.push(TurnWrites {
                     turn: gate.turn,
                     first_seq: gate.seq,
+                    shape: FNV_OFFSET,
                     ..TurnWrites::default()
                 });
                 turns.len() - 1
@@ -156,6 +206,7 @@ fn per_turn(gates: &[GateMeter]) -> Vec<TurnWrites> {
         turn.rows += gate.rows;
         turn.refs += gate.refs;
         turn.last_seq = turn.last_seq.max(gate.seq);
+        turn.shape = fnv(turn.shape, &gate.shape.to_le_bytes());
     }
     turns
 }
@@ -166,18 +217,15 @@ fn writes(run: &mut Run) {
     }
     let crashed = meter::restarted(&run.meter);
     let turns = per_turn(&run.meter.gates);
-    let mut references: BTreeMap<u64, TurnWrites> = BTreeMap::new();
+    let mut references: BTreeMap<(u64, u64), TurnWrites> = BTreeMap::new();
     let mut wrong = None;
     let mut compared = 0;
     for turn in turns.iter().skip(1) {
         if crashed.contains(&turn.turn) {
             continue;
         }
-        let Some(reference) = references
-            .get(&turn.compactions)
-            .filter(|reference| reference.must == turn.must)
-        else {
-            references.insert(turn.compactions, *turn);
+        let Some(reference) = references.get(&(turn.shape, turn.must)) else {
+            references.insert((turn.shape, turn.must), *turn);
             continue;
         };
         compared += 1;

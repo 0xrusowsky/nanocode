@@ -73,6 +73,7 @@ pub struct GateMeter {
     pub entries: u64,
     pub derivable: u64,
     pub allowance: u64,
+    pub shape: u64,
 }
 
 impl GateMeter {
@@ -131,6 +132,7 @@ impl Meter {
                 + ENTRY_ENVELOPE_MAX * gate.entries.len()
                 + CHUNK_ENVELOPE * chunks
                 + gate.entries.iter().map(references).sum::<usize>()) as u64,
+            shape: super::scale::shape(gate, chunks),
             ..GateMeter::default()
         });
     }
