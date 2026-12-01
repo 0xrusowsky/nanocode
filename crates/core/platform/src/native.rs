@@ -23,6 +23,9 @@ pub trait Host: Send + Sync + 'static {
     fn sleep(&self, duration: Duration) -> HostFuture;
     fn fill_random(&self, bytes: &mut [u8]) -> std::io::Result<()>;
     fn spawn(&self, future: HostFuture);
+    fn build(&self) -> Option<String> {
+        executable_build()
+    }
     fn uuid_stamps(&self) -> Option<&std::sync::atomic::AtomicU64> {
         None
     }
@@ -71,6 +74,20 @@ pub fn now() -> Instant {
 
 pub fn system_time() -> SystemTime {
     host().map_or_else(SystemTime::now, |host| host.system_time())
+}
+
+pub fn build() -> Option<String> {
+    host().map_or_else(executable_build, Host::build)
+}
+
+pub fn executable_build() -> Option<String> {
+    let executable = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    let modified = executable
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{}-{}", executable.len(), modified.as_nanos()))
 }
 
 enum Delay {

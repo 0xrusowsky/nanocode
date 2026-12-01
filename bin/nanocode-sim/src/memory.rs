@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod disklog;
+mod rebuilt;
 mod scan;
 mod thought;
 
@@ -49,7 +50,10 @@ pub const TRANSIENT_PER_LARGEST_MESSAGE: usize = 4;
 pub const TRANSIENT_PER_REQUEST_BODY: usize = 1;
 pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
-const HOST_LIMITS: [&str; 6] = ["PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT"];
+const HOST_LIMITS: [&str; 7] = [
+    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD",
+];
+const REBUILT_FIELD: &str = "rebuilt=on";
 
 pub(crate) const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000000a11c";
 const TOOL: &str = "blob";
@@ -259,6 +263,7 @@ struct Case {
     released: bool,
     threads: bool,
     ahead: bool,
+    rebuilt: bool,
 }
 
 #[derive(Clone)]
@@ -267,6 +272,7 @@ struct Gated {
     verdict: Verdict,
     peak: Option<Peak>,
     case: Case,
+    line: String,
 }
 
 impl Gated {
@@ -299,6 +305,7 @@ impl Gated {
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
                 ("threads", "on") => case.threads = true,
+                ("rebuilt", "on") => case.rebuilt = true,
                 _ => return None,
             }
         }
@@ -307,11 +314,21 @@ impl Gated {
             (None, None) => None,
             _ => return None,
         };
+        let line = entry
+            .split_whitespace()
+            .filter(|field| *field != REBUILT_FIELD)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !line.contains(REBUILT_FIELD),
+            "a line run elsewhere is not run elsewhere again"
+        );
         Some(Self {
             combo: combo.to_owned(),
             verdict,
             peak,
             case,
+            line,
         })
     }
 
@@ -366,6 +383,8 @@ struct Options {
     retained_m: usize,
     gemini_copies: bool,
     threads: bool,
+    mutation: MemoryMutation,
+    extra: Vec<String>,
 }
 
 impl Options {
@@ -398,11 +417,21 @@ impl Options {
             retained_m: RETAINED_PER_MESSAGE_BYTES,
             gemini_copies: false,
             threads: false,
+            mutation: MemoryMutation::None,
+            extra: Vec::new(),
         }
     }
 
     fn parse(args: &[String]) -> Option<Self> {
         let mut options = Self::defaults();
+        let mut passed = args.iter();
+        while let Some(flag) = passed.next() {
+            if flag == "--only" {
+                passed.next();
+            } else {
+                options.extra.push(flag.clone());
+            }
+        }
         let mut rest = args.iter();
         while let Some(flag) = rest.next() {
             match flag.as_str() {
@@ -444,6 +473,7 @@ impl Options {
         self.claude = mutation.claude();
         self.turnlog = mutation.turnlog();
         self.gemini_copies = mutation == MemoryMutation::ContentsCopied;
+        self.mutation = mutation;
         assert!(
             !(self.step_transient && self.budget_overrun),
             "one mutation sets at most one harness allocation"
@@ -514,7 +544,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         .map(|(turn, heap)| format!("{turn}={heap}"))
         .collect();
     println!(
-        "{combo:<14} largest durable write {} B (limit {}), budget {}, reopen heap {}",
+        "{combo:<14} largest durable write {} B (limit {}), budget {}, reopen heap {}, {}{:016x}",
         report.write_max,
         report.write_limit,
         report
@@ -524,7 +554,9 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
             "-".to_owned()
         } else {
             reopens.join(" ")
-        }
+        },
+        rebuilt::DIGEST_MARK,
+        report.written
     );
     let line = report.line(combo);
     let breaches = report.breaches();
@@ -554,7 +586,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead] [rebuilt=on]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -592,7 +624,9 @@ pub fn main(args: &[String]) -> ExitCode {
     for (backend, mode, entry) in options.runs() {
         let combo = format!("{}/{}", backend.name, mode.name);
         let run = entry.map_or_else(|| options.clone(), |only| options.applied(only.case));
-        match measure(backend, mode, &run, entry.and_then(|only| only.peak)) {
+        let measured = measure(backend, mode, &run, entry.and_then(|only| only.peak))
+            .and_then(|report| rebuilt::judged(entry, &options, report));
+        match measured {
             Ok(report) => {
                 if let Some(wrong) = report.references.and_then(References::wrong) {
                     failed += 1;
@@ -628,10 +662,11 @@ pub enum MemoryMutation {
     ReadRowsHeld,
     PlainsUnshared,
     RecordReadUnreserved,
+    BuildFromExecutable,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -645,6 +680,7 @@ impl MemoryMutation {
         Self::ReadRowsHeld,
         Self::PlainsUnshared,
         Self::RecordReadUnreserved,
+        Self::BuildFromExecutable,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -668,6 +704,7 @@ impl MemoryMutation {
             Self::ReadRowsHeld => "read_rows_held",
             Self::PlainsUnshared => "plains_unshared",
             Self::RecordReadUnreserved => "record_read_unreserved",
+            Self::BuildFromExecutable => "build_from_executable",
         }
     }
 
@@ -694,6 +731,7 @@ impl MemoryMutation {
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::RecordReadUnreserved => {
                 referring && entry.peak.is_some() && entry.case.reopen.is_none()
             }
+            Self::BuildFromExecutable => entry.case.rebuilt && entry.gated(),
         }
     }
 
@@ -711,6 +749,7 @@ impl MemoryMutation {
             | Self::ReadRowsHeld
             | Self::PlainsUnshared
             | Self::RecordReadUnreserved => &["PEAK"],
+            Self::BuildFromExecutable => &["BUILD"],
         }
     }
 
@@ -721,7 +760,8 @@ impl MemoryMutation {
             | Self::BudgetOverrun
             | Self::RowsUnsplit
             | Self::FactsResident
-            | Self::ContentsCopied => ClaudeMutation::None,
+            | Self::ContentsCopied
+            | Self::BuildFromExecutable => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -745,7 +785,8 @@ impl MemoryMutation {
             | Self::ModelOutInline
             | Self::ContentsCopied
             | Self::ThreadReadsHistory
-            | Self::RecordReadUnreserved => TurnLogMutation::None,
+            | Self::RecordReadUnreserved
+            | Self::BuildFromExecutable => TurnLogMutation::None,
         }
     }
 
@@ -814,7 +855,9 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
     options.watched = mutation.watched();
     options.only = vec![entry.clone()];
     Heap::start();
-    let report = match measure(backend, mode, &options, entry.peak) {
+    let measured = measure(backend, mode, &options, entry.peak)
+        .and_then(|report| rebuilt::judged(Some(&entry), &options, report));
+    let report = match measured {
         Ok(report) => report,
         Err(error) => return Some(format!("memory {}: {error}", entry.combo)),
     };
@@ -929,6 +972,8 @@ struct Report {
     unstable: u64,
     replayed_calls: u64,
     references: Option<References>,
+    written: u64,
+    rebuilt_differs: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1033,6 +1078,9 @@ impl Report {
                 .any(|(_, heap)| *heap > REOPEN_GROWTH_MAX * first)
         {
             breaches.push("FLAT");
+        }
+        if self.rebuilt_differs {
+            breaches.push("BUILD");
         }
         breaches
     }
@@ -1140,15 +1188,20 @@ async fn session(
         nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
     }
     nanocode_turnlog::sim::release_written_ahead(options.ahead);
+    crate::host::build_from_executable(options.mutation == MemoryMutation::BuildFromExecutable);
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
+    let written = disk.digest();
     disk.remove();
+    crate::host::build_from_executable(false);
     release_formats(false, false);
     nanocode_turnlog::sim::release_written_ahead(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
     nanocode_backend_antigravity::sim::mutate(GeminiMutation::None);
-    outcome
+    let mut report = outcome?;
+    report.written = written?;
+    Ok(report)
 }
 
 fn release_formats(released: bool, budgeted: bool) {
@@ -2194,6 +2247,10 @@ impl Disk {
 
     fn remove(&self) {
         drop(std::fs::remove_dir_all(self.0.as_path()));
+    }
+
+    fn digest(&self) -> Result<u64, String> {
+        rebuilt::digest(self.0.as_path())
     }
 }
 

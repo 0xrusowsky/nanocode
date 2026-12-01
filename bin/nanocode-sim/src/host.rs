@@ -1,6 +1,9 @@
 use std::{
     cell::RefCell,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,6 +13,18 @@ use nanocode_sync::Slot;
 use crate::{executor::Clock, rng::Rng};
 
 pub const SIMULATED_START_UNIX_SECS: u64 = 1_794_441_600;
+pub const SIMULATED_BUILD: &str = "nanocode-sim";
+
+static EXECUTABLE_BUILD: AtomicBool = AtomicBool::new(false);
+
+pub fn build_from_executable(read: bool) {
+    EXECUTABLE_BUILD.store(read, Ordering::SeqCst);
+    assert_eq!(
+        EXECUTABLE_BUILD.load(Ordering::SeqCst),
+        read,
+        "the host reads the build from where it was told"
+    );
+}
 
 struct Simulation {
     clock: Arc<Clock>,
@@ -112,6 +127,13 @@ impl Host for SimulatedHost {
             }
         });
         Ok(())
+    }
+
+    fn build(&self) -> Option<String> {
+        if EXECUTABLE_BUILD.load(Ordering::SeqCst) {
+            return nanocode_platform::executable_build();
+        }
+        Some(SIMULATED_BUILD.to_owned())
     }
 
     fn uuid_stamps(&self) -> Option<&AtomicU64> {

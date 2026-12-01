@@ -35,6 +35,7 @@ const BANNED: &[(&str, &str)] = &[
     ("thread::spawn", BYPASSES_HOST),
     ("thread::Builder", BYPASSES_HOST),
     ("getrandom", BYPASSES_HOST),
+    ("current_exe", BYPASSES_HOST),
     ("nanocode_executor::sleep", BYPASSES_HOST),
     ("nanocode_executor::timeout", BYPASSES_HOST),
     ("nanocode_executor::spawn", BYPASSES_HOST),
