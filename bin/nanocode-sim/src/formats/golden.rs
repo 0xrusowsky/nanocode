@@ -1,3 +1,6 @@
+mod antigravity;
+mod layouts;
+mod session;
 mod state;
 
 use std::{
@@ -5,6 +8,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use super::FormatsStats;
@@ -26,7 +30,12 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 1] = [state::FAMILY];
+const FAMILIES: [Family; 4] = [
+    state::FAMILY,
+    layouts::FAMILY,
+    session::FAMILY,
+    antigravity::FAMILY,
+];
 
 fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     let slot = Rc::new(RefCell::new(None));
@@ -36,13 +45,25 @@ fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Resul
             *slot.borrow_mut() = Some(future.await);
         })
     };
-    let ended = Executor::new(Clock::new(), Rng::derive(0, label)).run(vec![task], None);
+    let clock = Clock::new();
+    let ended = crate::host::entered(0, &clock, || {
+        Executor::new(Arc::clone(&clock), Rng::derive(0, label)).run(vec![task], None)
+    });
     if ended != Ended::Finished {
         return Err(format!("{label} did not finish: {ended:?}"));
     }
     slot.borrow_mut()
         .take()
         .ok_or_else(|| format!("{label} never answered"))?
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn filler(number: u64, label: &str, bytes: usize) -> String {
+    let mut rng = Rng::derive(number, label);
+    (0..bytes)
+        .map(|_| char::from(HEX_DIGITS[rng.pick(HEX_DIGITS.len())]))
+        .collect()
 }
 
 fn stem(family: &str, version: &str) -> String {

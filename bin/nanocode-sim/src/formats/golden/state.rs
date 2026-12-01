@@ -7,8 +7,7 @@ use nanocode_durability_core::{
     OwnerToken, RetainedCheckpoint, StateStore, StepStatus, StoreError, StoreFuture, StoreRecord,
     StoredState, Transition, VALUE_INLINE_BYTES, sim as durability_sim,
 };
-use super::{Family, run};
-use crate::rng::Rng;
+use super::{Family, filler, run};
 
 pub(super) const FAMILY: Family = Family {
     name: "durability_state",
@@ -29,7 +28,6 @@ const INLINE_CONTINUATION_FORMAT: u8 = 7;
 const LARGE_AT: u64 = 2;
 const LARGE_BYTES: usize = 2 * VALUE_INLINE_BYTES;
 const FIRST_WRITABLE: u8 = 8;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const HEAD: &str = "nanocode_durable_state";
 const FORMAT: &str = "format";
 
@@ -272,13 +270,6 @@ impl Writer {
 
 fn encoded(text: String) -> Result<EncodedPayload, String> {
     EncodedPayload::encode(&text).map_err(failed)
-}
-
-fn filler(number: u64, label: &str, bytes: usize) -> String {
-    let mut rng = Rng::derive(number, label);
-    (0..bytes)
-        .map(|_| char::from(HEX_DIGITS[rng.pick(HEX_DIGITS.len())]))
-        .collect()
 }
 
 fn operation_text(number: u64, label: &str, target: u8) -> String {
