@@ -789,6 +789,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-durability-core",
  "nanocode-gatelog",
+ "nanocode-tool-contracts",
 ]
 
 [[package]]

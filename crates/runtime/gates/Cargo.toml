@@ -13,6 +13,7 @@ autobenches = false
 [dependencies]
 nanocode-durability-core.workspace = true
 nanocode-gatelog.workspace = true
+nanocode-tool-contracts.workspace = true
 
 [lints]
 workspace = true
