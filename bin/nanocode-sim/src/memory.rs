@@ -709,10 +709,11 @@ pub enum MemoryMutation {
     RecordReadUncapped,
     ResponseIndexParsed,
     ChunksCopied,
+    EventPayloadCopied,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -732,6 +733,7 @@ impl MemoryMutation {
         Self::RecordReadUncapped,
         Self::ResponseIndexParsed,
         Self::ChunksCopied,
+        Self::EventPayloadCopied,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -761,6 +763,7 @@ impl MemoryMutation {
             Self::RecordReadUncapped => "record_read_uncapped",
             Self::ResponseIndexParsed => "response_index_parsed",
             Self::ChunksCopied => "chunks_copied",
+            Self::EventPayloadCopied => "event_payload_copied",
         }
     }
 
@@ -807,6 +810,7 @@ impl MemoryMutation {
             Self::ResponseIndexParsed | Self::ChunksCopied => {
                 entry.profiled(RECORD_PROFILE) && entry.peak.is_some()
             }
+            Self::EventPayloadCopied => entry.profiled(INPUT_PROFILE) && entry.peak.is_some(),
         }
     }
 
@@ -831,7 +835,8 @@ impl MemoryMutation {
             | Self::RecordReadUnreserved
             | Self::ResponseTypedKept
             | Self::ResponseIndexParsed
-            | Self::ChunksCopied => &["PEAK"],
+            | Self::ChunksCopied
+            | Self::EventPayloadCopied => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
         }
@@ -855,6 +860,7 @@ impl MemoryMutation {
             Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
             Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
+            Self::EventPayloadCopied => ClaudeMutation::EventPayloadCopied,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
@@ -879,7 +885,8 @@ impl MemoryMutation {
             | Self::ResumableReadsHistory
             | Self::RecordReadUncapped
             | Self::ResponseIndexParsed
-            | Self::ChunksCopied => TurnLogMutation::None,
+            | Self::ChunksCopied
+            | Self::EventPayloadCopied => TurnLogMutation::None,
         }
     }
 

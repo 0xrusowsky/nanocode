@@ -5338,10 +5338,16 @@ impl State {
         );
     }
     fn publish<T: Serialize>(events: &AgentEventPublisher, kind: AgentEventKind, payload: &T) {
-        let Ok(payload) = serde_json::value::to_raw_value(payload) else {
+        let payload = if crate::sim::mutated(crate::sim::Mutation::EventPayloadCopied) {
+            serde_json::value::to_raw_value(payload)
+                .map(|raw| Arc::<serde_json::value::RawValue>::from(raw).into())
+        } else {
+            nanocode_agent_core::events::EventPayload::encode(payload)
+        };
+        let Ok(payload) = payload else {
             return;
         };
-        let _ = events.publish_next(kind, Arc::from(payload));
+        let _ = events.publish_next(kind, payload);
     }
     fn model(&self) -> String {
         self.model.clone()

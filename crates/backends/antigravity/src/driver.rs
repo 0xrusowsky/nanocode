@@ -150,7 +150,7 @@ pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value
         );
     }
     if let Ok(raw) = RawValue::from_string(value.to_string()) {
-        drop(events.publish_next(kind, Arc::from(raw)));
+        drop(events.publish_next(kind, raw.into()));
     }
 }
 

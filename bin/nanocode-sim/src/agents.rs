@@ -1006,7 +1006,9 @@ async fn waits_once(ledger: &Arc<Ledger>, scenario: WaitCarrier) -> Result<(), S
             publisher
                 .publish_next(
                     kind,
-                    Arc::from(serde_json::value::to_raw_value(&event).map_err(shown)?),
+                    serde_json::value::to_raw_value(&event)
+                        .map_err(shown)?
+                        .into(),
                 )
                 .map_err(shown)?;
         }
@@ -1103,9 +1105,12 @@ impl CodeModeToolset for WaitTools {
     }
 }
 
-fn raw_run(turn: &str, status: Option<&str>) -> Result<Arc<serde_json::value::RawValue>, String> {
+fn raw_run(
+    turn: &str,
+    status: Option<&str>,
+) -> Result<nanocode_agent_core::events::EventPayload, String> {
     serde_json::value::to_raw_value(&serde_json::json!({"turn_id": turn, "status": status}))
-        .map(Arc::from)
+        .map(Into::into)
         .map_err(shown)
 }
 
@@ -1300,9 +1305,12 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         simulated_model(),
         Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
     );
-    let tools =
-        nanocode_subagents::install_tools(WaitTools::default(), root.clone(), Arc::clone(&registry))
-            .map_err(shown)?;
+    let tools = nanocode_subagents::install_tools(
+        WaitTools::default(),
+        root.clone(),
+        Arc::clone(&registry),
+    )
+    .map_err(shown)?;
     let child = format!("child-{}", ledger.counts().spawned);
     let [id] = nanocode_subagents::start_agents(&root, &registry, KEPT_SESSION, tasks(1))
         .await
