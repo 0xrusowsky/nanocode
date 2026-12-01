@@ -8,6 +8,7 @@ members = [
     "crates/core/hedge",
     "crates/core/durability",
     "crates/core/turnlog",
+    "crates/core/gatelog",
     "crates/core/types-core",
     "crates/core/indexmap",
     "crates/core/unicode-normalization",
@@ -136,6 +137,7 @@ nanocode-agent-types = { version = "0.7.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "0.7.0", path = "crates/core/hedge" }
 nanocode-durability-core = { version = "0.7.0", path = "crates/core/durability" }
 nanocode-turnlog = { version = "0.7.0", path = "crates/core/turnlog" }
+nanocode-gatelog = { version = "0.7.0", path = "crates/core/gatelog" }
 nanocode-types-core = { version = "0.7.0", path = "crates/core/types-core" }
 nanocode-agent-config = { version = "0.7.0", path = "crates/runtime/agent-config" }
 nanocode-process-contracts = { version = "0.7.0", path = "crates/core/process" }

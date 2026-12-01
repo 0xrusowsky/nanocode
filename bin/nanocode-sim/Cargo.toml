@@ -53,6 +53,7 @@ nanocode-workspace-fs.workspace = true
 nanocode-sys.workspace = true
 nanocode-tls.workspace = true
 nanocode-turnlog.workspace = true
+nanocode-gatelog.workspace = true
 nanocode-board.workspace = true
 nanocode-cost-fold.workspace = true
 nanocode-hands.workspace = true
