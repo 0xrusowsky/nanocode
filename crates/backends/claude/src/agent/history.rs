@@ -1308,6 +1308,18 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     }
 }
 
+pub(super) fn strip_closed_thinking(messages: &mut Vec<HistoryMessage>) {
+    let Some(open) = messages.iter().rposition(|message| {
+        message.role() == Role::User
+            && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
+    }) else {
+        return;
+    };
+    let mut current = messages.split_off(open);
+    strip_thinking(messages);
+    messages.append(&mut current);
+}
+
 pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {
     messages.retain_mut(|message| {
         if message.mentions("thinking")

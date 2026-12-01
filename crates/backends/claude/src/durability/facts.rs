@@ -1,7 +1,9 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{FactLog, Folded, OwnedFact, commit_fact, fold_facts};
+use nanocode_durability::facts::{
+    Decision, Fact, FactLog, Folded, Input, InputKind, OwnedFact, commit_fact, fold_facts,
+};
 use nanocode_sync::{future, mpsc, oneshot};
 
 use super::fold::ClaudeFold;
@@ -16,6 +18,7 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 #[doc(hidden)]
 pub struct ClaudeFacts {
     jobs: mpsc::UnboundedSender<Job>,
+    facts_only: bool,
 }
 
 struct Owner {
@@ -26,6 +29,11 @@ struct Owner {
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
     nanocode_durability::agent_store_error(error)
+}
+
+fn raw(value: &impl serde::Serialize) -> Result<Box<serde_json::value::RawValue>> {
+    serde_json::value::to_raw_value(value)
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
 fn stopped() -> NanocodeError {
@@ -109,12 +117,42 @@ impl Owner {
 impl ClaudeFacts {
     #[doc(hidden)]
     pub fn open(log: Arc<dyn FactLog>) -> Result<Self> {
+        Self::opened(log, false)
+    }
+
+    pub(crate) fn opened(log: Arc<dyn FactLog>, facts_only: bool) -> Result<Self> {
         let jobs = spawn(Owner {
             log,
             folded: None,
             synced: Vec::new(),
         })?;
-        Ok(Self { jobs })
+        Ok(Self { jobs, facts_only })
+    }
+
+    pub(crate) const fn facts_only(&self) -> bool {
+        self.facts_only
+    }
+
+    pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
+        let fact = match (self.facts_only, &decision) {
+            (true, super::ClaudeDecision::Template { .. }) => {
+                return Err(NanocodeError::InvalidRequest(
+                    "a facts-only Claude session renders from a rendering template".into(),
+                ));
+            }
+            (false, _) | (true, super::ClaudeDecision::Rendering { .. }) => {
+                Fact::Decision(Decision::Backend(decision))
+            }
+            (true, _) => Fact::Input(Input {
+                turn: turn.to_owned(),
+                kind: InputKind::Harness,
+                value: raw(&decision)?,
+                metadata: raw(&())?,
+                hand: None,
+                first: None,
+            }),
+        };
+        self.commit(fact).await
     }
 
     async fn run<R: Send + 'static>(

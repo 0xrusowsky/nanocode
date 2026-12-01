@@ -857,6 +857,84 @@ pub(super) fn request_response<'a>(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingRetention {
+    #[default]
+    Session,
+    Turn,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RenderPolicy {
+    pub(super) model: String,
+    pub(super) context_window_tokens: u64,
+    pub(super) clears: bool,
+    pub(super) clearing: Option<(usize, u64)>,
+    pub(super) clearing_cache_floors: bool,
+    pub(super) omit_custom_model_thinking: bool,
+    pub(super) thinking: ThinkingRetention,
+}
+
+impl RenderPolicy {
+    pub(super) fn cleared(
+        &self,
+        mut messages: Vec<HistoryMessage>,
+    ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
+        if self.thinking == ThinkingRetention::Turn {
+            history::strip_closed_thinking(&mut messages);
+        }
+        let mut floors = [None; 2];
+        if self.clears {
+            let boundaries = clearing::clear_tool_results(&mut messages, self.clearing);
+            if self.clearing_cache_floors {
+                floors = boundaries;
+            }
+        }
+        if self.omit_custom_model_thinking
+            && self
+                .model
+                .parse::<nanocode_agent_core::ClaudeModel>()
+                .is_err()
+        {
+            history::strip_thinking(&mut messages);
+        }
+        (messages, floors)
+    }
+
+    pub(super) fn render<'a>(
+        &self,
+        cache: &'a crate::WireCache,
+        profile: crate::WireProfile<'a>,
+    ) -> Render<'a> {
+        Render {
+            images: request_images(&self.model, self.context_window_tokens),
+            cache,
+            profile,
+        }
+    }
+}
+
+pub(crate) fn rendered_body(
+    policy: &RenderPolicy,
+    profile: &crate::FrozenWireProfile,
+    mut request: MessagesRequest,
+    messages: Vec<Message>,
+) -> Result<String> {
+    let messages = messages
+        .into_iter()
+        .map(HistoryMessage::from)
+        .collect::<Vec<_>>();
+    let (cleared, floors) = policy.cleared(wire_messages(&messages, &[], request.effort_updates));
+    let cache = crate::WireCache::default();
+    let (_, wire) =
+        policy
+            .render(&cache, profile.view())
+            .wire(&mut request, cleared, floors, true)?;
+    Ok(wire.body().to_owned())
+}
+
 pub(super) struct Render<'a> {
     images: ImageWindow,
     cache: &'a crate::WireCache,

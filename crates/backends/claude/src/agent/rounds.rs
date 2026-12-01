@@ -406,7 +406,8 @@ pub(super) fn run_rounds<'a>(
             let response = loop {
                 state
                     .sync_facts(
-                        &cursor.template,
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        (&cursor.template, cursor.wire_profile.as_ref()),
                         (
                             conversation.container.as_deref(),
                             previous_message_id.as_deref(),

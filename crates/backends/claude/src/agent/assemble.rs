@@ -572,6 +572,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         parking: parked::Parking::default(),
         thinking_mode: AtomicThinkingMode::new(builder.thinking_mode),
         keep_thinking: builder.keep_thinking,
+        thinking_retention: builder.thinking_retention,
         fast_mode: AtomicBool::new(builder.fast_mode),
         message_diagnostics: builder.message_diagnostics,
         tool_input_deltas: builder.tool_input_deltas,

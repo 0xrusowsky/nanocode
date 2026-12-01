@@ -1,16 +1,10 @@
 use super::*;
 use crate::MessageView;
 use crate::durability::{ClaudeDecision, ClaudeFacts, ClaudeFold};
-use nanocode_durability::facts::{
-    Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact,
-};
+use nanocode_durability::facts::{EffectResult, Fact, Intent, IntentTarget, ModelOut};
 
 fn raw(value: &impl Serialize) -> Result<Box<serde_json::value::RawValue>> {
     serde_json::value::to_raw_value(value).map_err(provider_error)
-}
-
-fn decided(decision: ClaudeDecision) -> OwnedFact<ClaudeDecision> {
-    Fact::Decision(Decision::Backend(decision))
 }
 
 fn tool_results(message: &Message) -> impl Iterator<Item = (&str, &ContentBlock)> {
@@ -97,7 +91,8 @@ impl State {
 
     pub(super) async fn sync_facts(
         &self,
-        template: &MessagesRequest,
+        turn: &str,
+        (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
         carried: (Option<&str>, Option<&str>),
         messages: &[HistoryMessage],
     ) -> Result<()> {
@@ -106,45 +101,65 @@ impl State {
         };
         let tokens = self.tool_result_tokens_bound();
         let template = folded_template(template);
+        let rendering = match facts.facts_only() {
+            true => Some(crate::durability::Rendering {
+                policy: self.render_policy(),
+                wire_profile: wire_profile.cloned().ok_or_else(|| {
+                    provider_error("a facts-only Claude session renders from a frozen wire profile")
+                })?,
+            }),
+            false => None,
+        };
         let (container, previous_message_id) = carried;
         let diagnosed = template.diagnostics.is_some();
         let carried = (
             container.map(str::to_owned),
             previous_message_id.map(str::to_owned),
         );
-        let (stale, uncarried, template, indexed) = facts
+        let (stale, uncarried, template, indexed, rendering) = facts
             .read(move |fold| {
                 let (container, previous_message_id) = carried;
                 (
-                    fold.template() != Some((&template, tokens)),
+                    fold.template() != Some((&template, tokens))
+                        || fold.rendering() != rendering.as_ref(),
                     fold.container() != container.as_deref()
                         || (diagnosed
                             && fold.previous_message_id() != previous_message_id.as_deref()),
                     template,
                     fold.indexed(),
+                    rendering,
                 )
             })
             .await?;
-        let indexes =
-            self.memory_budget.is_some() && crate::formats::writes(crate::formats::INDEXED_FOLD);
+        let indexes = !facts.facts_only()
+            && self.memory_budget.is_some()
+            && crate::formats::writes(crate::formats::INDEXED_FOLD);
         if indexes && !indexed {
-            facts.commit(decided(ClaudeDecision::Indexed)).await?;
+            facts.decide(turn, ClaudeDecision::Indexed).await?;
         }
         if stale {
-            let decision = ClaudeDecision::Template {
-                request: template,
-                tool_result_tokens: tokens,
+            let decision = match rendering {
+                Some(rendering) => ClaudeDecision::Rendering {
+                    request: template,
+                    tool_result_tokens: tokens,
+                    policy: rendering.policy,
+                    wire_profile: rendering.wire_profile,
+                },
+                None => ClaudeDecision::Template {
+                    request: template,
+                    tool_result_tokens: tokens,
+                },
             };
-            facts.commit(decided(decision)).await?;
+            facts.decide(turn, decision).await?;
         }
         if uncarried {
             let decision = ClaudeDecision::Carried {
                 container: container.map(str::to_owned),
                 previous_message_id: previous_message_id.map(str::to_owned),
             };
-            facts.commit(decided(decision)).await?;
+            facts.decide(turn, decision).await?;
         }
-        self.render_facts(facts, messages).await?;
+        self.render_facts(turn, facts, messages).await?;
         let wires = messages
             .iter()
             .map(HistoryMessage::wire)
@@ -156,7 +171,7 @@ impl State {
             .take_while(|(synced, wire)| synced == wire)
             .count();
         if indexes || indexed {
-            self.splice_indexed(facts, known, &messages[known..])
+            self.splice_indexed(turn, facts, known, &messages[known..])
                 .await?;
             return facts.put_synced(wires).await;
         }
@@ -169,11 +184,16 @@ impl State {
             .map(HistoryMessage::view)
             .collect::<Vec<_>>();
         Self::unload_stored(loaded);
-        self.splice_facts(facts, known, live).await?;
+        self.splice_facts(turn, facts, known, live).await?;
         facts.put_synced(wires).await
     }
 
-    async fn render_facts(&self, facts: &ClaudeFacts, messages: &[HistoryMessage]) -> Result<()> {
+    async fn render_facts(
+        &self,
+        turn: &str,
+        facts: &ClaudeFacts,
+        messages: &[HistoryMessage],
+    ) -> Result<()> {
         let (unrendered, at) = facts
             .read(|fold| (fold.unrendered(), fold.messages_len()))
             .await?;
@@ -189,7 +209,7 @@ impl State {
         for id in unrendered {
             if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
                 facts
-                    .commit(decided(ClaudeDecision::Rendered(block.clone())))
+                    .decide(turn, ClaudeDecision::Rendered(block.clone()))
                     .await?;
             }
         }
@@ -198,6 +218,7 @@ impl State {
 
     async fn splice_facts(
         &self,
+        turn: &str,
         facts: &ClaudeFacts,
         known: usize,
         live: Vec<MessageView<'static>>,
@@ -225,7 +246,7 @@ impl State {
                     Ok(None) => ClaudeDecision::Message(owned(message)),
                     Err(_) => return Err(provider_error("queued inputs outgrow u32")),
                 };
-                facts.commit(decided(decision)).await?;
+                facts.decide(turn, decision).await?;
             }
             return Ok(());
         }
@@ -240,7 +261,7 @@ impl State {
                 live.split_off(prefix).into_iter().map(owned).collect()
             },
         };
-        facts.commit(decided(decision)).await.map(drop)
+        facts.decide(turn, decision).await.map(drop)
     }
 
     async fn typed_messages(&self, messages: &[HistoryMessage]) -> Result<Vec<Message>> {
@@ -321,6 +342,7 @@ impl State {
 
     async fn splice_indexed(
         &self,
+        turn: &str,
         facts: &ClaudeFacts,
         known: usize,
         messages: &[HistoryMessage],
@@ -356,7 +378,7 @@ impl State {
                     Ok(None) => ClaudeDecision::Message(message),
                     Err(_) => return Err(provider_error("queued inputs outgrow u32")),
                 };
-                facts.commit(decided(decision)).await?;
+                facts.decide(turn, decision).await?;
             }
             return Ok(());
         }
@@ -374,7 +396,7 @@ impl State {
                 to: index(run.folded.end)?,
                 messages: self.typed_messages(&messages[run.live]).await?,
             };
-            facts.commit(decided(decision)).await?;
+            facts.decide(turn, decision).await?;
         }
         Ok(())
     }
@@ -435,7 +457,7 @@ impl State {
         let retained =
             u32::try_from(retained).map_err(|_| provider_error("a compaction outgrows u32"))?;
         facts
-            .commit(decided(ClaudeDecision::Compacting { retained }))
+            .decide(turn, ClaudeDecision::Compacting { retained })
             .await?;
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),

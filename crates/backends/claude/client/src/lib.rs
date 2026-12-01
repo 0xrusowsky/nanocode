@@ -2124,6 +2124,15 @@ pub struct FrozenWireProfile {
     cache_tail: bool,
 }
 
+impl std::fmt::Debug for FrozenWireProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FrozenWireProfile")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FrozenWireProfile {
     #[doc(hidden)]
     #[must_use]

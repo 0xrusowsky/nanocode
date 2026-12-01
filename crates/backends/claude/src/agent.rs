@@ -59,6 +59,9 @@ use nanocode_sync::{Notify, oneshot, watch};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use nanocode_trace::Instrument as _;
 use owner::{Desk, Owner};
+pub use request::RenderPolicy;
+pub use request::ThinkingRetention;
+pub(crate) use request::rendered_body;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -889,6 +892,7 @@ pub struct ClaudeBuilder {
     automatic_cache: bool,
     cache_one_hour: bool,
     keep_thinking: bool,
+    thinking_retention: ThinkingRetention,
     fast_mode: bool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -1000,6 +1004,7 @@ impl ClaudeBuilder {
             automatic_cache: true,
             cache_one_hour: false,
             keep_thinking: true,
+            thinking_retention: ThinkingRetention::Session,
             fast_mode: false,
             message_diagnostics: false,
             tool_input_deltas: false,
@@ -1360,6 +1365,11 @@ impl ClaudeBuilder {
 
     pub const fn message_threads(mut self, enabled: bool) -> Self {
         self.message_threads = enabled;
+        self
+    }
+
+    pub const fn thinking_retention(mut self, retention: ThinkingRetention) -> Self {
+        self.thinking_retention = retention;
         self
     }
 
@@ -3721,6 +3731,7 @@ struct State {
     parking: parked::Parking,
     thinking_mode: AtomicThinkingMode,
     keep_thinking: bool,
+    thinking_retention: ThinkingRetention,
     fast_mode: AtomicBool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -5641,26 +5652,19 @@ impl State {
         }
         Ok((sent, floors))
     }
-    fn cleared(
-        &self,
-        mut messages: Vec<HistoryMessage>,
-    ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        let mut floors = [None; 2];
-        if self.message_thread.is_none() {
-            let boundaries = clearing::clear_tool_results(&mut messages, self.tool_result_clearing);
-            if self.clearing_cache_floors {
-                floors = boundaries;
-            }
+    fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
+        self.render_policy().cleared(messages)
+    }
+    fn render_policy(&self) -> request::RenderPolicy {
+        request::RenderPolicy {
+            model: self.model(),
+            context_window_tokens: self.context_window_tokens,
+            clears: self.message_thread.is_none(),
+            clearing: self.tool_result_clearing,
+            clearing_cache_floors: self.clearing_cache_floors,
+            omit_custom_model_thinking: self.omit_custom_model_thinking,
+            thinking: self.thinking_retention,
         }
-        if self.omit_custom_model_thinking
-            && self
-                .model()
-                .parse::<nanocode_agent_core::ClaudeModel>()
-                .is_err()
-        {
-            history::strip_thinking(&mut messages);
-        }
-        (messages, floors)
     }
     fn request_template(&self, speed: Option<crate::Speed>, pin: EffortPin) -> MessagesRequest {
         let effort_updates = self.effort_updates_active();
@@ -5688,7 +5692,9 @@ impl State {
             speed,
             tool_choice: None,
             thinking,
-            context_management: (self.keep_thinking && thinks)
+            context_management: (self.keep_thinking
+                && self.thinking_retention == ThinkingRetention::Session
+                && thinks)
                 .then(|| json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]})),
             compaction: None,
             diagnostics: self

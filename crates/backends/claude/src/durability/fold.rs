@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use super::Referenced;
-use crate::{ContentBlock, Message, MessageResponse, MessagesRequest, Role, ToolResultContent};
+use crate::agent::RenderPolicy;
+use crate::{
+    ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role,
+    ToolResultContent,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +25,12 @@ pub enum ClaudeDecision {
     Template {
         request: MessagesRequest,
         tool_result_tokens: u64,
+    },
+    Rendering {
+        request: MessagesRequest,
+        tool_result_tokens: u64,
+        policy: RenderPolicy,
+        wire_profile: FrozenWireProfile,
     },
     Message(Message),
     Admitted {
@@ -99,6 +109,14 @@ struct Queued {
 struct Template {
     request: MessagesRequest,
     tool_result_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendering: Option<Rendering>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Rendering {
+    pub(crate) policy: RenderPolicy,
+    pub(crate) wire_profile: FrozenWireProfile,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -235,6 +253,14 @@ impl DurableFold for ClaudeFold {
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
+        if let Some(Template {
+            request,
+            rendering: Some(rendering),
+            ..
+        }) = &self.template
+        {
+            return self.render(request, rendering);
+        }
         let encoded = match &self.template {
             Some(template) => {
                 let mut request = template.request.clone();
@@ -268,6 +294,38 @@ impl DurableFold for ClaudeFold {
 }
 
 impl ClaudeFold {
+    fn render(
+        &self,
+        template: &MessagesRequest,
+        rendering: &Rendering,
+    ) -> Result<Vec<u8>, FoldError> {
+        if self.indexed {
+            return Err(FoldError::Encode(
+                "an indexed Claude fold keeps no messages to render".into(),
+            ));
+        }
+        let mut request = template.clone();
+        request.container.clone_from(&self.container);
+        if request.diagnostics.is_some() {
+            request.diagnostics =
+                Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
+        }
+        let messages = self
+            .messages
+            .iter()
+            .filter_map(Kept::message)
+            .cloned()
+            .collect();
+        crate::agent::rendered_body(
+            &rendering.policy,
+            &rendering.wire_profile,
+            request,
+            messages,
+        )
+        .map(String::into_bytes)
+        .map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
     pub(crate) fn shared_ends(&self, at: usize, live: &[&Message]) -> (usize, usize, usize) {
         assert!(!self.indexed, "an indexed Claude fold holds no messages");
         let folded = self.messages.get(at..).unwrap_or_default();
@@ -336,6 +394,10 @@ impl ClaudeFold {
         self.template
             .as_ref()
             .map(|template| (&template.request, template.tool_result_tokens))
+    }
+
+    pub(crate) fn rendering(&self) -> Option<&Rendering> {
+        self.template.as_ref()?.rendering.as_ref()
     }
 
     pub(crate) fn previous_message_id(&self) -> Option<&str> {
@@ -437,12 +499,23 @@ impl ClaudeFold {
             Template {
                 request,
                 tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+                rendering: None,
             }
         });
         Ok(())
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
+        if matches!(input.kind, InputKind::Harness) {
+            let decision: ClaudeDecision = decode(seq, "harness context", input.value)?;
+            if matches!(
+                decision,
+                ClaudeDecision::Template { .. } | ClaudeDecision::Rendering { .. }
+            ) {
+                return Err(rejected(seq, "a Claude template is not harness context"));
+            }
+            return self.backend(seq, &decision);
+        }
         let prompt: Prompt = decode(seq, "prompt", input.value)?;
         let messages =
             crate::prompt::messages(&prompt).map_err(|error| rejected(seq, error.to_string()))?;
@@ -802,6 +875,29 @@ impl ClaudeFold {
                 self.template = Some(Template {
                     request: request.clone(),
                     tool_result_tokens: *tool_result_tokens,
+                    rendering: None,
+                });
+                Ok(())
+            }
+            (
+                ClaudeDecision::Rendering {
+                    request,
+                    tool_result_tokens,
+                    policy,
+                    wire_profile,
+                },
+                _,
+            ) => {
+                if !request.messages.is_empty() {
+                    return Err(rejected(seq, "a Claude template carries messages"));
+                }
+                self.template = Some(Template {
+                    request: request.clone(),
+                    tool_result_tokens: *tool_result_tokens,
+                    rendering: Some(Rendering {
+                        policy: policy.clone(),
+                        wire_profile: wire_profile.clone(),
+                    }),
                 });
                 Ok(())
             }

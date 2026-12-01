@@ -33,6 +33,7 @@ mod format;
 mod prefetch;
 mod referenced;
 pub use facts::ClaudeFacts;
+pub(crate) use fold::Rendering;
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeDecision, ClaudeFold};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
@@ -151,7 +152,7 @@ impl DurableAgentExt for ClaudeBuilder {
                 log.logs_facts()
                     .await
                     .map_err(nanocode_durability::agent_store_error)?,
-                ClaudeFacts::open(log)?,
+                ClaudeFacts::opened(log, state.facts_only())?,
             )),
             None => None,
         };
@@ -504,7 +505,7 @@ impl LazyClaudeExecution {
                             .logs_facts()
                             .await
                             .map_err(nanocode_durability::agent_store_error)?;
-                        let facts = ClaudeFacts::open(log)?;
+                        let facts = ClaudeFacts::opened(log, state.facts_only())?;
                         if let Some(payload) = based.as_ref().filter(|_| !logged) {
                             import_payload(&facts, &owner, &record.session_id, payload).await?;
                         }
