@@ -7,13 +7,17 @@ pub enum Mutation {
     ChecksumSkipped,
     TornAccepted,
     EntryRewritten,
+    SqlFenceUnchecked,
+    SqlGateSplit,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 5] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
+        Self::SqlFenceUnchecked,
+        Self::SqlGateSplit,
     ];
 
     #[must_use]
@@ -23,6 +27,8 @@ impl Mutation {
             Self::ChecksumSkipped => "checksum_skipped",
             Self::TornAccepted => "torn_accepted",
             Self::EntryRewritten => "entry_rewritten",
+            Self::SqlFenceUnchecked => "sql_fence_unchecked",
+            Self::SqlGateSplit => "sql_gate_split",
         }
     }
 
