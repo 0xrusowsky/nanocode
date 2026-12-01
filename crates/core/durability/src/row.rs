@@ -18,7 +18,7 @@ use crate::{
     StoreRecord, StoredState, Unreachable,
     sql::{
         SqlAccess, check_format, counter, invalid, keys_json, limit_param, migrate_format, names,
-        run_checked, single, text, unreachable_in, written,
+        migrate_probed, run_checked, single, text, unreachable_in, written,
     },
 };
 
@@ -821,6 +821,14 @@ fn entry_bytes(key: &str, value: Option<&str>) -> usize {
     value.map_or(key.len() + 1, |value| record_bytes(key, value.len()))
 }
 
+fn legacy_counted(results: &[Vec<SqlRow>]) -> Result<bool, StoreError> {
+    let rows = results
+        .first()
+        .ok_or_else(|| invalid("the legacy table probe has no answer"))?;
+    assert!(rows.len() <= 1, "a count answers one row");
+    Ok(single(rows)?.map(|row| counter(row, 0)).transpose()? == Some(1))
+}
+
 pub struct RowStore<H: ?Sized> {
     host: Arc<H>,
     ready: Arc<AtomicBool>,
@@ -1038,8 +1046,15 @@ impl<H: Sql + ?Sized> RowStore<H> {
     }
 
     pub async fn migrate(&mut self) -> Result<(), StoreError> {
-        self.migrate_schema().await?;
-        if self.legacy().await? {
+        let format = self.format();
+        let probe = [SqlStatement {
+            sql: self.host.dialect().pick(&LEGACY),
+            params: Vec::new(),
+        }];
+        let (probed, _) =
+            migrate_probed(&*self.host, format.component, &format.migrations, &probe, &[]).await?;
+        self.ready.store(true, Ordering::Release);
+        if legacy_counted(&probed)? {
             SqlStore::shared(Arc::clone(&self.host)).migrate().await?;
             self.copy_legacy(usize::MAX).await?;
             self.drop_legacy().await?;
@@ -1065,7 +1080,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
             }],
         )
         .await?;
-        Ok(single(&legacy[0])?.map(|row| counter(row, 0)).transpose()? == Some(1))
+        legacy_counted(&legacy)
     }
 
     pub async fn copy_legacy(&mut self, limit: usize) -> Result<usize, StoreError> {

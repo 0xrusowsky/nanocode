@@ -319,15 +319,32 @@ pub async fn migrate_format_then<H: Sql + ?Sized>(
     migrations: &[Migration],
     then: &[SqlStatement<'_>],
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    migrate_probed(host, component, migrations, &[], then)
+        .await
+        .map(|(_, then)| then)
+}
+
+pub(crate) async fn migrate_probed<H: Sql + ?Sized>(
+    host: &H,
+    component: &'static str,
+    migrations: &[Migration],
+    probe: &[SqlStatement<'_>],
+    then: &[SqlStatement<'_>],
+) -> Result<(Vec<Vec<SqlRow>>, Vec<Vec<SqlRow>>), StoreError> {
     let mut last: Option<String> = None;
     loop {
-        match migrate_once(host, component, migrations, then).await {
+        let mut probed = Vec::with_capacity(probe.len());
+        match migrate_once(host, component, migrations, probe, then, &mut probed).await {
             Err(StoreError::Backend(text))
                 if created_concurrently(&text) && last.as_deref() != Some(text.as_str()) =>
             {
                 last = Some(text);
             }
-            answer => return answer,
+            answer => {
+                let answer = answer?;
+                assert_eq!(probed.len(), probe.len(), "each probe answers in the check");
+                return Ok((probed, answer));
+            }
         }
     }
 }
@@ -348,13 +365,18 @@ async fn migrate_once<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
     migrations: &[Migration],
+    probe: &[SqlStatement<'_>],
     then: &[SqlStatement<'_>],
+    probed: &mut Vec<Vec<SqlRow>>,
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
     let dialect = host.dialect();
-    let check = [
+    let check: Vec<_> = [
         statement(dialect, &CREATE_FORMATS, Vec::new()),
         statement(dialect, &READ_FORMAT, vec![component]),
-    ];
+    ]
+    .into_iter()
+    .chain(probe.iter().cloned())
+    .collect();
     let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
     let current = |results: &[Vec<SqlRow>]| -> Result<u64, StoreError> {
         Ok(match single(&results[1])? {
@@ -362,7 +384,9 @@ async fn migrate_once<H: Sql + ?Sized>(
             None => 0,
         })
     };
-    let stored = current(&schema_batch(host, &check).await?)?;
+    let mut checked = schema_batch(host, &check).await?;
+    let stored = current(&checked)?;
+    *probed = checked.split_off(2);
     if stored > u64::from(known) {
         return Err(StoreError::UnsupportedFormat {
             component,
