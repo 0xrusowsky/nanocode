@@ -3092,6 +3092,7 @@ impl JournalState {
             || checkpoint.format == INLINE_STATE_FORMAT
             || checkpoint.format == HEAD_STATE_FORMAT
             || checkpoint.format == RECEIPT_STATE_FORMAT
+                && !crate::sim::mutated(crate::sim::Mutation::StateFormatForgotten)
             || checkpoint.format == STEER_STATE_FORMAT
             || checkpoint.format == INDEX_STATE_FORMAT
             || checkpoint.format == STEER_INDEX_STATE_FORMAT
