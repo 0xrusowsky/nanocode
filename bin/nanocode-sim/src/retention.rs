@@ -39,10 +39,11 @@ pub enum RetentionMutation {
     RunsUnmerged,
     MergeDrops,
     BlobsUnpaged,
+    ColdArchiveIndexed,
 }
 
 impl RetentionMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::SkipsDrop,
         Self::DropsRetired,
@@ -51,6 +52,7 @@ impl RetentionMutation {
         Self::RunsUnmerged,
         Self::MergeDrops,
         Self::BlobsUnpaged,
+        Self::ColdArchiveIndexed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -69,6 +71,7 @@ impl RetentionMutation {
             Self::RunsUnmerged => "paged_root_runs_unmerged",
             Self::MergeDrops => "paged_root_merge_drops",
             Self::BlobsUnpaged => "paged_blobs_unpaged",
+            Self::ColdArchiveIndexed => "cold_archive_indexed",
         }
     }
 
@@ -90,6 +93,7 @@ impl RetentionMutation {
             Self::RunsUnmerged => Rule::RetiredRunsUnmerged,
             Self::MergeDrops => Rule::RetiredMergeDrops,
             Self::BlobsUnpaged => Rule::BlobsUnpaged,
+            Self::ColdArchiveIndexed => Rule::ColdArchiveIndexed,
         }
     }
 }

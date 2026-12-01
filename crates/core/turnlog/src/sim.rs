@@ -79,6 +79,7 @@ pub enum Mutation {
     HostUntyped,
     UnwrittenLayoutAccepted,
     BlobsUnpaged,
+    ColdArchiveIndexed,
     RespondedUnsnapshotted,
     SealUnverified,
     PartsSnapshotted,

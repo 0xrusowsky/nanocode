@@ -4394,6 +4394,18 @@ impl Fold {
     }
 
     pub(crate) fn archived_blobs(&self, keep_fact: u64) -> BTreeSet<String> {
+        if self.blob_cold.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::ColdArchiveIndexed)
+        {
+            return self
+                .stored
+                .keys()
+                .filter(|key| !key.contains('\n'))
+                .chain(self.bodies.keys())
+                .chain(self.ahead.keys())
+                .cloned()
+                .collect();
+        }
         let cut = self.fact_cut(keep_fact);
         self.blob_keys(|seq| seq >= cut)
             .into_iter()
