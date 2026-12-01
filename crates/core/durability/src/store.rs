@@ -627,6 +627,10 @@ pub trait StateStore: MaybeSend {
         None
     }
 
+    fn facts_only(&self) -> bool {
+        false
+    }
+
     fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
         None
     }
