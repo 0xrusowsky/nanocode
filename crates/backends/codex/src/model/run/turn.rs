@@ -1182,6 +1182,9 @@ impl ModelRun {
                 .then(|| session.exec_history());
             {
                 let tool_control = session.tools.control();
+                if !crate::sim::mutated(crate::sim::Mutation::SamplingSteerPreemptsCell) {
+                    preempt.mark_unchanged();
+                }
                 let tools = self.execute_model_tools(
                     &session.tools,
                     &mut session.conversation,
@@ -1200,7 +1203,7 @@ impl ModelRun {
                             let pending = steers.any(|steer| {
                                 steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
                             });
-                            if pending {
+                            if pending && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits) {
                                 tool_control.preempt_turn().await;
                             }
                         }

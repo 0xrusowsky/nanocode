@@ -54,10 +54,12 @@ pub enum CarryMutation {
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
+    CodexSamplingSteerPreemptsCell,
+    CodexToolSteerWaits,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -66,6 +68,8 @@ impl CarryMutation {
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
+        Self::CodexSamplingSteerPreemptsCell,
+        Self::CodexToolSteerWaits,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -84,6 +88,8 @@ impl CarryMutation {
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
+            Self::CodexSamplingSteerPreemptsCell => "codex_sampling_steer_preempts_cell",
+            Self::CodexToolSteerWaits => "codex_tool_steer_waits",
         }
     }
 
@@ -98,7 +104,9 @@ impl CarryMutation {
             | Self::CodexFactDropped
             | Self::GateDropped
             | Self::SteerWaitsRound
-            | Self::PassEndSkipsSteerRead => nanocode_durability::sim::Mutation::None,
+            | Self::PassEndSkipsSteerRead
+            | Self::CodexSamplingSteerPreemptsCell
+            | Self::CodexToolSteerWaits => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -106,6 +114,16 @@ impl CarryMutation {
         match self {
             Self::SteerWaitsRound => nanocode::claude::sim::Mutation::SteerWaitsRound,
             _ => nanocode::claude::sim::Mutation::None,
+        }
+    }
+
+    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
+        match self {
+            Self::CodexSamplingSteerPreemptsCell => {
+                nanocode_backend_codex::sim::Mutation::SamplingSteerPreemptsCell
+            }
+            Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
+            _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
 
@@ -508,7 +526,9 @@ async fn carry_turn(
         | CarryMutation::CodexFactDropped
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
-        | CarryMutation::PassEndSkipsSteerRead => {
+        | CarryMutation::PassEndSkipsSteerRead
+        | CarryMutation::CodexSamplingSteerPreemptsCell
+        | CarryMutation::CodexToolSteerWaits => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -868,6 +888,7 @@ struct Outcome {
 fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode_durability::sim::mutate(mutation.durability());
     nanocode::claude::sim::mutate(mutation.claude());
+    nanocode_backend_codex::sim::mutate(mutation.codex());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
     let mut stats = CarryStats {
         seeds: 1,
@@ -924,6 +945,14 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         Ok(calls) => {
             stats.model_calls += calls;
             digest = fnv(digest, format!("steer_order {calls}").as_bytes());
+        }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::steerpreempt::check(seed, &clock) {
+        Ok(calls) => {
+            stats.model_calls += calls;
+            digest = fnv(digest, format!("steer_preempt {calls}").as_bytes());
         }
         Err(error) => wrong.push(error),
     }

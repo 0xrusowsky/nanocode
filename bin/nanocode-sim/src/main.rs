@@ -92,6 +92,7 @@ mod spawnburst;
 mod stall;
 mod steercarry;
 mod steerorder;
+mod steerpreempt;
 mod steerread;
 mod store;
 mod streams;
