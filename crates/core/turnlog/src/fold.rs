@@ -1112,16 +1112,14 @@ impl Fold {
     }
 
     pub(crate) fn unlisted_interiors(&self) -> Vec<(String, Section)> {
-        if self.runs_writing() {
-            return Vec::new();
-        }
+        let written = if self.runs_writing() {
+            Vec::new()
+        } else {
+            self.writes()
+        };
         self.cold_interiors(
-            self.owners
-                .iter()
-                .filter(
-                    |(_, state)| matches!(state, Owner::Warm { delta, .. } if !delta.is_empty()),
-                )
-                .map(|(owner, _)| owner.as_str())
+            written
+                .into_iter()
                 .chain(self.unindexed().map(String::as_str)),
         )
     }
