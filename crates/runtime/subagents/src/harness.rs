@@ -15,7 +15,7 @@ use nanocode_agent_core::{
     Agent, NanocodeError, Result as AgentResult, SessionCheckpoint, TurnControl, TurnResult,
     TurnUsage,
 };
-use nanocode_sync::{Signal, mpsc, oneshot};
+use nanocode_sync::{Atom, Signal, mpsc, oneshot};
 use nanocode_trace::Instrument;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -38,6 +38,7 @@ pub(super) struct HarnessHandle {
     urgent: mpsc::UnboundedSender<Box<DeliveryCommand>>,
     side_questions: Arc<AtomicUsize>,
     closing: Arc<Signal>,
+    turn: Arc<Atom<Option<TurnControl>>>,
 }
 
 pub(super) struct SideQuestionLease(Arc<AtomicUsize>);
@@ -127,6 +128,7 @@ struct Harness {
     submitted: Option<nanocode_platform::Instant>,
     closing: Arc<Signal>,
     carried: BTreeSet<MessageId>,
+    turn: Arc<Atom<Option<TurnControl>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -244,6 +246,15 @@ impl HarnessHandle {
         drop(self.commands.try_send(Box::new(HarnessCommand::Submitted)));
     }
 
+    pub(super) async fn end_after_tools(&self) {
+        let Some(control) = self.turn.read(Option::clone) else {
+            return;
+        };
+        if let Err(error) = control.end_after_tools().await {
+            nanocode_trace::debug!(%error, "a subagent turn with a durable result runs until its grace ends");
+        }
+    }
+
     pub(super) async fn interrupt(&self) -> std::io::Result<()> {
         self.request(|response| HarnessCommand::Interrupt { response })
             .await
@@ -350,12 +361,14 @@ pub(super) fn spawn(
     let (deferred, deferred_receiver) = mpsc::unbounded_channel();
     let (urgent, urgent_receiver) = mpsc::unbounded_channel();
     let closing = Arc::new(Signal::new());
+    let turn = Arc::new(Atom::new(None));
     let handle = HarnessHandle {
         commands,
         deferred,
         urgent,
         side_questions: Arc::new(AtomicUsize::new(0)),
         closing: Arc::clone(&closing),
+        turn: Arc::clone(&turn),
     };
     let span = nanocode_trace::info_span!(
         "subagent.harness",
@@ -385,6 +398,7 @@ pub(super) fn spawn(
             parked: 0,
             submitted: None,
             closing,
+            turn,
         }
         .run()
         .instrument(span),
@@ -394,6 +408,11 @@ pub(super) fn spawn(
 
 impl Harness {
     async fn run(mut self) {
+        self.run_until_closed().await;
+        self.turn.set(None);
+    }
+
+    async fn run_until_closed(&mut self) {
         loop {
             match self.next_event().await {
                 HarnessEvent::Command(Some(command)) => {
@@ -453,7 +472,7 @@ impl Harness {
         let Ok(Some(call)) = agent.park().await else {
             return false;
         };
-        let Some(mut active) = self.active.take() else {
+        let Some(mut active) = self.take_active() else {
             return false;
         };
         drop((&mut active.result).await);
@@ -552,12 +571,24 @@ impl Harness {
             .map_err(std::io::Error::other)?;
         self.carry(&id, &session_id).await;
         self.contract = Contract::Delivered;
-        self.active = Some(ActiveTurn {
+        self.activate(ActiveTurn {
             control: turn.control(),
             result: platform::spawn(turn.result()),
             _capacity: capacity,
         });
         Ok(())
+    }
+
+    fn activate(&mut self, active: ActiveTurn) {
+        self.turn.set(Some(active.control.clone()));
+        self.active = Some(active);
+    }
+
+    /// Takes the active turn and drops the handle's copy of its control, which holds the
+    /// backend: a parked or closed agent must not stay alive through it.
+    fn take_active(&mut self) -> Option<ActiveTurn> {
+        self.turn.set(None);
+        self.active.take()
     }
 
     async fn next_event(&mut self) -> HarnessEvent {
@@ -959,7 +990,7 @@ impl Harness {
 
     async fn finish_active(&mut self) {
         self.submitted = None;
-        let Some(mut active) = self.active.take() else {
+        let Some(mut active) = self.take_active() else {
             return;
         };
         let result = (&mut active.result).await;
@@ -986,7 +1017,7 @@ impl Harness {
 
     async fn turn_finished(&mut self, result: Result<AgentResult<TurnResult>, TaskError>) {
         self.submitted = None;
-        let active = self.active.take();
+        let active = self.take_active();
         if let (Some(active), Ok(Ok(finished))) = (active, &result)
             && self.remind(active, finished.usage.clone()).await
         {
@@ -1017,7 +1048,7 @@ impl Harness {
             .await
         {
             Ok(turn) => {
-                self.active = Some(ActiveTurn {
+                self.activate(ActiveTurn {
                     control: turn.control(),
                     result: platform::spawn(turn.result()),
                     _capacity: active._capacity,

@@ -301,7 +301,7 @@ pub(super) fn start_turn<'a>(
         this.contract = Contract::Delivered;
         let control = turn.control();
         let result = platform::spawn(turn.result());
-        this.active = Some(ActiveTurn {
+        this.activate(ActiveTurn {
             control: control.clone(),
             result,
             _capacity: capacity,

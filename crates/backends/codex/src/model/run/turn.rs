@@ -914,6 +914,7 @@ impl ModelRun {
             mut preempt,
             instant_tool_steering,
             model_call_index,
+            ending,
         } = steering;
 
         let next_call = self.stats.model_calls + 1;
@@ -1211,6 +1212,19 @@ impl ModelRun {
                 }
             }
             self.prompt_cache.publish_live(None);
+            if ending.requested()
+                && pending_steers.is_empty()
+                && !steers.any(|steer| {
+                    steer.delivery.get() != crate::agent::execution::SteerDelivery::Withdrawn
+                })
+            {
+                nanocode_trace::info!(
+                    target: "nanocode",
+                    model_call_index = call_index,
+                    "turn ended after its tool batch at its owner's request"
+                );
+                return Ok(String::new());
+            }
             if let Some(notice) = self
                 .deadline
                 .as_ref()

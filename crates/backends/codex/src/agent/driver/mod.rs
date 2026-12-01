@@ -30,6 +30,7 @@ pub(super) struct AgentDriver {
     pub(super) execution: Execution,
 
     pub(super) initial_persisted: Option<oneshot::Sender<Result<()>>>,
+    pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
 }
 
 impl AgentDriver {
@@ -1428,6 +1429,10 @@ impl AgentDriver {
                             receiver: steer_rx,
                             retained: retained_steers,
                             model_call_index: Arc::clone(&model_call_index),
+                            ending: TurnEnding {
+                                requested: Arc::clone(&self.ending_turn),
+                                key: key.0,
+                            },
                         },
                         cancel_rx,
                         fork_snapshots,

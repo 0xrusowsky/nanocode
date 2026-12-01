@@ -485,6 +485,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
 
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>>;
 
+    fn end_after_tools(&self, _key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        unsupported("end_after_tools")
+    }
+
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         unsupported("cancel_active_turn")
     }

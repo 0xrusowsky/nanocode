@@ -122,6 +122,18 @@ pub(crate) struct TurnSteering {
     pub(crate) receiver: crate::agent::execution::SteerQueue,
     pub(crate) retained: Vec<QueuedSteer>,
     pub(crate) model_call_index: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) ending: TurnEnding,
+}
+
+pub(crate) struct TurnEnding {
+    pub(crate) requested: Arc<nanocode_sync::Atom<Option<u64>>>,
+    pub(crate) key: u64,
+}
+
+impl TurnEnding {
+    fn requested(&self) -> bool {
+        self.requested.read(|key| *key == Some(self.key))
+    }
 }
 
 pub(crate) enum ModelTurnOutcome {

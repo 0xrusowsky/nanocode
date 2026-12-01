@@ -5436,10 +5436,7 @@ impl Registry {
             .await?;
         let durable = match outcome {
             SubmissionOutcome::Accepted { .. } => match self.persist_durably(&root).await {
-                Ok(()) => {
-                    self.notify_submitted(session_id).await;
-                    true
-                }
+                Ok(()) => true,
                 Err(error) if is_fenced(&error) => {
                     nanocode_trace::debug!(%error, %root, "accepted subagent result is not journaled: another process owns the journal");
                     self.changed();
@@ -5453,6 +5450,9 @@ impl Registry {
             },
             SubmissionOutcome::Superseded => false,
         };
+        if matches!(outcome, SubmissionOutcome::Accepted { .. }) {
+            self.notify_submitted(session_id, durable).await;
+        }
         Ok((outcome, durable))
     }
 
@@ -5460,7 +5460,7 @@ impl Registry {
         journal::persist_durably(self, root_session_id).await
     }
 
-    async fn notify_submitted(&self, session_id: &str) {
+    async fn notify_submitted(&self, session_id: &str, durable: bool) {
         let session = session_id.to_owned();
         let harness = self
             .state
@@ -5472,7 +5472,12 @@ impl Registry {
             })
             .await;
         if let Some(harness) = harness {
-            harness.submitted();
+            if durable {
+                harness.submitted();
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::SubmitKeepsTurn) {
+                harness.end_after_tools().await;
+            }
         }
     }
 

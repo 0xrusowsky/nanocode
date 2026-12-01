@@ -299,6 +299,7 @@ default_table='
 1 canary_claude_identified_refused canary:8 --scenario host_interrupt --mutation claude_identified_refused
 1 canary_host_interrupt_ready_stops_root canary:8 --scenario host_interrupt --mutation ready_stops_root
 1 canary_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces
+1 canary_host_interrupt_submit_keeps_turn canary:8 --scenario host_interrupt --mutation submit_keeps_turn
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results

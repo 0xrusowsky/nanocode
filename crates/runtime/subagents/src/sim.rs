@@ -23,10 +23,11 @@ pub enum Mutation {
     RemoteConversationClaimed,
     ReadyStopsRoot,
     KeptRedelivered,
+    SubmitKeepsTurn,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -47,6 +48,7 @@ impl Mutation {
         Self::RemoteConversationClaimed,
         Self::ReadyStopsRoot,
         Self::KeptRedelivered,
+        Self::SubmitKeepsTurn,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -71,6 +73,7 @@ impl Mutation {
             Self::RemoteConversationClaimed => "subagents_remote_conversation_claimed",
             Self::ReadyStopsRoot => "subagents_ready_stops_root",
             Self::KeptRedelivered => "subagents_kept_redelivered",
+            Self::SubmitKeepsTurn => "subagents_submit_keeps_turn",
         }
     }
 }

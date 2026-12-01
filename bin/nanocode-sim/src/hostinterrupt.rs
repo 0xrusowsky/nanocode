@@ -74,15 +74,17 @@ pub enum HostInterruptMutation {
     ClaudeIdentifiedRefused,
     ReadyStopsRoot,
     CodexNudgeReplyReplaces,
+    SubmitKeepsTurn,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
         Self::CodexNudgeReplyReplaces,
+        Self::SubmitKeepsTurn,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -93,6 +95,7 @@ impl HostInterruptMutation {
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
+            Self::SubmitKeepsTurn => "submit_keeps_turn",
         }
     }
 
@@ -126,6 +129,7 @@ impl HostInterruptMutation {
         });
         nanocode_subagents::sim::mutate(match self {
             Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
+            Self::SubmitKeepsTurn => SubagentsMutation::SubmitKeepsTurn,
             _ => SubagentsMutation::None,
         });
     }
@@ -166,6 +170,10 @@ enum Backend {
 const BACKENDS: [Backend; 3] = [Backend::Claude, Backend::Codex, Backend::Gemini];
 
 impl Backend {
+    const fn ends_submitted_turns(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
     fn selection(self) -> ModelSelection {
         match self {
             Self::Claude => ModelSelection::new(HarnessFamily::Claude, CLAUDE_MODEL),
