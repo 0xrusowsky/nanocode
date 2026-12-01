@@ -23,7 +23,7 @@ use nanocode_code_mode::code_mode::{CellJournalSink, CellJournalUpdate};
 use nanocode_durability_core::{
     OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord,
 };
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Budget};
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
 
@@ -490,9 +490,18 @@ pub struct Fetched {
     pub rows: u64,
     pub bytes: u64,
     pub micros: u64,
+    pub budgeted: Budgeted,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Budgeted {
+    pub bytes_max: u64,
+    pub unbudgeted_rows: u64,
+    pub rows: u64,
 }
 
 const IDLE_WRITERS: usize = 3;
+const LOAD_BUDGET_PER_HELD_BYTE: u64 = 4;
 
 static WRITERS: AtomicUsize = AtomicUsize::new(IDLE_WRITERS);
 
@@ -511,8 +520,39 @@ async fn idle_jobs(
     Ok(())
 }
 
+async fn loaded_rows(host: &Host, shape: Shape, budget: Option<u64>) -> Result<(u64, u64), String> {
+    let log = opened(host, shape).await?;
+    if let Some(bytes_max) = budget {
+        nanocode::durability::MemoryBudgeted::set_memory_budget(&*log, Budget::bounded(bytes_max));
+    }
+    let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
+    let before = host.meter.cost();
+    sessions
+        .load(memory::SESSION)
+        .await
+        .map_err(|error| format!("the session does not load: {error}"))?;
+    let read = host.meter.cost().since(before, 0);
+    assert!(read.rows > 0, "a session load reads rows");
+    assert!(read.bytes > 0, "a session load reads bytes");
+    let held = read.bytes + read.rows * size_of::<(u64, String)>() as u64;
+    Ok((read.rows, held))
+}
+
+async fn budgeted_load(host: &Host, shape: Shape) -> Result<Budgeted, String> {
+    let (unbudgeted_rows, held) = loaded_rows(host, shape, None).await?;
+    let bytes_max = held * LOAD_BUDGET_PER_HELD_BYTE;
+    let (rows, _) = loaded_rows(host, shape, Some(bytes_max)).await?;
+    assert!(rows > 0, "a budgeted session load reads rows");
+    Ok(Budgeted {
+        bytes_max,
+        unbudgeted_rows,
+        rows,
+    })
+}
+
 async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetched, String> {
     let writers = WRITERS.load(Ordering::Relaxed);
+    let budgeted = budgeted_load(host, shape).await?;
     let live = memory::Heap::count().live;
     let log = opened(host, shape).await?;
     let sessions = nanocode::session_store(log.store()).map_err(|error| error.to_string())?;
@@ -583,6 +623,7 @@ async fn session_load(host: &Host, shape: Shape, rng: &mut Rng) -> Result<Fetche
         rows: read.rows,
         bytes: read.bytes,
         micros,
+        budgeted,
     })
 }
 
@@ -1091,6 +1132,18 @@ fn agent_fetched(rng: &mut Rng, world: &World, shape: Shape) {
                 ),
             );
         }
+        Ok((reopen, _)) if reopen.load.budgeted.rows > reopen.load.budgeted.unbudgeted_rows => {
+            flag(
+                &world.wrong,
+                format!(
+                    "warm: a session load after {} turns read {} rows under a memory budget of {} bytes, {LOAD_BUDGET_PER_HELD_BYTE}x the rows it reads, past the {} rows it read without a budget",
+                    wide.turns,
+                    reopen.load.budgeted.rows,
+                    reopen.load.budgeted.bytes_max,
+                    reopen.load.budgeted.unbudgeted_rows
+                ),
+            )
+        }
         Ok((reopen, _)) if reopen.load.decodes > reopen.load.decoded => flag(
             &world.wrong,
             format!(
@@ -1393,13 +1446,16 @@ pub fn main(args: &[String]) -> std::process::ExitCode {
             }) => {
                 if loaded {
                     println!(
-                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={} writers={} kept_after_load={} idle_rows={} idle_bytes={} loaded_heap_per_writer={} idle_heap_per_writer={} folded_per_writer={} cached_rows_per_writer={} held_per_writer={} held_of_idle_heap={:.2}",
+                        "LOAD turns={turns} mode={mode:?} load_ms={:.1} statements={} rows={} bytes={} linked_decodes={} range_calls={} budget_bytes={} unbudgeted_rows={} budgeted_rows={} writers={} kept_after_load={} idle_rows={} idle_bytes={} loaded_heap_per_writer={} idle_heap_per_writer={} folded_per_writer={} cached_rows_per_writer={} held_per_writer={} held_of_idle_heap={:.2}",
                         load.micros as f64 / 1000.0,
                         load.statements,
                         load.rows,
                         load.bytes,
                         load.decodes,
                         load.calls,
+                        load.budgeted.bytes_max,
+                        load.budgeted.unbudgeted_rows,
+                        load.budgeted.rows,
                         load.writers,
                         load.kept,
                         load.idle_rows,

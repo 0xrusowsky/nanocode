@@ -702,6 +702,7 @@ default_table='
 1 canary_thread_scope_ranges_chunked canary:16:1:2 --scenario thread_scope --mutation ranges_chunked
 1 canary_thread_scope_plains_unkept canary:16:1:2 --scenario thread_scope --mutation plains_unkept
 1 canary_thread_scope_plains_kept_after_load canary:16:1:2 --scenario thread_scope --mutation plains_kept_after_load
+1 canary_thread_scope_load_reads_dropped canary:16:1:2 --scenario thread_scope --mutation load_reads_dropped
 1 canary_thread_scope_decoded_kept_idle canary:16:1:2 --scenario thread_scope --mutation decoded_kept_idle
 1 canary_thread_scope_caches_uncounted canary:16:1:2 --scenario thread_scope --mutation caches_uncounted
 1 canary_thread_scope_agent_reopen_reads_history canary:16:1:2 --scenario thread_scope --mutation agent_reopen_reads_history

@@ -1480,6 +1480,7 @@ impl Plains {
 struct Reads {
     bytes: usize,
     covered: BTreeMap<u64, u64>,
+    held: Option<Reservation>,
     links: BTreeMap<u64, Vec<Range<u64>>>,
     rows: BTreeMap<u64, String>,
 }
@@ -1488,6 +1489,23 @@ impl Reads {
     fn held_bytes(&self) -> usize {
         let links = self.links.values().map(Vec::len).sum::<usize>();
         self.bytes + links * std::mem::size_of::<Range<u64>>()
+    }
+
+    fn reserved(&mut self, budget: &Budget) -> bool {
+        assert!(
+            budget.is_bounded(),
+            "only a budgeted read reserves its rows"
+        );
+        let bytes = self.held_bytes() as u64;
+        let held = self.held.get_or_insert_with(|| budget.empty());
+        if !held.try_grow(bytes) {
+            return false;
+        }
+        assert!(
+            held.bytes() >= bytes,
+            "kept read rows hold a reservation of at least their bytes"
+        );
+        true
     }
 
     fn chain(&self, row: u64, from: u64) -> Option<Vec<(u64, String)>> {
@@ -5019,10 +5037,11 @@ impl Writing {
                 None => self.batch_reserved(&budget, bytes).await,
             };
             values.extend(self.stored_batch(&batch[..taken]).await?);
-            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
+            drop(reserved);
+            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) && !self.load_keeps_reads()
+            {
                 self.writer.chains.reads = Reads::default();
             }
-            drop(reserved);
             start += taken;
         }
         assert!(
@@ -5034,6 +5053,16 @@ impl Writing {
         }
         self.writer.chains.streamed = true;
         Ok(values)
+    }
+
+    fn load_keeps_reads(&mut self) -> bool {
+        if self.loads.load(Ordering::Acquire) == 0
+            || crate::sim::mutated(crate::sim::Mutation::LoadReadsDropped)
+        {
+            return false;
+        }
+        let budget = self.writer.chains.plains.budget.clone();
+        self.writer.chains.reads.reserved(&budget)
     }
 
     async fn batch_reserved(&mut self, budget: &Budget, bytes: u64) -> Reservation {

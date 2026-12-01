@@ -101,6 +101,7 @@ pub enum Mutation {
     AheadEdited,
     AheadOrphaned,
     SplitReadsBoundWhole,
+    LoadReadsDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
