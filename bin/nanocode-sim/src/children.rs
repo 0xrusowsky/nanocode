@@ -33,6 +33,8 @@ pub const STEP_MS_MAX: u64 = 3_000;
 pub const CRASHES_MAX: u64 = 4;
 pub const CRASH_HORIZON_MS: u64 = 120_000;
 pub const RECOVERY_DELAY: Duration = Duration::from_secs(5);
+const CANCEL_HOLD: Duration = Duration::from_secs(30);
+const CANCEL_HOLD_POLL: Duration = Duration::from_millis(50);
 pub const KILL_AFTER_MS_MAX: u64 = 10_000;
 const QUEUED_SPAWNS_PPM: u64 = 500_000;
 const SPAWN_PPM: u64 = 500_000;
@@ -107,6 +109,7 @@ pub struct ChildFaults {
     pub crashes: Vec<u64>,
     pub kill_after: Duration,
     pub queued_spawns: bool,
+    pub cancel_unsent_once: bool,
 }
 
 impl ChildFaults {
@@ -129,6 +132,7 @@ impl ChildFaults {
                 crashes,
                 kill_after,
                 queued_spawns,
+                cancel_unsent_once: false,
             };
         }
         Self {
@@ -139,6 +143,15 @@ impl ChildFaults {
             crashes,
             kill_after,
             queued_spawns,
+            cancel_unsent_once: false,
+        }
+    }
+
+    pub fn cancel_unsent_once(seed: u64) -> Self {
+        Self {
+            crashes: Vec::new(),
+            cancel_unsent_once: true,
+            ..Self::of(seed, true)
         }
     }
 
@@ -236,6 +249,46 @@ impl Child {
 struct Disk {
     children: BTreeMap<Arc<str>, Child>,
     accepted: Vec<(String, String)>,
+    forced: ForcedCancel,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ForcedCancel {
+    target: Option<Arc<str>>,
+    pub unsent: u64,
+    pub resent: u64,
+    expired: bool,
+}
+
+impl ForcedCancel {
+    fn answer(&mut self, session: &Arc<str>, running: Option<&String>) -> Option<Fate> {
+        if self.target.as_ref() != Some(session) {
+            return None;
+        }
+        if self.unsent == 0 {
+            running?;
+            self.unsent += 1;
+            return Some(Fate::Unsent);
+        }
+        assert_eq!(
+            self.unsent, 1,
+            "the held child answers one cancel as unsent"
+        );
+        self.resent += 1;
+        None
+    }
+
+    fn holds(&self, session: &Arc<str>) -> bool {
+        self.resent == 0 && !self.expired && self.target.as_ref() == Some(session)
+    }
+
+    fn claim(&mut self, session: &Arc<str>) -> bool {
+        if self.target.is_some() {
+            return self.target.as_ref() == Some(session);
+        }
+        self.target = Some(Arc::clone(session));
+        true
+    }
 }
 
 pub struct ChildDisk(Slot<Disk>);
@@ -655,11 +708,47 @@ impl SimChildren {
         })
     }
 
+    async fn held(&self, session: &Arc<str>, label: &str) {
+        let Some(prefix) = self.world.cancel_target() else {
+            return;
+        };
+        if !label.starts_with(&prefix) {
+            return;
+        }
+        let claimed = self
+            .disk
+            .with(|disk| disk.forced.claim(session) && disk.forced.holds(session));
+        if !claimed {
+            return;
+        }
+        if !self.world.holds(&prefix) {
+            self.world.hold(label);
+        }
+        let started = self.clock.now_ns();
+        let bound_ns = u64::try_from(CANCEL_HOLD.as_nanos()).unwrap_or(u64::MAX);
+        while self.disk.with(|disk| disk.forced.holds(session)) {
+            if self.clock.now_ns().saturating_sub(started) >= bound_ns {
+                self.world
+                    .trace(&format!("child {label} hold for the forced cancel expired"));
+                self.disk.with(|disk| disk.forced.expired = true);
+                return;
+            }
+            nanocode_platform::sleep(CANCEL_HOLD_POLL).await;
+        }
+    }
+
+    pub fn forced_cancel(&self) -> ForcedCancel {
+        self.disk.with(|disk| disk.forced.clone())
+    }
+
     async fn turns(self: Arc<Self>, session: Arc<str>) {
         loop {
             let Some((request, revision, step, label)) = self.next(&session) else {
                 return;
             };
+            if self.faults.cancel_unsent_once {
+                self.held(&session, &label).await;
+            }
             self.world.count(|counts| counts.child_model_calls += 1);
             self.world.trace(&format!(
                 "child model {label} {request} step {:?}",
@@ -1081,6 +1170,21 @@ impl ChildHost for Host {
             let Some(request) = request_id else {
                 return Err(failed("a remote child cancels only an identified turn"));
             };
+            let forced = children.faults.cancel_unsent_once.then(|| {
+                children.disk.with(|disk| {
+                    let running = disk
+                        .children
+                        .get(&session_id)
+                        .and_then(|child| child.running.clone());
+                    disk.forced.answer(&session_id, running.as_ref())
+                })
+            });
+            if let Some(Some(fate)) = forced {
+                children.world.trace(&format!(
+                    "child {session_id} cancel {request} forced {fate:?}"
+                ));
+                return Err(failed("child_cancel never reached the child"));
+            }
             let fate = children.link().await;
             if fate == Fate::Unsent {
                 return Err(failed("child_cancel never reached the child"));

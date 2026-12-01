@@ -176,8 +176,8 @@ default_table='
 1 canary_child_conversation_claimed canary:300 --scenario runtime --children remote --mutation child-conversation-claimed
 1 canary_child_respawns_fresh canary:400 --scenario runtime --children remote --mutation child-respawns-fresh
 1 canary_child_delivery_fresh canary:1000 --scenario runtime --children remote --mutation child-delivery-fresh
-1 runtime_kv_remote_pinned_cancel_lost pass --scenario runtime --store kv --children remote --seed 1754
-1 canary_child_cancel_unretried canary:1 --scenario runtime --store kv --children remote --mutation child-cancel-unretried --seed 1754
+1 runtime_kv_remote_cancel_unsent pass:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once
+1 canary_child_cancel_unretried canary:16:16 --scenario runtime --store kv --children remote --child-cancel-unsent-once --mutation child-cancel-unretried
 4 runtime_log_remote pass --scenario runtime --store log --children remote
 1 canary_child_settles_lazily canary:100 --scenario runtime --children remote --mutation child-settles-lazily
 1 canary_hands_ack_before_store canary:100 --scenario hands --mutation ack_before_store

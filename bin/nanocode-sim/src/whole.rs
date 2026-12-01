@@ -43,6 +43,7 @@ pub const RESUBMITS_MAX: u64 = 8;
 pub const RESUBMIT_DELAY: Duration = Duration::from_secs(5);
 pub const CANCEL_TURN_PPM: u64 = 300_000;
 pub const CANCEL_POLL: Duration = Duration::from_millis(100);
+const FORCED_CANCEL_WAIT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const ENDPOINT: &str = "http://model.sim/v1";
@@ -134,6 +135,7 @@ pub struct WholeOptions {
     pub child_mutation: ChildMutation,
     pub store_mutation: Mutation,
     pub deferred_start: bool,
+    pub child_cancel_unsent_once: bool,
 }
 
 impl Default for WholeOptions {
@@ -148,6 +150,7 @@ impl Default for WholeOptions {
             child_mutation: ChildMutation::None,
             store_mutation: Mutation::None,
             deferred_start: false,
+            child_cancel_unsent_once: false,
         }
     }
 }
@@ -228,6 +231,12 @@ impl Shape {
         let cancel_turn = cancels
             .chance(CANCEL_TURN_PPM)
             .then(|| (cancels.range(0, roots - 1), cancels.range(0, turns - 1)));
+        let forced = options.child_cancel_unsent_once;
+        let (crashes, stop, cancel_turn) = if forced {
+            (Vec::new(), Stop::Cancel, None)
+        } else {
+            (crashes, stop, cancel_turn)
+        };
         Self {
             stop,
             stop_after,
@@ -241,7 +250,11 @@ impl Shape {
             wire: options.wire,
             cancel_turn,
             children: options.children,
-            child_faults: ChildFaults::of(seed, options.calm),
+            child_faults: if forced {
+                ChildFaults::cancel_unsent_once(seed)
+            } else {
+                ChildFaults::of(seed, options.calm)
+            },
             lost_acks: match store {
                 StoreKind::Log if !options.calm => {
                     Rng::derive(seed, "whole-lost-ack").range(0, LOST_ACK_PPM_MAX)
@@ -987,7 +1000,10 @@ async fn stop(
     if shape.stop == Stop::Never || client.stopped.get() {
         return Ok(());
     }
-    nanocode_platform::sleep(shape.stop_after).await;
+    match world.cancel_target() {
+        Some(prefix) => held(world, &prefix).await,
+        None => nanocode_platform::sleep(shape.stop_after).await,
+    }
     if client.stopped.replace(true) {
         return Ok(());
     }
@@ -1016,6 +1032,19 @@ async fn stop(
         world.trace(&format!("{:?} {session} returned", shape.stop));
     }
     Ok(())
+}
+
+async fn held(world: &World, prefix: &str) {
+    let started = nanocode_platform::now();
+    while !world.holds(prefix) {
+        if nanocode_platform::now().duration_since(started) >= FORCED_CANCEL_WAIT {
+            world.trace(&format!(
+                "no child of {prefix} was held for the forced cancel"
+            ));
+            return;
+        }
+        nanocode_platform::sleep(CANCEL_POLL).await;
+    }
 }
 
 async fn settled(runtime: &Nanocode, shape: &Shape, world: &World) -> Result<(), String> {
@@ -1177,6 +1206,23 @@ async fn verify(
         {
             world.wrong(format!("remote_turn_lost: {lost}"));
         }
+        if shape.child_faults.cancel_unsent_once {
+            let forced = children.forced_cancel();
+            world.trace(&format!(
+                "forced child cancel: unsent {} resent {}",
+                forced.unsent, forced.resent
+            ));
+            if forced.unsent == 0 {
+                world.wrong(
+                    "child_cancel_unsent_missed: no child cancel reached the held child".to_owned(),
+                );
+            } else if forced.resent == 0 {
+                world.wrong(
+                    "child_cancel_unretried: a child cancel the host never received was not sent again"
+                        .to_owned(),
+                );
+            }
+        }
     }
     drop(agents);
     runtime
@@ -1314,6 +1360,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let world = World::new(Arc::clone(&clock), options.verbose);
+    if shape.child_faults.cancel_unsent_once {
+        world.target_cancel(format!("{}.t0.", label_of(0)));
+    }
     if options.store_mutation == Mutation::PowerLossDropsAcceptance {
         world.hold_receipts();
     }

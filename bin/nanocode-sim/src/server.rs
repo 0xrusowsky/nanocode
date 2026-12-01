@@ -200,7 +200,7 @@ fn read(messages: &[Value]) -> Option<Conversation> {
     })
 }
 
-fn plan(seed: u64, agent: &Agent) -> Vec<Action> {
+fn plan(seed: u64, agent: &Agent, forced_spawn: bool) -> Vec<Action> {
     let mut rng = match agent {
         Agent::Root { label, turn } => Rng::derive(seed, &format!("plan {label} {turn}")),
         Agent::Child { label, .. } => Rng::derive(seed, &format!("plan {label}")),
@@ -220,7 +220,8 @@ fn plan(seed: u64, agent: &Agent) -> Vec<Action> {
         Agent::Root { .. } => 2,
         Agent::Child { depth, .. } => *depth,
     };
-    if depth > 0 && rng.chance(SPAWN_PPM) {
+    let spawns = rng.chance(SPAWN_PPM) || forced_spawn;
+    if depth > 0 && spawns {
         let count = rng.range(1, CHILDREN_MAX);
         actions.push(Action::Spawn(
             (0..count)
@@ -618,7 +619,13 @@ impl ModelServer {
             let input = json!({"code": code(&Action::Submit, label)});
             return tool_use(&tool_id, "exec", &input);
         }
-        let actions = plan(self.seed, &conversation.agent);
+        let forced = match &conversation.agent {
+            Agent::Root { label, turn } => {
+                self.world.cancel_target() == Some(format!("{label}.t{turn}."))
+            }
+            Agent::Child { .. } => false,
+        };
+        let actions = plan(self.seed, &conversation.agent, forced);
         let step = usize::try_from(conversation.steps).expect("a step count fits in usize");
         if let Some(action) = actions.get(step) {
             match action {

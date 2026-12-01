@@ -33,6 +33,8 @@ struct State {
     sent: BTreeMap<String, BTreeSet<u64>>,
     acked: BTreeMap<String, BTreeMap<u64, String>>,
     seen: BTreeMap<String, BTreeSet<(u64, u64)>>,
+    cancel_target: Option<String>,
+    held: BTreeSet<String>,
     cancelled: BTreeMap<String, BTreeSet<u64>>,
     receipts: BTreeSet<String>,
     durable_receipts: BTreeMap<String, u64>,
@@ -171,6 +173,27 @@ impl World {
                 .get(label)
                 .is_some_and(|seen| seen.contains(&(state.epoch, turn)))
         })
+    }
+
+    pub fn target_cancel(&self, prefix: String) {
+        assert!(
+            prefix.ends_with('.'),
+            "a cancel target names a turn's children"
+        );
+        self.with(|state| state.cancel_target = Some(prefix));
+    }
+
+    pub fn cancel_target(&self) -> Option<String> {
+        self.with(|state| state.cancel_target.clone())
+    }
+
+    pub fn hold(&self, label: &str) {
+        self.trace(&format!("child {label} held for the forced cancel"));
+        self.with(|state| state.held.insert(label.to_owned()));
+    }
+
+    pub fn holds(&self, prefix: &str) -> bool {
+        self.with(|state| state.held.iter().any(|label| label.starts_with(prefix)))
     }
 
     pub fn cancelled(&self, label: &str, turn: u64) {
