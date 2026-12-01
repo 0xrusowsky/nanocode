@@ -5364,15 +5364,30 @@ impl Writing {
 
     async fn stored_batch(&mut self, owners: &[String]) -> Result<Vec<Option<String>>, StoreError> {
         self.warm_owners(owners).await?;
-        let fold = &self.writer.fold;
-        let values = owners
-            .iter()
-            .map(|owner| fold.stored(owner).map(str::to_owned))
-            .collect::<Vec<_>>();
         let warmed = self.writer.fold.take_warmed();
-        if !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm) {
-            self.writer.fold.cool(&warmed);
+        let cooling = !crate::sim::mutated(crate::sim::Mutation::ReadKeepsWarm);
+        let last = owners
+            .iter()
+            .enumerate()
+            .map(|(at, owner)| (owner.as_str(), at))
+            .collect::<BTreeMap<_, _>>();
+        let fresh = warmed.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let fold = &mut self.writer.fold;
+        let mut values = Vec::with_capacity(owners.len());
+        for (at, owner) in owners.iter().enumerate() {
+            values.push(fold.stored(owner).map(str::to_owned));
+            if cooling && last.get(owner.as_str()) == Some(&at) && fresh.contains(owner.as_str()) {
+                fold.cool(std::slice::from_ref(owner));
+            }
         }
+        if cooling {
+            fold.cool(&warmed);
+        }
+        assert_eq!(
+            values.len(),
+            owners.len(),
+            "a batch reads one value per owner"
+        );
         Ok(values)
     }
 
