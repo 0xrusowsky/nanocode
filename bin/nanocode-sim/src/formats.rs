@@ -62,10 +62,11 @@ pub enum FormatsMutation {
     ConversionRepeats,
     ConversionOneWrite,
     NodeListsLeaves,
+    ProbeReadsPartitions,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -84,6 +85,7 @@ impl FormatsMutation {
         Self::ConversionRepeats,
         Self::ConversionOneWrite,
         Self::NodeListsLeaves,
+        Self::ProbeReadsPartitions,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -112,6 +114,7 @@ impl FormatsMutation {
             Self::ConversionRepeats => "conversion_repeats",
             Self::ConversionOneWrite => "conversion_one_write",
             Self::NodeListsLeaves => "node_lists_leaves",
+            Self::ProbeReadsPartitions => "probe_reads_partitions",
         }
     }
 
@@ -136,7 +139,8 @@ impl FormatsMutation {
             | Self::ConversionDropsId
             | Self::ConversionRepeats
             | Self::ConversionOneWrite
-            | Self::NodeListsLeaves => Rule::None,
+            | Self::NodeListsLeaves
+            | Self::ProbeReadsPartitions => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -165,7 +169,8 @@ impl FormatsMutation {
             | Self::ConversionDropsId
             | Self::ConversionRepeats
             | Self::ConversionOneWrite
-            | Self::NodeListsLeaves => Gate::Deployed,
+            | Self::NodeListsLeaves
+            | Self::ProbeReadsPartitions => Gate::Deployed,
         }
     }
 
@@ -191,6 +196,7 @@ impl FormatsMutation {
             Self::ConversionRepeats => durability_sim::Mutation::ConversionRepeats,
             Self::ConversionOneWrite => durability_sim::Mutation::ConversionOneWrite,
             Self::NodeListsLeaves => durability_sim::Mutation::NodeListsLeaves,
+            Self::ProbeReadsPartitions => durability_sim::Mutation::ProbeReadsPartitions,
         }
     }
 
@@ -214,6 +220,7 @@ pub struct FormatsStats {
     pub paged_head_bytes: u64,
     pub paged_probe_pages: u64,
     pub paged_round_trips: u64,
+    pub paged_probe_bytes: u64,
     pub converted_bytes: u64,
     pub paced_write_bytes: u64,
     pub paced_converted_bytes: u64,
@@ -237,6 +244,9 @@ impl FormatsStats {
         }
         if other.paged_round_trips > self.paged_round_trips {
             self.paged_round_trips = other.paged_round_trips;
+        }
+        if other.paged_probe_bytes > self.paged_probe_bytes {
+            self.paged_probe_bytes = other.paged_probe_bytes;
         }
         if other.converted_bytes > self.converted_bytes {
             self.converted_bytes = other.converted_bytes;

@@ -17,14 +17,18 @@ use crate::{
 };
 
 const STATE: &str = "sealed-head";
-const POINTS: [u64; 5] = [40, 220, 1_000, 4_200, 30_000];
+const POINTS: [u64; 6] = [40, 220, 1_000, 4_200, 30_000, 200_000];
 const ADVANCES: u64 = 3;
 const WINDOW: u64 = 16;
 const GROWTH_MAX: u64 = 2;
 const STEER_PPM: u64 = 200_000;
 const FANOUT: u64 = 16;
-const SPINE_BATCHES: u64 = 2;
-const DESCENT_BATCHES: u64 = 1;
+const SPINE_TRIPS: u64 = 1;
+const PARTITION_TRIPS: u64 = 1;
+const DESCENT_TRIPS: u64 = 2;
+const NEW_TRIPS: u64 = SPINE_TRIPS + PARTITION_TRIPS;
+const SEALED_TRIPS: u64 = NEW_TRIPS + DESCENT_TRIPS;
+const PROBE_BYTES: u64 = 64 * 1024;
 const CONVERTED: u64 = FANOUT * FANOUT + POINTS[0];
 const CONTINUED: u64 = 2 * FANOUT * FANOUT + FANOUT;
 const PACED: u64 = 30_000;
@@ -35,6 +39,7 @@ struct Metered {
     ahead: HashMap<String, String>,
     widest: u64,
     written: u64,
+    read: u64,
 }
 
 impl Metered {
@@ -60,7 +65,11 @@ impl StateStore for Metered {
     ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
         Box::pin(async move {
             let stored = self.store.read_record(state_id, key).await?;
-            Ok(stored.or_else(|| self.ahead.get(key).cloned()))
+            let value = stored.or_else(|| self.ahead.get(key).cloned());
+            self.read += value
+                .as_ref()
+                .map_or(0, |value| (key.len() + value.len()) as u64);
+            Ok(value)
         })
     }
 
@@ -71,15 +80,24 @@ impl StateStore for Metered {
     ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
         Box::pin(async move {
             let stored = self.store.read_records(state_id, keys).await?;
-            Ok(stored
+            let values: Vec<Option<String>> = stored
                 .into_iter()
                 .zip(keys)
                 .map(|(value, key)| value.or_else(|| self.ahead.get(key).cloned()))
-                .collect())
+                .collect();
+            self.read += values
+                .iter()
+                .zip(keys)
+                .filter_map(|(value, key)| Some((key.len() + value.as_ref()?.len()) as u64))
+                .sum::<u64>();
+            Ok(values)
         })
     }
 
-    fn peek<'a>(&'a mut self, state_id: &'a str) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
         self.store.peek(state_id)
     }
 
@@ -168,6 +186,7 @@ async fn open(rng: &mut Rng, turns: u64) -> Result<Live, String> {
             ahead: HashMap::new(),
             widest: 0,
             written: 0,
+            read: 0,
         },
         owner,
         journal: JournalState::default(),
@@ -182,6 +201,17 @@ async fn open(rng: &mut Rng, turns: u64) -> Result<Live, String> {
 async fn write(live: &mut Live, transition: Transition) -> Result<(u64, u64), String> {
     let held = live.journal.revision();
     let revision = held + 1;
+    let admitted = match &transition {
+        Transition::OperationAccepted { operation_id, .. } => Some(operation_id),
+        Transition::SteerAccepted { message_id, .. } => message_id.as_ref(),
+        _ => None,
+    };
+    if let Some(id) = admitted {
+        live.journal
+            .probe_receipts(&mut live.store, STATE, &mut HashSet::new(), id)
+            .await
+            .map_err(|error| format!("sealed head: a probe for {id} reads: {error}"))?;
+    }
     live.journal
         .apply_transition(revision, transition)
         .map_err(|error| format!("sealed head: a transition applies: {error}"))?;
@@ -291,14 +321,24 @@ async fn cold(live: &mut Live) -> Result<JournalState, String> {
         .map_err(|error| format!("sealed head: the stored head opens: {error}"))
 }
 
-async fn probe(live: &mut Live, id: &str) -> Result<(JournalState, u64, u64), String> {
+async fn probe(live: &mut Live, id: &str) -> Result<(JournalState, u64, u64, u64), String> {
     let mut state = cold(live).await?;
     let before = durability_sim::record_reads();
+    let read = live.store.read;
     let pages = state
         .probe_receipts(&mut live.store, STATE, &mut HashSet::new(), id)
         .await
         .map_err(|error| format!("sealed head: a probe for {id} reads: {error}"))?;
-    Ok((state, pages, durability_sim::record_reads() - before))
+    Ok((
+        state,
+        pages,
+        durability_sim::record_reads() - before,
+        live.store.read - read,
+    ))
+}
+
+fn new_pages(sealed: u64) -> u64 {
+    2 * levels(sealed) - 1
 }
 
 async fn hydrate(live: &mut Live) -> Result<(), String> {
@@ -316,12 +356,11 @@ async fn hydrate(live: &mut Live) -> Result<(), String> {
 }
 
 async fn refuses(live: &mut Live, operation_id: &str, sealed: u64) -> Result<(u64, u64), String> {
-    let (state, pages, reads) = probe(live, operation_id).await?;
-    let pages_bound = levels(sealed) + DESCENT_BATCHES;
-    if pages > pages_bound || reads > SPINE_BATCHES + DESCENT_BATCHES {
+    let (state, pages, reads, _) = probe(live, operation_id).await?;
+    let pages_bound = new_pages(sealed) + DESCENT_TRIPS;
+    if pages > pages_bound || reads > SEALED_TRIPS {
         return Err(format!(
-            "sealed head: a cold admission of sealed {operation_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips, over {pages_bound} pages in {}",
-            SPINE_BATCHES + DESCENT_BATCHES
+            "sealed head: a cold admission of sealed {operation_id} after {sealed} sealed operations reads {pages} pages in {reads} round trips, over {pages_bound} pages in {SEALED_TRIPS}"
         ));
     }
     if state.operation(operation_id).is_none() || !state.receipts_exclude(operation_id) {
@@ -346,13 +385,13 @@ async fn refuses(live: &mut Live, operation_id: &str, sealed: u64) -> Result<(u6
 }
 
 async fn steer_found(live: &mut Live, message_id: &str, sealed: u64) -> Result<u64, String> {
-    let (state, pages, reads) = probe(live, message_id).await?;
+    let (state, pages, reads, _) = probe(live, message_id).await?;
     let found = state
         .operations()
         .values()
         .any(|operation| operation.steer_receipts.contains_key(message_id));
-    if pages > levels(sealed) + DESCENT_BATCHES
-        || reads > SPINE_BATCHES + DESCENT_BATCHES
+    if pages > new_pages(sealed) + DESCENT_TRIPS
+        || reads > SEALED_TRIPS
         || !found
         || !state.receipts_exclude_steer(message_id)
     {
@@ -363,19 +402,20 @@ async fn steer_found(live: &mut Live, message_id: &str, sealed: u64) -> Result<u
     Ok(reads)
 }
 
-async fn excludes_fresh(live: &mut Live, sealed: u64) -> Result<u64, String> {
+async fn excludes_fresh(live: &mut Live, sealed: u64) -> Result<(u64, u64), String> {
     let fresh = format!("fresh-{sealed}");
-    let (state, pages, reads) = probe(live, &fresh).await?;
-    if pages > levels(sealed)
-        || reads > SPINE_BATCHES
+    let (state, pages, reads, bytes) = probe(live, &fresh).await?;
+    if pages > new_pages(sealed)
+        || reads > NEW_TRIPS
+        || bytes > PROBE_BYTES
         || !state.receipts_exclude(&fresh)
         || state.operation(&fresh).is_some()
     {
         return Err(format!(
-            "sealed head: a cold admission of new operation {fresh} after {sealed} sealed operations reads {pages} pages in {reads} round trips and is not excluded"
+            "sealed head: a cold admission of new operation {fresh} after {sealed} sealed operations reads {pages} pages ({bytes} bytes, bound {PROBE_BYTES}) in {reads} round trips and is not excluded"
         ));
     }
-    Ok(reads)
+    Ok((reads, bytes))
 }
 
 async fn reopen(live: &mut Live, sealed: u64) -> Result<(), String> {
@@ -386,7 +426,7 @@ async fn reopen(live: &mut Live, sealed: u64) -> Result<(), String> {
         .await
         .map_err(|error| format!("sealed head: the receipt spine is read: {error}"))?;
     let reads = durability_sim::record_reads() - before;
-    if reads > SPINE_BATCHES {
+    if reads > SPINE_TRIPS {
         return Err(format!(
             "sealed head: a cold load after {sealed} sealed operations reads the receipt spine in {reads} round trips"
         ));
@@ -400,7 +440,7 @@ async fn dedupes(
     live: &mut Live,
     sealed: u64,
     stats: &mut FormatsStats,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let sampled = format!("op-{}", rng.below(sealed));
     let mut reads = 0;
     for operation_id in ["op-0".to_owned(), sampled] {
@@ -411,9 +451,12 @@ async fn dedupes(
     if let Some(message_id) = live.steers.first().cloned() {
         reads = reads.max(steer_found(live, &message_id, sealed).await?);
     }
-    reads = reads.max(excludes_fresh(live, sealed).await?);
+    let (fresh, bytes) = excludes_fresh(live, sealed).await?;
+    reads = reads.max(fresh);
     stats.paged_round_trips = stats.paged_round_trips.max(reads);
-    reopen(live, sealed).await
+    stats.paged_probe_bytes = stats.paged_probe_bytes.max(bytes);
+    reopen(live, sealed).await?;
+    Ok(bytes)
 }
 
 async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
@@ -429,6 +472,7 @@ async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
     dedupes(rng, &mut live, sealed, stats).await?;
     let per_level = spine_ref_bytes()?;
     let mut first: Option<Point> = None;
+    let mut first_probe: Option<(u64, u64)> = None;
     for point in POINTS {
         let mut head = base.head;
         let mut window = (0, 0);
@@ -465,7 +509,15 @@ async fn paged(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
         } else {
             first = Some(at);
         }
-        dedupes(rng, &mut live, sealed, stats).await?;
+        let bytes = dedupes(rng, &mut live, sealed, stats).await?;
+        let (from, read) = *first_probe.get_or_insert((sealed, bytes));
+        if u128::from(bytes).pow(2) * u128::from(from)
+            > u128::from(read).pow(2) * u128::from(sealed)
+        {
+            return Err(format!(
+                "sealed head: a cold probe for a new id reads {bytes} bytes after {sealed} sealed operations, more than the square root growth from {read} after {from}"
+            ));
+        }
     }
     Ok(())
 }
@@ -517,7 +569,7 @@ async fn converted(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String
     for number in sealed..CONTINUED {
         turn(rng, &mut live, number).await?;
     }
-    dedupes(rng, &mut live, CONTINUED, stats).await
+    dedupes(rng, &mut live, CONTINUED, stats).await.map(|_| ())
 }
 
 async fn sealed(live: &mut Live, number: u64) -> Result<(), String> {
@@ -573,7 +625,7 @@ async fn paced(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
     let sealed = PACED + 1;
     let mut trips = 0;
     for operation_id in ["op-0".to_owned(), format!("op-{}", rng.below(PACED))] {
-        let (mut state, _, reads) = probe(&mut live, &operation_id).await?;
+        let (mut state, _, reads, _) = probe(&mut live, &operation_id).await?;
         trips = trips.max(reads);
         let again = state.apply_transition(
             state.revision() + 1,
@@ -582,22 +634,17 @@ async fn paced(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
                 input: encoded(format!("again {operation_id}"))?,
             },
         );
-        if again.is_ok()
-            || !state.receipts_exclude(&operation_id)
-            || reads > SPINE_BATCHES + DESCENT_BATCHES
-        {
+        if again.is_ok() || !state.receipts_exclude(&operation_id) || reads > SEALED_TRIPS {
             return Err(format!(
-                "sealed head: sealed operation {operation_id} is not refused from a cold probe in at most {} round trips after converting {sealed} sealed operations ({reads})",
-                SPINE_BATCHES + DESCENT_BATCHES
+                "sealed head: sealed operation {operation_id} is not refused from a cold probe in at most {SEALED_TRIPS} round trips after converting {sealed} sealed operations ({reads})"
             ));
         }
     }
     let fresh = format!("fresh-{sealed}");
-    let (state, _, reads) = probe(&mut live, &fresh).await?;
-    if !state.receipts_exclude(&fresh) || state.operation(&fresh).is_some() || reads > SPINE_BATCHES
-    {
+    let (state, _, reads, _) = probe(&mut live, &fresh).await?;
+    if !state.receipts_exclude(&fresh) || state.operation(&fresh).is_some() || reads > NEW_TRIPS {
         return Err(format!(
-            "sealed head: new operation {fresh} is not excluded from a cold probe in at most {SPINE_BATCHES} round trips after converting {sealed} sealed operations ({reads})"
+            "sealed head: new operation {fresh} is not excluded from a cold probe in at most {NEW_TRIPS} round trips after converting {sealed} sealed operations ({reads})"
         ));
     }
     stats.paced_round_trips = stats.paced_round_trips.max(trips.max(reads));

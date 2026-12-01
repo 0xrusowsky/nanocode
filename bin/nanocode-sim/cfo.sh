@@ -534,8 +534,8 @@ default_table='
 4 spawn_burst_child_placement pass --scenario spawn_burst --invariant child_placement
 1 spawn_burst_plain pass --scenario spawn_burst --wiring plain
 1 canary_spawn_burst_facade_only_child_scope canary:16 --scenario spawn_burst --mutation facade_only_child_scope --invariant child_placement
-4 formats pass --scenario formats
-1 formats_twice pass --scenario formats --twice
+4 formats pass:8:1 --scenario formats
+1 formats_twice pass:8:1 --scenario formats --twice
 1 canary_formats_writes_unreleased_format canary:8 --scenario formats --mutation writes_unreleased_format
 1 canary_formats_state_format_unreleased_default canary:8 --scenario formats --mutation state_format_unreleased_default
 1 canary_formats_row_tail_unreleased_default canary:8 --scenario formats --mutation row_tail_unreleased_default
@@ -553,6 +553,7 @@ default_table='
 1 canary_formats_conversion_repeats canary:8 --scenario formats --mutation conversion_repeats
 1 canary_formats_conversion_one_write canary:8 --scenario formats --mutation conversion_one_write
 1 canary_formats_node_lists_leaves canary:8 --scenario formats --mutation node_lists_leaves
+1 canary_formats_probe_reads_partitions canary:8 --scenario formats --mutation probe_reads_partitions
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 1 canary_memory_model_out_inline canary:2:2 --scenario memory --mutation model_out_inline
 1 canary_memory_budget_overrun canary:1:1 --scenario memory --mutation budget_overrun

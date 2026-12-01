@@ -33,6 +33,7 @@ pub enum Mutation {
     ConversionRepeats,
     ConversionOneWrite,
     NodeListsLeaves,
+    ProbeReadsPartitions,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
