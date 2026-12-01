@@ -75,10 +75,11 @@ pub enum AgentsMutation {
     ScopeLocksKept,
     RestoreFailureCached,
     CapacityUntyped,
+    KeptRedelivered,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -100,6 +101,7 @@ impl AgentsMutation {
         Self::ScopeLocksKept,
         Self::RestoreFailureCached,
         Self::CapacityUntyped,
+        Self::KeptRedelivered,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -131,6 +133,7 @@ impl AgentsMutation {
             Self::ScopeLocksKept => "scope_locks_kept",
             Self::RestoreFailureCached => "restore_failure_cached",
             Self::CapacityUntyped => "capacity_untyped",
+            Self::KeptRedelivered => "kept_redelivered",
         }
     }
 
@@ -1288,6 +1291,120 @@ async fn routed_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> 
     Ok(())
 }
 
+const KEPT_SESSION: &str = "kept-once";
+
+async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    let root = AgentHandle::new(
+        KEPT_SESSION,
+        simulated_model(),
+        Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
+    );
+    let tools =
+        nanocode_subagents::install_tools(WaitTools::default(), root.clone(), Arc::clone(&registry))
+            .map_err(shown)?;
+    let child = format!("child-{}", ledger.counts().spawned);
+    let [id] = nanocode_subagents::start_agents(&root, &registry, KEPT_SESSION, tasks(1))
+        .await
+        .map_err(|error| format!("start_agents for the kept result check failed: {error}"))?
+        .into_iter()
+        .map(|report| report.agent_id)
+        .collect::<Vec<_>>()[..]
+    else {
+        return Err("start_agents started other than one agent for one task".to_owned());
+    };
+    let (_, input) = ledger
+        .pending_turn(&child)
+        .ok_or_else(|| format!("agent {id} has no running turn to submit from"))?;
+    let revision = input["instruction_revision"].as_u64();
+    let submit = tools
+        .inner
+        .iter()
+        .find(|tool| tool.definition().name() == "submit_result")
+        .ok_or("the subagent tools have no submit_result")?;
+    let context =
+        ToolContext::new("sim", &child, "submit", &[], 1000).with_instruction_revision(revision);
+    submit
+        .execute(
+            ToolInput::Function(
+                serde_json::value::to_raw_value(&serde_json::json!({"output": "kept"}))
+                    .map_err(shown)?,
+            ),
+            context,
+        )
+        .await
+        .map_err(|error| format!("agent {id}'s submit_result failed: {error:?}"))?;
+    let poll = Duration::from_millis(shape.script.step_latency_ms_min);
+    let settled = async || -> Result<AgentStatus, String> {
+        loop {
+            let listed = registry
+                .directory(KEPT_SESSION, true, false)
+                .await
+                .map_err(shown)?;
+            if let Some(entry) = listed.iter().find(|entry| entry.agent_id == id)
+                && !entry.status.is_active()
+            {
+                return Ok(entry.status.clone());
+            }
+            nanocode_platform::sleep(poll).await;
+        }
+    };
+    let status = settled().await?;
+    if !matches!(status, AgentStatus::Completed { .. }) {
+        return Err(format!(
+            "agent {id} ended {status:?} after its submit_result was accepted"
+        ));
+    }
+    let (parent, events) = ledger.agent(KEPT_SESSION, simulated_model());
+    let first = registry.deliver_completions(&parent, KEPT_SESSION).await;
+    if !first
+        .iter()
+        .any(|(routed, result)| *routed == id && matches!(result, Ok(true)))
+    {
+        return Err(format!(
+            "agent {id}'s completion was not routed to the parent: {first:?}"
+        ));
+    }
+    registry
+        .send_message(
+            KEPT_SESSION,
+            None,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            "follow-up".to_owned(),
+        )
+        .await
+        .map_err(|error| format!("a message to completed agent {id} failed: {error}"))?;
+    nanocode_platform::sleep(poll).await;
+    let status = settled().await?;
+    if !matches!(status, AgentStatus::Completed { .. }) {
+        return Err(format!(
+            "agent {id} ended {status:?} after a follow-up turn that kept its result"
+        ));
+    }
+    if ledger.pending_turn(KEPT_SESSION).is_none() {
+        return Err(format!(
+            "the parent read agent {id}'s completion before its follow-up turn ended"
+        ));
+    }
+    let turn = Duration::from_millis(shape.script.steps_max * shape.script.step_latency_ms_max);
+    nanocode_platform::sleep(turn).await;
+    let again = registry.deliver_completions(&parent, KEPT_SESSION).await;
+    if let Some((_, result)) = again.iter().find(|(routed, _)| *routed == id) {
+        return Err(format!(
+            "a follow-up turn of agent {id} that kept its result while the parent's run held its unread completion sent that result to the parent again: {result:?}"
+        ));
+    }
+    control
+        .close_all(KEPT_SESSION)
+        .await
+        .map_err(|error| format!("close_all after the kept result check failed: {error}"))?;
+    drop((registry, updates, parent, events, root));
+    Ok(())
+}
+
 const ORDER_SESSION: &str = "scope-order";
 
 async fn scoped_in_order(ledger: &Arc<Ledger>) -> Result<(), String> {
@@ -1611,6 +1728,8 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("redelivered");
     routed_once(shape, ledger).await?;
     ledger.trace("routed once");
+    kept_once(shape, ledger).await?;
+    ledger.trace("kept once");
     scoped_in_order(ledger).await?;
     ledger.trace("scoped in order");
     restored_once(ledger).await?;
@@ -1674,6 +1793,9 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::CapacityUntyped {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::CapacityUntyped);
+    }
+    if mutation == AgentsMutation::KeptRedelivered {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::KeptRedelivered);
     }
     let shape = Shape::of(seed, mutation);
     let clock = Clock::new();

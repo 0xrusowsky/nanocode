@@ -169,18 +169,26 @@ pub(super) fn harness_turn_finished<'a>(
                     .harness()
                     .cloned()
                     .filter(|_| registry.begin_pending_checkpoint(root_session_id));
+                let unread = session
+                    .completion
+                    .revision()
+                    .filter(|_| kept && session.settled_revision.is_some())
+                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::KeptRedelivered));
                 let delivered = (session.settled_revision == Some(settled)
                     || (kept && session.settled_revision.is_some()))
                     && session.completion == Completion::None;
-                session.settled_revision = Some(settled);
-
-                let completion = (session.status.wakes_parent()
-                    && session.descriptor.parent.is_none()
-                    && !delivered)
-                    .then_some(settled);
-                if let Some(revision) = completion {
-                    session.settle_completion(revision);
-                }
+                let wakes = session.status.wakes_parent() && session.descriptor.parent.is_none();
+                let completion = match unread {
+                    Some(revision) => wakes.then_some(revision),
+                    None => {
+                        session.settled_revision = Some(settled);
+                        let completion = (wakes && !delivered).then_some(settled);
+                        if let Some(revision) = completion {
+                            session.settle_completion(revision);
+                        }
+                        completion
+                    }
+                };
                 Some((
                     session.status.clone(),
                     completion,
