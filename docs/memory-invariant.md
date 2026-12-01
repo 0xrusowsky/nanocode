@@ -80,7 +80,7 @@ Backends (`BACKENDS`): `claude`, `codex`. Modes (`MODES`):
 | `reload` | Each turn reopens the session with `open_session` (durable reload mid-session) |
 | `replay` | After each turn, reopen and resubmit the same request id: the completed step replays without a model call |
 | `warm` | The `log` session, reopened before turns `T/16`, `T/4`, `T/2` and `T` of `T + 1`: a reopen above `reopen_bytes` breaches `REOPEN`, and a later reopen above twice the first breaches `FLAT` |
-| `log` | One live session over the turn log (`OneLog`, the host's legacy path) on a disk-backed log host with Cloudflare's row limit |
+| `log` | One live session over the turn log (`OneLog`, the host's legacy path) on a disk-backed log host with Cloudflare's row limit and the host's chain bound of one codec window (`CHAIN_WINDOW_BYTES`) |
 
 There is no unpaged mode: every runtime has a durable store (the default is a home JSONL store), and Claude durable policies always page messages.
 

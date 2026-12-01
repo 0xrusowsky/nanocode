@@ -1257,6 +1257,7 @@ async fn logged(
     )?);
     let policy = Policy {
         max_row_bytes: (!options.rows_unsplit).then_some(limit - key),
+        chain_bytes_max: Some(nanocode::turnlog::CHAIN_WINDOW_BYTES),
         snapshot_ratio: 1,
         ..Policy::default()
     };
