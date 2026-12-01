@@ -5343,6 +5343,25 @@ impl State {
         };
         let _ = events.publish_next(kind, Arc::from(payload));
     }
+    fn emit_shared<T: Serialize>(
+        &self,
+        events: &AgentEventPublisher,
+        kind: AgentEventKind,
+        payload: T,
+    ) {
+        if crate::sim::mutated(crate::sim::Mutation::ToolCallCopied) {
+            self.emit(events, kind, payload);
+            return;
+        }
+        let event = event::InTurn {
+            payload,
+            turn_id: events.turn_id().unwrap_or(events.request_id()),
+        };
+        let Ok(payload) = serde_json::value::to_shared_raw_value(&event) else {
+            return;
+        };
+        let _ = events.publish_next(kind, payload);
+    }
     fn model(&self) -> String {
         self.model.clone()
     }

@@ -98,6 +98,41 @@ where
     Ok(RawValue::from_owned(json_string.into_boxed_str()))
 }
 
+struct Counted(usize);
+
+impl crate::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> crate::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> crate::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serializes `value` into one shared allocation of its exact length: it measures the JSON,
+/// allocates the shared buffer once and writes into it, so no second copy of the JSON is ever
+/// held beside the result, as `Arc::from(to_raw_value(value)?)` holds one.
+pub fn to_shared_raw_value<T>(value: &T) -> Result<alloc::sync::Arc<RawValue>, Error>
+where
+    T: ?Sized + Serialize,
+{
+    let mut counted = Counted(0);
+    tri!(crate::to_writer(&mut counted, value));
+    let mut bytes: alloc::sync::Arc<[u8]> = core::iter::repeat_n(0_u8, counted.0).collect();
+    let mut left = &mut alloc::sync::Arc::get_mut(&mut bytes).expect("a new buffer is unique")[..];
+    tri!(crate::to_writer(&mut left, value));
+    assert!(left.is_empty(), "a serialization fills its measured length");
+    let json = core::str::from_utf8(&bytes).expect("serde_json writes UTF-8");
+    assert_eq!(json.len(), counted.0, "a shared value holds its measured JSON");
+    let raw = alloc::sync::Arc::into_raw(bytes);
+    // SAFETY: the bytes are valid UTF-8, checked above, so they are a `str`; `str` has the
+    // layout of `[u8]` and `RawValue` is `repr(transparent)` over `str`, so the pointer keeps
+    // its length and its allocation's layout.
+    Ok(unsafe { alloc::sync::Arc::from_raw(raw as *const RawValue) })
+}
+
 pub const TOKEN: &str = "$serde_json::private::RawValue";
 
 impl Serialize for RawValue {

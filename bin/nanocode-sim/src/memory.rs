@@ -100,7 +100,7 @@ const PROFILES: &[Profile] = &[
         }),
     },
     Profile {
-        name: "record",
+        name: RECORD_PROFILE,
         results: (200, 2 << 10),
         thought: Some(Thought {
             thinking: (4 << 20, 4 << 20),
@@ -119,6 +119,7 @@ const PROFILES: &[Profile] = &[
     },
 ];
 const RESPONSE_PROFILE: &str = "response";
+const RECORD_PROFILE: &str = "record";
 const GATE: &str = include_str!("../memory-gate.txt");
 const STEP_TRANSIENT_ALLOC: &str = "step_transient_alloc";
 const MODEL_OUT_INLINE: &str = "model_out_inline";
@@ -374,9 +375,17 @@ impl Gated {
     }
 
     fn responds(&self) -> bool {
+        self.profiled(RESPONSE_PROFILE)
+    }
+
+    fn profiled(&self, name: &str) -> bool {
         self.case
             .profile
-            .is_some_and(|profile| profile.name == RESPONSE_PROFILE)
+            .is_some_and(|profile| profile.name == name)
+    }
+
+    fn reads_back(&self) -> bool {
+        self.case.turns != Some(1)
     }
 }
 
@@ -693,10 +702,11 @@ pub enum MemoryMutation {
     ResumableReadsHistory,
     RecordReadUncapped,
     ResponseIndexParsed,
+    ToolCallCopied,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -715,6 +725,7 @@ impl MemoryMutation {
         Self::ResumableReadsHistory,
         Self::RecordReadUncapped,
         Self::ResponseIndexParsed,
+        Self::ToolCallCopied,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -743,6 +754,7 @@ impl MemoryMutation {
             Self::ResumableReadsHistory => "resumable_reads_history",
             Self::RecordReadUncapped => "record_read_uncapped",
             Self::ResponseIndexParsed => "response_index_parsed",
+            Self::ToolCallCopied => "tool_call_copied",
         }
     }
 
@@ -770,7 +782,7 @@ impl MemoryMutation {
                 referring
                     && entry.peak.is_some()
                     && entry.case.reopen.is_none()
-                    && !entry.responds()
+                    && entry.reads_back()
             }
             Self::ResponseTypedKept => {
                 referring && entry.peak.is_some() && entry.case.reopen.is_none()
@@ -784,9 +796,10 @@ impl MemoryMutation {
                     .case
                     .budget
                     .is_some_and(|budget| budget <= CLOUDFLARE_VALUE_BYTES)
-                    && !entry.responds()
+                    && entry.reads_back()
             }
             Self::ResponseIndexParsed => entry.responds() && entry.peak.is_some(),
+            Self::ToolCallCopied => entry.profiled(RECORD_PROFILE) && entry.peak.is_some(),
         }
     }
 
@@ -810,7 +823,8 @@ impl MemoryMutation {
             | Self::PlainsUnshared
             | Self::RecordReadUnreserved
             | Self::ResponseTypedKept
-            | Self::ResponseIndexParsed => &["PEAK"],
+            | Self::ResponseIndexParsed
+            | Self::ToolCallCopied => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
         }
@@ -834,6 +848,7 @@ impl MemoryMutation {
             Self::ResponseTypedKept => ClaudeMutation::ResponseTypedKept,
             Self::RecordReadUncapped => ClaudeMutation::RecordReadUncapped,
             Self::ResponseIndexParsed => ClaudeMutation::ResponseIndexParsed,
+            Self::ToolCallCopied => ClaudeMutation::ToolCallCopied,
             Self::ReadRowsHeld | Self::PlainsUnshared => ClaudeMutation::None,
         }
     }
@@ -857,7 +872,8 @@ impl MemoryMutation {
             | Self::ResponseTypedKept
             | Self::ResumableReadsHistory
             | Self::RecordReadUncapped
-            | Self::ResponseIndexParsed => TurnLogMutation::None,
+            | Self::ResponseIndexParsed
+            | Self::ToolCallCopied => TurnLogMutation::None,
         }
     }
 
