@@ -1,6 +1,23 @@
-use nanocode_gatelog::{Key, Status, Turn};
+use std::collections::HashSet;
 
+use nanocode_durability_core::{
+    BlockRef, Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact, StoreError,
+};
+use nanocode_gatelog::{
+    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, Key, Kind, LiveContext, Status, Turn,
+    ValueKind, chunk_body,
+};
+use nanocode_sync::AtomMap;
+use nanocode_tool_host::effects::Recovered;
+use serde_json::value::RawValue;
+
+use crate::effects::Tools;
+use crate::extract::Extract;
+use crate::facts::FactState;
+use crate::input::unframed;
 use crate::writer::{GateSession, GatesError};
+
+const MILLIS_BYTES: usize = std::mem::size_of::<u64>();
 
 pub const UNKNOWN_OUTCOME: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
 
@@ -46,5 +63,272 @@ impl GateSession {
         };
         self.result(open.call, open.block, status, &bytes)?;
         Ok(false)
+    }
+}
+
+struct Bodies {
+    rows: Vec<(ChunkKey, Vec<u8>)>,
+}
+
+impl ChunkSink for Bodies {
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.rows.push((key, body.to_vec()));
+        Ok(())
+    }
+}
+
+fn gated(live: &LiveContext) -> HashSet<(u64, u64)> {
+    let mut gated = HashSet::new();
+    let mut entries = live.entries().iter().peekable();
+    let mut last: Option<(u64, u64, u64)> = None;
+    for gate in live.gates() {
+        while let Some(entry) = entries.next_if(|entry| entry.at.seq <= gate.seq) {
+            if matches!(entry.entry, Entry::Output { .. }) {
+                last = Some((entry.at.seq, entry.at.entry, entry.turn));
+            }
+        }
+        if gate.kind == Kind::Effect
+            && let Some((seq, entry, turn)) = last
+            && turn == gate.turn
+        {
+            gated.insert((seq, entry));
+        }
+    }
+    gated
+}
+
+fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| GatesError::Facts(error.to_string()))?;
+    RawValue::from_string(text.to_owned()).map_err(|error| GatesError::Facts(error.to_string()))
+}
+
+impl GateSession {
+    async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
+        let live = self.live()?;
+        match live.resolve(content) {
+            Content::Inline(bytes) => Ok(bytes.clone()),
+            Content::Chunks { chunks, .. } => {
+                let keys = chunks
+                    .iter()
+                    .map(|chunk| {
+                        live.chunk(&chunk.hash).ok_or_else(|| {
+                            GatesError::Facts("a chunk is outside the live context".to_owned())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut bodies = Bodies { rows: Vec::new() };
+                self.chunks(&keys, &mut bodies).await?;
+                let live = self.live()?;
+                let mut bytes = Vec::new();
+                for chunk in chunks {
+                    let (key, body) = bodies
+                        .rows
+                        .iter()
+                        .find(|(key, _)| key.hash == chunk.hash)
+                        .ok_or_else(|| GatesError::Facts("a chunk row is missing".to_owned()))?;
+                    let row = ChunkRow {
+                        hash: key.hash,
+                        body: body.clone(),
+                    };
+                    let plain = chunk_body(&row, live.compressed(key.seq))
+                        .map_err(|error| GatesError::Facts(error.to_string()))?;
+                    bytes.extend_from_slice(&plain);
+                }
+                Ok(bytes)
+            }
+            Content::Same { .. } => Err(GatesError::Facts(
+                "a repeated content names no inline content".to_owned(),
+            )),
+            Content::Workspace { .. } => Err(GatesError::Facts(
+                "a workspace view needs the workspace to rebuild".to_owned(),
+            )),
+        }
+    }
+
+    fn tool_use(&self, call: u64, block: u64, extract: &dyn Extract) -> Option<(String, String)> {
+        let live = self.live().ok()?;
+        let turn = live.gates().last()?.turn;
+        live.entries()
+            .iter()
+            .rev()
+            .filter(|live| live.turn == turn)
+            .find_map(|live| match &live.entry {
+                Entry::Output {
+                    call: known,
+                    blocks,
+                } if *known == call => {
+                    let at = usize::try_from(block).ok()?;
+                    let Block::ToolUse { id, .. } = blocks.get(at)? else {
+                        return None;
+                    };
+                    Some((id.clone(), extract.intended(blocks, at)?.tool))
+                }
+                _ => None,
+            })
+    }
+
+    async fn reconcile(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(), GatesError> {
+        for open in self.unresolved()? {
+            let unknown = extract
+                .failed(UNKNOWN_OUTCOME)
+                .and_then(|json| extract.result(&json))
+                .map(|(_, bytes)| Recovery::Recovered {
+                    status: Status::Unknown,
+                    bytes,
+                })
+                .map_err(GatesError::Facts)?;
+            let Some((id, tool)) = self.tool_use(open.call, open.block, extract) else {
+                self.recovered(open, unknown)?;
+                continue;
+            };
+            let recovery = if tools.effect(&tool).needs_row() {
+                match tools.recover(&tool, &open.key).await {
+                    Ok(Recovered::Output(output)) => extract
+                        .recovered(&output)
+                        .and_then(|json| extract.result(&json).ok())
+                        .map_or(unknown, |(status, bytes)| Recovery::Recovered {
+                            status,
+                            bytes,
+                        }),
+                    Ok(Recovered::NotDispatched) => Recovery::NotDispatched,
+                    Ok(Recovered::Unknown) | Err(_) => unknown,
+                }
+            } else {
+                Recovery::NotDispatched
+            };
+            if self.recovered(open, recovery)? {
+                keys.insert(id, open.key);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rebuild(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        self.reconcile(extract, tools, keys).await?;
+        let writer = self.writer()?;
+        let gated = gated(writer.live());
+        let entries: Vec<(Option<(u64, u64)>, Entry)> = writer
+            .live()
+            .entries()
+            .iter()
+            .map(|live| (Some((live.at.seq, live.at.entry)), live.entry.clone()))
+            .chain(writer.pending().iter().map(|entry| (None, entry.clone())))
+            .collect();
+        let mut state = FactState::default();
+        let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
+        for (at, entry) in entries {
+            match entry {
+                Entry::Input { class, content, .. } => {
+                    let bytes = self.bytes(&content).await?;
+                    let (input, keyed) = unframed(class, &bytes).map_err(GatesError::Facts)?;
+                    state.turn.clone_from(&input.turn);
+                    if !keyed {
+                        state.unkeyed += 1;
+                    }
+                    facts.push(Fact::Input(input));
+                }
+                Entry::Output { call, blocks } => {
+                    let response = extract.response(&blocks).map_err(GatesError::Facts)?;
+                    facts.push(Fact::ModelOut(ModelOut {
+                        turn: state.turn.clone(),
+                        response,
+                        content: None,
+                    }));
+                    let model_out = facts.len() as u64;
+                    state.output(call, &blocks);
+                    if !at.is_some_and(|at| gated.contains(&at)) {
+                        continue;
+                    }
+                    for (index, block) in blocks.iter().enumerate() {
+                        let Block::ToolUse { id, .. } = block else {
+                            continue;
+                        };
+                        let Some(intended) = extract.intended(&blocks, index) else {
+                            continue;
+                        };
+                        if !tools.effect(&intended.tool).needs_row() {
+                            continue;
+                        }
+                        facts.push(Fact::Intent(Intent {
+                            turn: Some(state.turn.clone()),
+                            call_id: id.clone(),
+                            tool: intended.tool,
+                            target: IntentTarget::ToolUse(BlockRef {
+                                model_out,
+                                block: intended.block,
+                            }),
+                        }));
+                    }
+                }
+                Entry::Result {
+                    call,
+                    block,
+                    status,
+                    content,
+                } => {
+                    let Some(call_id) = state.id_of(call, block).map(str::to_owned) else {
+                        return Err(GatesError::Facts(format!(
+                            "a result names call {call} block {block} without a tool use"
+                        )));
+                    };
+                    let bytes = self.bytes(&content).await?;
+                    let output = extract.output(status, &bytes).map_err(GatesError::Facts)?;
+                    state.resulted.insert((call, block));
+                    facts.push(Fact::EffectResult(EffectResult { call_id, output }));
+                }
+                Entry::Template(digest) => {
+                    let body = self.store().template(&digest).await?.ok_or_else(|| {
+                        GatesError::Facts("a template body is missing".to_owned())
+                    })?;
+                    facts.push(Fact::Decision(Decision::Backend(json(&body)?)));
+                }
+                Entry::Value { what, bytes } => {
+                    let decision = match what {
+                        ValueKind::Time => {
+                            let millis: [u8; MILLIS_BYTES] =
+                                bytes.as_slice().try_into().map_err(|_| {
+                                    GatesError::Facts("a time value is not eight bytes".to_owned())
+                                })?;
+                            Decision::Time {
+                                unix_millis: u64::from_le_bytes(millis),
+                            }
+                        }
+                        ValueKind::Id => Decision::Id {
+                            id: String::from_utf8(bytes)
+                                .map_err(|error| GatesError::Facts(error.to_string()))?,
+                        },
+                        ValueKind::Route => Decision::Route {
+                            model: String::from_utf8(bytes)
+                                .map_err(|error| GatesError::Facts(error.to_string()))?,
+                        },
+                    };
+                    facts.push(Fact::Decision(decision));
+                }
+                Entry::Summary(content) => {
+                    let bytes = self.bytes(&content).await?;
+                    for response in extract.summary(&bytes).map_err(GatesError::Facts)? {
+                        facts.push(Fact::ModelOut(ModelOut {
+                            turn: state.turn.clone(),
+                            response,
+                            content: None,
+                        }));
+                    }
+                }
+                Entry::Close(_) => state.closed(),
+                Entry::Seen(_) => {}
+            }
+        }
+        self.facts = state;
+        Ok(facts)
     }
 }

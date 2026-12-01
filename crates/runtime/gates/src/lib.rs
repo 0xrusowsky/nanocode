@@ -1,9 +1,16 @@
 mod compact;
+mod effects;
+mod extract;
+mod facts;
+mod input;
 mod open;
 mod task;
 mod writer;
 
 pub use compact::Window;
+pub use effects::{GateEffects, Tools};
+pub use extract::{Extract, Extracted, Intended, Messages};
+pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use task::GateTask;
 pub use writer::{Batch, GateSession, GatesError, Policy};

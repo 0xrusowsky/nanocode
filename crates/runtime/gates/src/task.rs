@@ -1,11 +1,16 @@
 use std::sync::Arc;
 
+use nanocode_durability_core::OwnedFact;
 use nanocode_gatelog::{
-    Accepted, Block, Call, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass, Outcome,
-    Session, Status, ValueKind,
+    Accepted, Block, Call, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass, Key,
+    Outcome, Session, Status, ValueKind,
 };
-use nanocode_sync::Actor;
+use nanocode_sync::{Actor, AtomMap};
+use serde_json::value::RawValue;
 
+use crate::effects::Tools;
+use crate::extract::Extract;
+use crate::facts::Appended;
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 
@@ -119,5 +124,34 @@ impl GateTask {
         owned!(self, |session| session
             .compact(template, &summary, retained)
             .await)
+    }
+
+    pub(crate) async fn facts(
+        &self,
+        appended: Vec<Arc<Appended>>,
+        extract: Arc<dyn Extract>,
+        keys: Arc<AtomMap<String, Key>>,
+        call: Option<String>,
+    ) -> Result<(), GatesError> {
+        owned!(self, |session| {
+            session.facts(appended, &*extract, &keys).await?;
+            match call {
+                Some(call) => session.gate_call(&call, &keys).await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    pub(crate) async fn rebuild(
+        &self,
+        appended: Vec<Arc<Appended>>,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
+        owned!(self, |session| {
+            session.facts(appended, &*extract, &keys).await?;
+            session.rebuild(&*extract, &*tools, &keys).await
+        })
     }
 }

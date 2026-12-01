@@ -793,6 +793,8 @@ dependencies = [
  "nanocode-gatelog",
  "nanocode-sync",
  "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "serde_json",
 ]
 
 [[package]]

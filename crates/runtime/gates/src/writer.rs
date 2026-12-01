@@ -25,6 +25,7 @@ pub enum GatesError {
     Store(StoreError),
     Writer(WriterError),
     Live(LiveError),
+    Facts(String),
 }
 
 impl fmt::Display for GatesError {
@@ -42,6 +43,7 @@ impl fmt::Display for GatesError {
             Self::Store(error) => write!(f, "{error}"),
             Self::Writer(error) => write!(f, "{error}"),
             Self::Live(error) => write!(f, "{error}"),
+            Self::Facts(reason) => f.write_str(reason),
         }
     }
 }
@@ -82,6 +84,7 @@ pub struct GateSession {
     session: Session,
     policy: Policy,
     lane: Lane,
+    pub(crate) facts: crate::facts::FactState,
 }
 
 impl GateSession {
@@ -116,12 +119,17 @@ impl GateSession {
             session,
             policy,
             lane: Lane::Writing(writer),
+            facts: crate::facts::FactState::default(),
         })
     }
 
     #[must_use]
     pub const fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub(crate) const fn store(&self) -> &Arc<dyn GateStore> {
+        &self.store
     }
 
     #[must_use]
