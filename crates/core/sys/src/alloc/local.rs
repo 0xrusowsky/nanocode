@@ -1,5 +1,6 @@
 use core::alloc::Layout;
 use core::cell::Cell;
+#[cfg(not(target_vendor = "apple"))]
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -23,12 +24,14 @@ const SHRINK_IN_PLACE_DIVISOR: usize = 2;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(target_vendor = "apple"))]
 thread_local! {
     pub static THREAD: State = const { State::new() };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
+    #[cfg(not(target_vendor = "apple"))]
     Watched,
     Unwatched,
 }
@@ -56,6 +59,7 @@ pub struct Census {
     pub blocks_used: usize,
 }
 
+#[cfg(not(target_vendor = "apple"))]
 unsafe extern "C" fn thread_exited(state: *mut c_void) {
     let state = state.cast_const().cast::<State>();
     unsafe { (*state).abandon() };
@@ -214,8 +218,12 @@ impl State {
 
     fn start(&self, exit: Exit) {
         self.id.set(NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        if exit == Exit::Watched {
-            os::watch_exit(core::ptr::from_ref(self).cast(), thread_exited);
+        match exit {
+            #[cfg(not(target_vendor = "apple"))]
+            Exit::Watched => {
+                os::watch_exit(core::ptr::from_ref(self).cast(), thread_exited);
+            }
+            Exit::Unwatched => {}
         }
     }
 

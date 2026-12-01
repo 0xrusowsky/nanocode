@@ -66,18 +66,18 @@ impl Heap {
     /// The process heap's allocated and retained bytes, when Heap is the global allocator.
     /// Zero on targets where Heap forwards to the system allocator.
     pub fn stats() -> Stats {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         {
             stats::stats()
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), target_vendor = "apple"))]
         {
             Stats::default()
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -102,7 +102,7 @@ unsafe impl GlobalAlloc for Heap {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), target_vendor = "apple"))]
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

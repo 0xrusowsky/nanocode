@@ -5,6 +5,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_vendor = "apple"))]
 static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_vendor = "apple")]
@@ -106,6 +107,7 @@ pub const unsafe fn grow_in_place(_address: usize, _bytes: usize, _bytes_new: us
     false
 }
 
+#[cfg(not(target_vendor = "apple"))]
 pub fn watch_exit(state: *const c_void, on_exit: unsafe extern "C" fn(*mut c_void)) -> bool {
     let key = match EXIT_KEY.load(Ordering::Acquire) {
         0 => {

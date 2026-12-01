@@ -15,6 +15,7 @@ pub struct Stats {
     pub retained: usize,
 }
 
+#[cfg(any(not(target_vendor = "apple"), test))]
 pub fn stats() -> Stats {
     Stats {
         allocated: IN_PAGES.load(Ordering::Relaxed),
