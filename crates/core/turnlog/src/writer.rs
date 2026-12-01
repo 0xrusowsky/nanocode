@@ -3733,6 +3733,7 @@ impl Follower {
         )
         .await?;
         fold.reopen(EVENT_GAP);
+        fold.release_blobs(next);
         let floor = Some(fold.last_event());
         let mut writer = Writer {
             bases: BTreeMap::new(),
@@ -5638,6 +5639,11 @@ async fn blobs(
     for digest in digests {
         if fold.blob_resident(digest) {
             found.insert(*digest, fold.blob(digest)?.to_owned());
+        } else if fold.blob_released(digest)
+            && crate::sim::mutated(crate::sim::Mutation::ReleasedBlobsEmpty)
+        {
+            let empty = RawValue::from_string("\"\"".to_owned()).expect("an empty string encodes");
+            found.insert(*digest, empty);
         } else if let Some(body) = fold.blob_body(digest) {
             pointed.insert(*digest, body);
         } else if read.reused(digest, &mut found, &mut pointed)? {
@@ -6215,9 +6221,10 @@ impl Writing {
                     if !known {
                         fresh.push((digest, &**json));
                     } else if interned && state.is_none() && !fold.blob_resident(&digest) {
-                        if lendable == Some(digest)
-                            && fold.blob_body(&digest).is_some()
-                            && !crate::sim::mutated(crate::sim::Mutation::AheadRewritten)
+                        if fold.blob_released(&digest)
+                            || (lendable == Some(digest)
+                                && fold.blob_body(&digest).is_some()
+                                && !crate::sim::mutated(crate::sim::Mutation::AheadRewritten))
                         {
                             lent.push((digest, &**json));
                         } else {
@@ -7658,6 +7665,7 @@ impl Writing {
         }
         if snapshotted || !crate::sim::mutated(crate::sim::Mutation::ResidentUntilSnapshot) {
             writer.fold.evict();
+            writer.fold.release_blobs(writer.next);
         }
         writer.fold.release();
         writer.stats.landed(point);

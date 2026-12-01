@@ -73,10 +73,11 @@ pub enum FactsMutation {
     AheadLandedEarly,
     AheadEdited,
     AheadOrphaned,
+    ReleasedBlobsEmpty,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -94,6 +95,7 @@ impl FactsMutation {
         Self::AheadLandedEarly,
         Self::AheadEdited,
         Self::AheadOrphaned,
+        Self::ReleasedBlobsEmpty,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -116,6 +118,7 @@ impl FactsMutation {
             Self::AheadLandedEarly => "ahead_landed_early",
             Self::AheadEdited => "ahead_edited",
             Self::AheadOrphaned => "ahead_orphaned",
+            Self::ReleasedBlobsEmpty => "released_blobs_empty",
         }
     }
 
@@ -270,6 +273,7 @@ struct FactsStats {
     lost: u64,
     unknown: u64,
     blobs: u64,
+    released: u64,
     sealed: u64,
     resident: u64,
     written: u64,
@@ -515,6 +519,9 @@ impl World {
         })?;
         self.ahead.faults.disarm();
         let faulted = self.ahead.faults.injected() > before;
+        if !faulted {
+            self.check_released()?;
+        }
         self.check_sealed(unsealed)?;
         self.durable = Durable::of(&folded)?;
         self.digest = fnv(self.digest, self.durable.request.as_slice());
@@ -524,6 +531,28 @@ impl World {
             self.reopen()?;
         }
         Ok(Some(seq))
+    }
+
+    fn check_released(&mut self) -> Result<(), String> {
+        let (blobs, released) = writing(&self.log, |writing| {
+            let facts = logged(writing)?;
+            let blobs = crate::facts::logged_blobs(writing, &facts)?;
+            let released = blobs
+                .keys()
+                .filter(|digest| writing.fold().blob_released(digest))
+                .count() as u64;
+            Ok::<_, String>((blobs, released))
+        })?;
+        self.stats.released += released;
+        match blobs
+            .iter()
+            .find(|(digest, json)| Digest::of(json.get().as_bytes()) != **digest)
+        {
+            Some((digest, _)) => Err(format!(
+                "blob {digest:?} reads back other bytes after its commit landed"
+            )),
+            None => Ok(()),
+        }
     }
 
     fn check_sealed(&mut self, unsealed: u64) -> Result<(), String> {
@@ -1007,6 +1036,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::AheadOrphaned => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadOrphaned);
+        }
+        FactsMutation::ReleasedBlobsEmpty => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::ReleasedBlobsEmpty);
         }
         _ => {}
     }

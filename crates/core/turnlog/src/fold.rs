@@ -885,6 +885,9 @@ pub struct Fold {
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
     stored: BTreeMap<String, Arc<str>>,
+    released: BTreeMap<String, u64>,
+    released_through: u64,
+    released_end: u64,
     bodies: BTreeMap<String, Body>,
     ahead: BTreeMap<String, Body>,
     on_hand: BTreeMap<u64, String>,
@@ -3833,6 +3836,9 @@ impl Fold {
         let Some(seq) = self.blob_seq(digest) else {
             return Ok(None);
         };
+        if let Some(paged) = self.released_paged(digest, seq) {
+            return Ok(Some(paged));
+        }
         if let Some(pinned) = self
             .floor
             .blobs
@@ -3916,8 +3922,13 @@ impl Fold {
             for key in self.blob_keys(|seq| seq < cut) {
                 self.stored.remove(&key);
                 self.bodies.remove(&key);
+                self.released.remove(&key);
             }
         }
+        assert!(
+            self.released.is_empty(),
+            "a snapshot seals every released blob"
+        );
         self.fact_row = self.ahead_floor(row);
         self.folded_through = self.next_fact() - 1;
     }
@@ -4241,6 +4252,63 @@ impl Fold {
         self.stored.contains_key(digest.key().as_str())
     }
 
+    #[must_use]
+    pub fn blob_released(&self, digest: &Digest) -> bool {
+        self.released.contains_key(digest.key().as_str())
+    }
+
+    fn released_paged(&self, digest: &Digest, seq: u64) -> Option<Paged> {
+        if !self.blob_released(digest) {
+            return None;
+        }
+        assert!(
+            seq > self.fact_base,
+            "a released blob is folded from the open fact segment"
+        );
+        assert!(
+            self.released_end > self.fact_row,
+            "a released blob's rows landed in the open fact segment"
+        );
+        Some(Paged(
+            self.fact_base + 1,
+            self.next_fact() - 1,
+            self.fact_row,
+            self.released_end,
+            None,
+            None,
+        ))
+    }
+
+    pub(crate) fn release_blobs(&mut self, end: u64) {
+        if crate::sim::mutated(crate::sim::Mutation::BlobsResident)
+            || crate::sim::mutated(crate::sim::Mutation::FactsResident)
+        {
+            return;
+        }
+        let from = self.released_through.max(self.fact_base);
+        let skip = usize::try_from(from - self.fact_base).expect("a fact offset fits in usize");
+        let digests = self
+            .facts
+            .get(skip..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for digest in digests {
+            let key = digest.key();
+            if let Some(value) = self.stored.remove(key.as_str()) {
+                self.released
+                    .insert(key.as_str().to_owned(), value.len() as u64);
+            }
+        }
+        assert!(end >= self.released_end, "landed rows only grow");
+        self.released_through = self.next_fact() - 1;
+        self.released_end = end;
+    }
+
     pub(crate) fn blob_body(&self, digest: &Digest) -> Option<Body> {
         self.bodies.get(digest.key().as_str()).copied()
     }
@@ -4287,8 +4355,8 @@ impl Fold {
 
     pub(crate) fn lend(&mut self, digest: Digest, json: Box<RawValue>) {
         assert!(
-            self.blob_body(&digest).is_some(),
-            "a lent blob has a body written ahead"
+            self.blob_body(&digest).is_some() || self.blob_released(&digest),
+            "a lent blob has a body written ahead or was released"
         );
         assert_eq!(
             Digest::of(json.get().as_bytes()),
@@ -4715,6 +4783,7 @@ impl Fold {
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
         self.stored(key).is_some()
+            || self.released.contains_key(key)
             || self.shelf_of(key).is_some()
             || matches!(
                 self.owners.get(key),
@@ -5101,7 +5170,7 @@ impl Fold {
                     .digest(*blob)
                     .ok_or_else(|| invalid(format!("blob {} was never interned", blob.index())))?;
                 match (self.blob(digest), self.blob_body(digest)) {
-                    (Err(FoldError::MissingBlob { .. }), Some(_))
+                    (Err(FoldError::MissingBlob { .. }), _)
                         if let Some(json) = self.lent.get(digest) =>
                     {
                         Ok(Cow::Borrowed(&**json))
@@ -5412,7 +5481,15 @@ impl Fold {
                             Value::Blob(blob) => self.values.digest(*blob).map_or(0, |digest| {
                                 let key = digest.key();
                                 self.stored.get(key.as_str()).map_or_else(
-                                    || self.bodies.get(key.as_str()).map_or(0, |body| body.bytes),
+                                    || {
+                                        self.released.get(key.as_str()).copied().unwrap_or_else(
+                                            || {
+                                                self.bodies
+                                                    .get(key.as_str())
+                                                    .map_or(0, |body| body.bytes)
+                                            },
+                                        )
+                                    },
                                     |json| json.len() as u64,
                                 )
                             }),

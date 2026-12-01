@@ -813,6 +813,7 @@ default_table='
 1 canary_facts_ahead_landed_early canary:8 --scenario facts --mutation ahead_landed_early
 1 canary_facts_ahead_edited canary:8 --scenario facts --mutation ahead_edited
 1 canary_facts_ahead_orphaned canary:8 --scenario facts --mutation ahead_orphaned
+1 canary_facts_released_blobs_empty canary:20 --scenario facts --mutation released_blobs_empty
 8 backend_facts pass --scenario backend_facts
 2 backend_facts_twice pass --scenario backend_facts --twice
 1 canary_backend_facts_result_without_intent canary:20 --scenario backend_facts --mutation result_without_intent

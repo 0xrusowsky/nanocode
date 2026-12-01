@@ -106,6 +106,7 @@ pub enum Mutation {
     CacheRescanned,
     FactRowsIgnored,
     FactRowsUnlisted,
+    ReleasedBlobsEmpty,
 }
 
 #[derive(Clone, Copy)]
