@@ -356,7 +356,8 @@ fn line(lines: &mut Vec<u8>, record: &Record) -> Result<(), StoreError> {
 
 struct Link {
     keyframe: u64,
-    plain: Vec<u8>,
+    tail: Vec<u8>,
+    plain_bytes: usize,
     state: nanocode_compression::xz::LzmaState,
 }
 
@@ -401,11 +402,6 @@ fn stamp_bytes() -> usize {
     stamped.len() - probe.len()
 }
 
-struct Placeable {
-    owners: Vec<(String, u64)>,
-    plain: Vec<u8>,
-}
-
 fn placing_apart(
     spare: &mut codec::Spare,
     fold: &Fold,
@@ -413,9 +409,14 @@ fn placing_apart(
     seq: u64,
     limit: Option<usize>,
 ) -> Result<Option<Placing>, StoreError> {
-    let Some(Placeable { owners, plain }) = placeable(fold, buffer)? else {
+    let Some(values) = placeable(fold, buffer) else {
         return Ok(None);
     };
+    let mut plain = Vec::new();
+    let owners = placed_lines(values, &mut |line| {
+        plain.extend_from_slice(line);
+        Ok(())
+    })?;
     let body = codec::pack(spare, SECTION, &plain, &[])?;
     drop(plain);
     let rows = stored(seq, body, ahead_limit(limit))?;
@@ -441,7 +442,7 @@ fn placing(
     limit: Option<usize>,
     chain_bytes: Option<usize>,
 ) -> Result<Option<Placing>, StoreError> {
-    let Some(Placeable { owners, plain }) = placeable(fold, buffer)? else {
+    let Some(values) = placeable(fold, buffer) else {
         return Ok(None);
     };
     let keyframe = match history.keyframe() {
@@ -449,8 +450,10 @@ fn placing(
         Some(keyframe) => keyframe,
         None => seq,
     };
-    let (body, state) = codec::link(history, keyframe, seq - keyframe, &plain)?;
-    let rows = stored(seq, body, limit)?;
+    let mut linker = codec::Linker::new(history, keyframe, seq - keyframe)?;
+    let owners = placed_lines(values, &mut |line| linker.write(line))?;
+    let linked = linker.finish()?;
+    let rows = stored(seq, linked.body, limit)?;
     let section = Section {
         row: seq,
         rows: rows.len() as u64,
@@ -459,8 +462,9 @@ fn placing(
         keys: owners.iter().map(|(owner, _)| owner.clone()).collect(),
         link: Some(Link {
             keyframe,
-            plain,
-            state,
+            tail: linked.tail,
+            plain_bytes: linked.plain_bytes,
+            state: linked.state,
         }),
         owners,
         rows,
@@ -601,7 +605,7 @@ fn commit_plain(
     )
 }
 
-fn placeable(fold: &Fold, buffer: &[Record]) -> Result<Option<Placeable>, StoreError> {
+fn placeable<'a>(fold: &Fold, buffer: &'a [Record]) -> Option<BTreeMap<&'a str, &'a Record>> {
     let mut values = BTreeMap::new();
     for record in buffer {
         if let Record::Stored { key, .. } = record
@@ -610,31 +614,28 @@ fn placeable(fold: &Fold, buffer: &[Record]) -> Result<Option<Placeable>, StoreE
             values.insert(key.as_str(), record);
         }
     }
-    if values.is_empty() {
-        return Ok(None);
-    }
+    (!values.is_empty()).then_some(values)
+}
+
+fn placed_lines(
+    values: BTreeMap<&str, &Record>,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<Vec<(String, u64)>, StoreError> {
+    assert!(!values.is_empty(), "a placed body names an owner");
     let mut lines = Vec::new();
     let mut owners = Vec::with_capacity(values.len());
-    let mut plain_bytes = values.len() - 1;
-    for (key, record) in &values {
+    for (key, record) in values {
         lines.clear();
-        line(&mut lines, record)?;
-        plain_bytes += lines.len();
-        owners.push(((*key).to_owned(), lines.len() as u64));
-    }
-    let mut plain = Vec::with_capacity(plain_bytes);
-    for ((_, record), (_, bytes)) in values.into_iter().zip(&owners) {
-        let start = plain.len() + usize::from(!plain.is_empty());
-        line(&mut plain, record)?;
-        assert_eq!(
-            (plain.len() - start) as u64,
-            *bytes,
-            "a placed line serializes as it was measured"
-        );
+        if !owners.is_empty() {
+            lines.push(b'\n');
+        }
+        let start = lines.len();
+        crate::record::write(record, &mut lines)?;
+        owners.push((key.to_owned(), (lines.len() - start) as u64));
+        sink(&lines)?;
     }
     assert!(!owners.is_empty(), "a placeable buffer names an owner");
-    assert_eq!(plain.len(), plain_bytes, "a placed body fills its measured size");
-    Ok(Some(Placeable { owners, plain }))
+    Ok(owners)
 }
 
 fn sections(
@@ -7593,7 +7594,9 @@ impl Writing {
             let chain = placing.link.as_ref().map(|link| link.keyframe);
             writer.fold.place(placing.section, &placing.owners, chain);
             if let Some(link) = &placing.link {
-                writer.history.link(link.keyframe, &link.plain);
+                writer
+                    .history
+                    .link_tail(link.keyframe, &link.tail, link.plain_bytes);
                 writer
                     .history
                     .resume_chain(link.keyframe, link.state.clone());

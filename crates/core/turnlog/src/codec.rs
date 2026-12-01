@@ -333,17 +333,29 @@ impl History {
     }
 
     pub(crate) fn link(&mut self, keyframe: u64, plain: &[u8]) {
+        self.link_tail(keyframe, plain, plain.len());
+    }
+
+    pub(crate) fn link_tail(&mut self, keyframe: u64, tail: &[u8], plain_bytes: usize) {
+        assert!(
+            tail.len() <= plain_bytes,
+            "a linked tail ends its plain bytes"
+        );
+        assert!(
+            tail.len() >= plain_bytes.min(WINDOW),
+            "a linked tail keeps a whole window of its plain bytes"
+        );
         self.chain_lzma = Lzma::default();
         match &mut self.chain {
             Some((current, window)) if *current == keyframe => {
-                window.extend(plain);
-                self.chain_bytes = self.chain_bytes.saturating_add(plain.len());
+                window.extend(tail);
+                self.chain_bytes = self.chain_bytes.saturating_add(plain_bytes);
             }
             _ => {
                 let mut window = Window::default();
-                window.extend(plain);
+                window.extend(tail);
                 self.chain = Some((keyframe, window));
-                self.chain_bytes = plain.len();
+                self.chain_bytes = plain_bytes;
             }
         }
     }
@@ -617,6 +629,105 @@ pub(crate) fn link(
     let (packed, state) = lzma_encode(window, state, plain)?;
     compressed.extend_from_slice(&packed);
     Ok((encode(LINKED, &compressed), state))
+}
+
+pub(crate) struct Linker {
+    encoder: xz::Stream,
+    compressed: Vec<u8>,
+    tail: Window,
+    plain_bytes: usize,
+    position: u64,
+}
+
+pub(crate) struct Linked {
+    pub(crate) body: String,
+    pub(crate) state: LzmaState,
+    pub(crate) tail: Vec<u8>,
+    pub(crate) plain_bytes: usize,
+}
+
+impl Linker {
+    pub(crate) fn new(history: &History, keyframe: u64, back: u64) -> Result<Self, StoreError> {
+        let (window, state) = match &history.chain {
+            Some((current, window)) if *current == keyframe => {
+                (window.0.as_slice(), history.chain_lzma.state.as_ref())
+            }
+            _ => (&[][..], None),
+        };
+        let mut compressed = Vec::with_capacity(LZMA2_CHUNK_BYTES_MAX);
+        let mut rest = back;
+        loop {
+            let low =
+                u8::try_from(rest & u64::from(VARINT_MORE - 1)).expect("seven bits fit a byte");
+            rest >>= VARINT_BITS;
+            if rest == 0 {
+                compressed.push(low);
+                break;
+            }
+            compressed.push(low | VARINT_MORE);
+        }
+        let position = state.map_or(window.len() as u64, LzmaState::position);
+        let encoder = xz::Stream::lzma2_resumed(&lzma_options(), window, position, state)
+            .map_err(|error| lzma_failed("compression", error))?;
+        compressed.push(if state.is_some() {
+            LZMA_CONTINUED
+        } else {
+            LZMA_RESTARTED
+        });
+        Ok(Self {
+            encoder,
+            compressed,
+            tail: Window::default(),
+            plain_bytes: 0,
+            position,
+        })
+    }
+
+    pub(crate) fn write(&mut self, plain: &[u8]) -> Result<(), StoreError> {
+        let action = if crate::sim::mutated(crate::sim::Mutation::LinkerFlushesLines) {
+            xz::Action::SyncFlush
+        } else {
+            xz::Action::Run
+        };
+        let start = self.encoder.total_in();
+        let mut consumed = 0;
+        while consumed < plain.len() {
+            self.compressed.reserve(LZMA2_CHUNK_BYTES_MAX);
+            self.encoder
+                .process_vec(&plain[consumed..], &mut self.compressed, action)
+                .map_err(|error| lzma_failed("compression", error))?;
+            consumed = usize::try_from(self.encoder.total_in() - start)
+                .expect("consumed input fits in usize");
+        }
+        assert_eq!(consumed, plain.len(), "a linker takes the whole write");
+        self.tail.extend(plain);
+        self.plain_bytes += plain.len();
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Linked, StoreError> {
+        loop {
+            self.compressed.reserve(LZMA2_CHUNK_BYTES_MAX);
+            let status = self
+                .encoder
+                .process_vec(&[], &mut self.compressed, xz::Action::SyncFlush)
+                .map_err(|error| lzma_failed("compression", error))?;
+            if status == xz::Status::StreamEnd {
+                break;
+            }
+        }
+        let state = self
+            .encoder
+            .lzma_state()
+            .expect("a flushed encoder has a state");
+        assert_eq!(state.position(), self.position + self.plain_bytes as u64);
+        Ok(Linked {
+            body: encode(LINKED, &self.compressed),
+            state,
+            tail: self.tail.0,
+            plain_bytes: self.plain_bytes,
+        })
+    }
 }
 
 pub fn standalone_row(records: &[crate::Record]) -> Result<String, StoreError> {

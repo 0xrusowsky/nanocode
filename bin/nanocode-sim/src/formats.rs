@@ -41,6 +41,15 @@ const SNAPSHOT_RATIO_NEVER: usize = u32::MAX as usize;
 const OPERATIONS: Range<u64> = 1..80;
 const STEER_PPM: u64 = 300_000;
 const SEAL_PPM: u64 = 200_000;
+const LINK_PLACEMENTS: u64 = 8;
+const LINK_LINES: u64 = 12;
+const LINK_RESTART_PPM: u64 = 250_000;
+const LINE_KINDS: u64 = 4;
+const LINE_SHORT_BYTES: u64 = 256;
+const LINE_WINDOW_BYTES: u64 = nanocode_turnlog::CHAIN_WINDOW_BYTES as u64;
+const LINE_LONG_BYTES: u64 = 4 * LINE_WINDOW_BYTES;
+const LINE_NOISE_PPM: u64 = 300_000;
+const LINE_VOCABULARY: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatsMutation {
@@ -64,10 +73,11 @@ pub enum FormatsMutation {
     NodeListsLeaves,
     ProbeReadsPartitions,
     PartitionsInline,
+    LinkerFlushesLines,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -88,6 +98,7 @@ impl FormatsMutation {
         Self::NodeListsLeaves,
         Self::ProbeReadsPartitions,
         Self::PartitionsInline,
+        Self::LinkerFlushesLines,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -118,6 +129,7 @@ impl FormatsMutation {
             Self::NodeListsLeaves => "node_lists_leaves",
             Self::ProbeReadsPartitions => "probe_reads_partitions",
             Self::PartitionsInline => "partitions_inline",
+            Self::LinkerFlushesLines => "linker_flushes_lines",
         }
     }
 
@@ -151,6 +163,7 @@ impl FormatsMutation {
             Self::RespondedUnsnapshotted => Rule::RespondedUnsnapshotted,
             Self::SealUnverified => Rule::SealUnverified,
             Self::PartsSnapshotted => Rule::PartsSnapshotted,
+            Self::LinkerFlushesLines => Rule::LinkerFlushesLines,
         }
     }
 
@@ -175,7 +188,8 @@ impl FormatsMutation {
             | Self::ConversionOneWrite
             | Self::NodeListsLeaves
             | Self::ProbeReadsPartitions
-            | Self::PartitionsInline => Gate::Deployed,
+            | Self::PartitionsInline
+            | Self::LinkerFlushesLines => Gate::Deployed,
         }
     }
 
@@ -189,7 +203,8 @@ impl FormatsMutation {
             | Self::RespondedUnsnapshotted
             | Self::SealUnverified
             | Self::PartsSnapshotted
-            | Self::ClaudeFormatUnreleasedDefault => durability_sim::Mutation::None,
+            | Self::ClaudeFormatUnreleasedDefault
+            | Self::LinkerFlushesLines => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -841,6 +856,57 @@ struct Outcome {
     stats: FormatsStats,
 }
 
+fn linked_line(rng: &mut Rng) -> Vec<u8> {
+    let bytes = match rng.below(LINE_KINDS) {
+        0 => 0,
+        1 => rng.range(1, LINE_SHORT_BYTES),
+        2 => rng.range(LINE_SHORT_BYTES, LINE_WINDOW_BYTES),
+        _ => rng.range(LINE_WINDOW_BYTES, LINE_LONG_BYTES),
+    };
+    let bytes = usize::try_from(bytes).expect("a line length fits in usize");
+    let mut line = Vec::with_capacity(bytes);
+    if rng.chance(LINE_NOISE_PPM) {
+        while line.len() < bytes {
+            line.extend_from_slice(&rng.below(u64::MAX).to_le_bytes());
+        }
+    } else {
+        let mut word = 0_u64;
+        while line.len() < bytes {
+            line.extend_from_slice(
+                format!(
+                    "word {} of {}
+",
+                    word,
+                    rng.below(LINE_VOCABULARY)
+                )
+                .as_bytes(),
+            );
+            word += 1;
+        }
+    }
+    line.truncate(bytes);
+    assert_eq!(line.len(), bytes, "a generated line fills its length");
+    line
+}
+
+fn linking(rng: &mut Rng) -> Result<(), String> {
+    let placements = (0..rng.range(1, LINK_PLACEMENTS))
+        .map(|_| log_sim::Placement {
+            restart: rng.chance(LINK_RESTART_PPM),
+            lines: (0..rng.range(1, LINK_LINES))
+                .map(|_| linked_line(rng))
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    let compared = log_sim::linked_matches(&placements)?;
+    assert_eq!(
+        compared,
+        placements.len() as u64,
+        "every placement is linked both ways"
+    );
+    Ok(())
+}
+
 fn run_seed(seed: u64, mutation: FormatsMutation) -> Outcome {
     let time = crate::executor::Clock::new();
     crate::host::entered(seed, &time, || outcome(seed, mutation))
@@ -865,6 +931,7 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
         .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest))
         .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest))
+        .and_then(|digest| linking(&mut rng).map(|()| digest))
         .and_then(|digest| sealhead::sealed_head(seed, &mut rng, &mut stats).map(|()| digest));
     log_sim::mutate(Rule::None);
     durability_sim::mutate(durability_sim::Mutation::None);

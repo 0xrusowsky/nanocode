@@ -107,6 +107,7 @@ pub enum Mutation {
     FactRowsIgnored,
     FactRowsUnlisted,
     ReleasedBlobsEmpty,
+    LinkerFlushesLines,
 }
 
 #[derive(Clone, Copy)]
@@ -586,6 +587,75 @@ pub async fn claim(
     follower: crate::Follower,
 ) -> Result<crate::TurnLog, nanocode_durability_core::StoreError> {
     follower.claim().await
+}
+
+pub struct Placement {
+    pub restart: bool,
+    pub lines: Vec<Vec<u8>>,
+}
+
+pub fn linked_matches(placements: &[Placement]) -> Result<u64, String> {
+    let mut streamed = crate::codec::History::default();
+    let mut whole = crate::codec::History::default();
+    let mut compared = 0;
+    for (seq, placement) in (1_u64..).zip(placements) {
+        let keyframe = match streamed.keyframe() {
+            Some(keyframe) if !placement.restart => keyframe,
+            _ => seq,
+        };
+        let back = seq - keyframe;
+        let plain = placement.lines.concat();
+        let (body, state) = crate::codec::link(&whole, keyframe, back, &plain)
+            .map_err(|error| format!("placement {seq}: linking it whole failed: {error}"))?;
+        let mut linker = crate::codec::Linker::new(&streamed, keyframe, back)
+            .map_err(|error| format!("placement {seq}: opening its linker failed: {error}"))?;
+        for line in &placement.lines {
+            linker
+                .write(line)
+                .map_err(|error| format!("placement {seq}: streaming a line failed: {error}"))?;
+        }
+        let linked = linker
+            .finish()
+            .map_err(|error| format!("placement {seq}: finishing its linker failed: {error}"))?;
+        if linked.body != body {
+            return Err(format!(
+                "placement {seq} of {} lines and {} plain bytes streams a {}-char linked row where linking it whole writes {} chars",
+                placement.lines.len(),
+                plain.len(),
+                linked.body.len(),
+                body.len()
+            ));
+        }
+        if linked.plain_bytes != plain.len() || linked.state.position() != state.position() {
+            return Err(format!(
+                "placement {seq} streams {} plain bytes to position {}, not {} to {}",
+                linked.plain_bytes,
+                linked.state.position(),
+                plain.len(),
+                state.position()
+            ));
+        }
+        whole.link(keyframe, &plain);
+        whole.resume_chain(keyframe, state);
+        streamed.link_tail(keyframe, &linked.tail, linked.plain_bytes);
+        streamed.resume_chain(keyframe, linked.state);
+        if streamed.chained(keyframe) != whole.chained(keyframe)
+            || streamed.chain_bytes() != whole.chain_bytes()
+        {
+            return Err(format!(
+                "placement {seq} leaves a streamed chain of {} bytes where the whole one holds {}",
+                streamed.chain_bytes(),
+                whole.chain_bytes()
+            ));
+        }
+        compared += 1;
+    }
+    assert_eq!(
+        compared,
+        placements.len() as u64,
+        "every placement is compared"
+    );
+    Ok(compared)
 }
 
 #[must_use]
