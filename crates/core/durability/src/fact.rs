@@ -91,8 +91,17 @@ pub struct BlockRef {
 #[serde(rename_all = "snake_case")]
 pub enum InputKind {
     Prompt,
-    Steer { message_id: Option<String> },
-    Edit { edit_id: String },
+    Steer {
+        message_id: Option<String>,
+    },
+    Edit {
+        edit_id: String,
+    },
+    Harness,
+    AgentMessage {
+        from: String,
+        message_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

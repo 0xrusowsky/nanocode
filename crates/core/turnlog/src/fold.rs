@@ -5378,7 +5378,9 @@ impl Fold {
                     turn: input.turn.clone(),
                 }
             }
-            InputKind::Steer { .. } => return Ok(()),
+            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage { .. } => {
+                return Ok(());
+            }
         };
         self.fold_in(&record, None)?;
         self.prompted_by(input, deferred);
