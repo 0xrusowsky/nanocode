@@ -352,6 +352,7 @@ impl Writer {
 
     pub fn value(&mut self, what: ValueKind, bytes: Vec<u8>) -> Result<(), WriterError> {
         self.writable()?;
+        self.open()?;
         self.pending.entries.push(Entry::Value { what, bytes });
         Ok(())
     }
