@@ -1087,10 +1087,37 @@ impl AgentRuntime {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
-        let mut resumable = configured
+        let resumable = configured
             .load_resumable_deferred(session_id)
             .await
             .map_err(catalog_error)?;
+        self.open_resumed(configured, resumable, opening).await
+    }
+
+    pub async fn open_resumable(
+        &self,
+        store: &crate::durability::SessionStore,
+        resumable: crate::durability::ResumableSession,
+    ) -> AgentResult {
+        let configured = self.configured_store(store)?;
+        let opening = match self
+            .inner
+            .ownership
+            .open_session(&resumable.record.session_id)
+            .await
+        {
+            Opened::Live(agent) => return Ok(attached(agent)),
+            Opened::Vacant(opening) => opening,
+        };
+        self.open_resumed(configured, resumable, opening).await
+    }
+
+    async fn open_resumed(
+        &self,
+        configured: &crate::durability::SessionStore,
+        mut resumable: crate::durability::ResumableSession,
+        opening: SessionOpening,
+    ) -> AgentResult {
         let thinking = resumable.checkpoint_thinking().map_err(catalog_error)?;
         let durable_state = configured
             .prepare_resume_resumable_taking(&mut resumable)
@@ -2060,6 +2087,13 @@ impl<D: RuntimeDefaults> Runtime<D> {
         session_id: &'a str,
     ) -> nanocode_tool_host::embedded::HostFuture<'a, AgentResult> {
         Box::pin(self.inner.open(store, session_id))
+    }
+    pub fn open_resumable<'a>(
+        &'a self,
+        store: &'a crate::durability::SessionStore,
+        resumable: crate::durability::ResumableSession,
+    ) -> nanocode_tool_host::embedded::HostFuture<'a, AgentResult> {
+        Box::pin(self.inner.open_resumable(store, resumable))
     }
     pub fn switch<'a>(
         &'a self,

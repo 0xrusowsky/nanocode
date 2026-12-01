@@ -21,6 +21,7 @@ use nanocode::{
     turnlog::{OneLog, Policy},
 };
 use nanocode_backend_antigravity::sim::Mutation as GeminiMutation;
+use nanocode_durability::sim::Mutation as DurabilityMutation;
 use nanocode_durability_core::{
     Fact, KeyValue, KeyValueStore, StateStore, StoreError, StoreFuture, Value as FactValue,
     Versioned,
@@ -664,10 +665,11 @@ pub enum MemoryMutation {
     RecordReadUnreserved,
     BuildFromExecutable,
     ResponseTypedKept,
+    ResumableReadsHistory,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -683,6 +685,7 @@ impl MemoryMutation {
         Self::RecordReadUnreserved,
         Self::BuildFromExecutable,
         Self::ResponseTypedKept,
+        Self::ResumableReadsHistory,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -708,6 +711,7 @@ impl MemoryMutation {
             Self::RecordReadUnreserved => "record_read_unreserved",
             Self::BuildFromExecutable => "build_from_executable",
             Self::ResponseTypedKept => "response_typed_kept",
+            Self::ResumableReadsHistory => "resumable_reads_history",
         }
     }
 
@@ -738,6 +742,9 @@ impl MemoryMutation {
                 referring && entry.peak.is_some() && entry.case.reopen.is_none()
             }
             Self::BuildFromExecutable => entry.case.rebuilt && entry.gated(),
+            Self::ResumableReadsHistory => {
+                entry.combo == "claude/memo" && entry.case.compact.is_some() && entry.gated()
+            }
         }
     }
 
@@ -761,6 +768,7 @@ impl MemoryMutation {
             | Self::RecordReadUnreserved
             | Self::ResponseTypedKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
+            Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
         }
     }
 
@@ -772,7 +780,8 @@ impl MemoryMutation {
             | Self::RowsUnsplit
             | Self::FactsResident
             | Self::ContentsCopied
-            | Self::BuildFromExecutable => ClaudeMutation::None,
+            | Self::BuildFromExecutable
+            | Self::ResumableReadsHistory => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -799,7 +808,15 @@ impl MemoryMutation {
             | Self::ThreadReadsHistory
             | Self::RecordReadUnreserved
             | Self::BuildFromExecutable
-            | Self::ResponseTypedKept => TurnLogMutation::None,
+            | Self::ResponseTypedKept
+            | Self::ResumableReadsHistory => TurnLogMutation::None,
+        }
+    }
+
+    const fn durability(self) -> DurabilityMutation {
+        match self {
+            Self::ResumableReadsHistory => DurabilityMutation::ResumableReadsHistory,
+            _ => DurabilityMutation::None,
         }
     }
 
@@ -1204,6 +1221,7 @@ async fn session(
     THREADS.store(options.threads, Ordering::Release);
     nanocode::claude::sim::mutate(options.claude);
     nanocode_turnlog::sim::mutate(options.turnlog);
+    nanocode_durability::sim::mutate(options.mutation.durability());
     release_formats(options.released, options.budget.is_some());
     if options.gemini_copies {
         nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
@@ -1219,6 +1237,7 @@ async fn session(
     nanocode_turnlog::sim::release_written_ahead(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
+    nanocode_durability::sim::mutate(DurabilityMutation::None);
     nanocode_backend_antigravity::sim::mutate(GeminiMutation::None);
     let mut report = outcome?;
     report.written = written?;
@@ -1482,11 +1501,11 @@ pub(crate) async fn reopen(
 ) -> Result<nanocode::Agent, String> {
     let opened = match (how, store) {
         (Reopen::Loaded, Some(store)) => {
-            let stored = store
-                .load(SESSION)
+            let resumable = store
+                .load_resumable_deferred(SESSION)
                 .await
                 .map_err(|error| format!("load: {error}"))?;
-            runtime.open_loaded_owned(store, stored).await
+            runtime.open_resumable(store, resumable).await
         }
         _ => runtime.open_session(SESSION).await,
     };

@@ -576,6 +576,7 @@ default_table='
 1 canary_memory_facts_resident canary:8:8 --scenario memory --mutation facts_resident
 1 canary_memory_first_turn_rehydrates canary:2:2 --scenario memory --mutation first_turn_rehydrates
 1 canary_memory_response_typed_kept canary:2:2 --scenario memory --mutation response_typed_kept
+1 canary_memory_resumable_reads_history canary:1:1 --scenario memory --mutation resumable_reads_history
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged

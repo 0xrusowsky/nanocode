@@ -173,6 +173,7 @@ pub(super) fn load_resumable<'a>(
 ) -> FormatFuture<'a, Result<ResumableSession>> {
     Box::pin(async move {
         let state = this.require_head(id).await?;
+        let defers = defers && !crate::sim::mutated(crate::sim::Mutation::ResumableReadsHistory);
         let (checkpoint, checkpoint_payload, hydrated) =
             match this.loaded_checkpoint(id, &state, defers).await? {
                 Some((checkpoint, payload, records, hydrated)) => (
