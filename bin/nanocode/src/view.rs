@@ -455,6 +455,9 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
     let buffer = frame.buffer_mut();
     Clear.render(popup, buffer);
     let (kind, keys) = match finder.mention {
+        Mention::File if matches!(&app.finder_panes, crate::rex_mentions::FinderPanes::Listed(panes) if !panes.is_empty()) => {
+            ("files and Rex panes", "tab/enter insert · esc close")
+        }
         Mention::File => (
             "files",
             "tab complete or open a folder · enter insert · esc close",

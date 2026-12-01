@@ -48,6 +48,7 @@ pub(super) fn run(
             workspace_files: None,
             workspace_skills: None,
             files_loading: false,
+            finder_panes: Default::default(),
             attachments: Vec::new(),
             attachments_by_id: HashMap::new(),
             next_attachments: Vec::new(),

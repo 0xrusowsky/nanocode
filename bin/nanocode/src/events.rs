@@ -1633,7 +1633,7 @@ pub fn runner_routes(runtime: &nanocode::Nanocode) -> Vec<RunnerRoute> {
 
 fn prompt_text(input: &Value) -> String {
     match input {
-        Value::String(text) => text.clone(),
+        Value::String(text) => crate::rex_mentions::prompt_display(text).to_owned(),
         other => {
             let mut texts = Vec::new();
             collect_text(other, &mut texts);
@@ -1652,7 +1652,7 @@ fn collect_text(value: &Value, texts: &mut Vec<String>) {
         Value::Array(items) => items.iter().for_each(|item| collect_text(item, texts)),
         Value::Object(map) => {
             if let Some(Value::String(text)) = map.get("text") {
-                texts.push(text.clone());
+                texts.push(crate::rex_mentions::prompt_display(text).to_owned());
             } else if map
                 .get("type")
                 .and_then(Value::as_str)

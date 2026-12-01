@@ -30,6 +30,8 @@ mod patch;
 mod prepare;
 mod python;
 mod rewind;
+mod rex;
+mod rex_mentions;
 mod sessions;
 mod setup;
 mod side;
@@ -839,11 +841,14 @@ fn print_transcript(transcript: &[TranscriptItem]) -> std::io::Result<()> {
     out.flush()
 }
 
-fn print_sessions(page: &[nanocode::durability::SessionSummary]) -> std::io::Result<()> {
+fn print_sessions(
+    page: &[nanocode::durability::SessionSummary],
+    live: &rex::LiveSessions,
+) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
     for session in page {
         let record = &session.record;
-        writeln!(
+        write!(
             out,
             "{}  {:>8}  {:<20}  {}",
             record.session_id,
@@ -851,6 +856,10 @@ fn print_sessions(page: &[nanocode::durability::SessionSummary]) -> std::io::Res
             sessions::model(record),
             sessions::title(session)
         )?;
+        for window in live.windows(&record.session_id) {
+            write!(out, " · Rex tab {window:?}")?;
+        }
+        writeln!(out)?;
     }
     out.flush()
 }

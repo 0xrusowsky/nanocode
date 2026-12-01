@@ -46,15 +46,8 @@ pub(super) fn interactive(
                 },
             },
         )?;
-        let prepared = prepare(&args, clients, &mut |_| {}, false).await;
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                drop(terminal);
-                return Err(error);
-            }
-        };
-        let resolved = match args.resume.as_deref() {
+        let prepared = prepare(&args, clients, &mut |_| {}, false).await?;
+        let (resume, pick_session) = match args.resume.as_deref() {
             Some("") => Ok((None, true)),
             Some(wanted) => resumed_session(&prepared.host, wanted)
                 .await
@@ -63,17 +56,18 @@ pub(super) fn interactive(
                 .await
                 .map(|id| (Some(id), false)),
             None => Ok((None, false)),
-        };
-        let (resume, pick_session) = match resolved {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                drop(terminal);
-                return Err(error);
-            }
-        };
+        }?;
         if (resume.is_some() || pick_session) && prepared.host.config.store.is_none() {
             drop(terminal);
             return Err("--resume and --continue require durability; remove --ephemeral".into());
+        }
+        if reload.is_none()
+            && let (Some(block), Some(session_id)) = (crate::rex::current_block(), &resume)
+            && let Some(window) = crate::rex::focus_live_session(&block, session_id).await?
+        {
+            drop(terminal);
+            writeln!(std::io::stdout().lock(), "focused Rex tab {window:?}")?;
+            return Ok(());
         }
         let last_session = match resume.is_none() && !pick_session && reload.is_none() {
             true => crate::slash::last_session(&prepared.host).await,
@@ -147,7 +141,14 @@ pub(super) fn list_sessions(
                 })
                 .await?
                 .is_empty();
-        let printed = print_sessions(&page);
+        let live = match crate::rex::live_sessions().await {
+            Ok(live) => live,
+            Err(error) => {
+                let _ = writeln!(std::io::stderr().lock(), "nanocode: {error}");
+                crate::rex::LiveSessions::default()
+            }
+        };
+        let printed = print_sessions(&page, &live);
         if more && printed.is_ok() {
             eprintln!("nanocode: more sessions than the {limit} shown; --limit <n> lists more");
         }

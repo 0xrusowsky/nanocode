@@ -557,8 +557,9 @@ impl App {
         let tx = self.tx.clone();
         nanocode_platform::spawn_joined(&mut self.submissions, async move {
             let send = |update| drop(tx.send(AppEvent::Side { pane: id, update }));
+            let prompt = crate::extras::attach_rex_prompt(turn.prompt, &tx).await;
             match agent
-                .prompt(PromptRequest::new(turn.prompt).request_id(turn.id))
+                .prompt(PromptRequest::new(prompt).request_id(turn.id))
                 .await
             {
                 Ok(turn) => {
@@ -607,6 +608,7 @@ impl App {
         let tx = self.tx.clone();
         let task = nanocode_platform::spawn_task(async move {
             let send = |update| drop(tx.send(AppEvent::Btw { id, update }));
+            let prompt = crate::extras::attach_rex_text(prompt, &tx).await;
             let answer = match (owner, root, control) {
                 (None, Some(agent), _) => agent.side_question(prompt).await,
                 (Some(child), Some(agent), Some(control)) => {

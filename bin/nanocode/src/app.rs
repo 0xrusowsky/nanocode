@@ -81,6 +81,7 @@ pub enum AppEvent {
         control: TurnControl,
     },
     Files(std::result::Result<Vec<String>, String>),
+    RexPanes(std::result::Result<Vec<crate::rex_mentions::Pane>, crate::rex::Error>),
     ShellOutput {
         index: usize,
         bytes: Vec<u8>,
@@ -124,6 +125,11 @@ pub enum AppEvent {
     AgentReady(Box<Ready>),
     AgentFailed(String),
     Sessions(std::result::Result<Vec<SessionSummary>, String>),
+    RexResume {
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    },
     Btw {
         id: u64,
         update: BtwUpdate,
@@ -163,6 +169,7 @@ impl AppEvent {
             Self::TurnStarted { .. } => "turn_started",
             Self::RoutedTurn { .. } => "routed_turn",
             Self::Files(_) => "files",
+            Self::RexPanes(_) => "rex_panes",
             Self::ShellOutput { .. } => "shell_output",
             Self::ShellDone { .. } => "shell_done",
             Self::ImagePasted(_) => "image_pasted",
@@ -176,6 +183,7 @@ impl AppEvent {
             Self::AgentReady(_) => "agent_ready",
             Self::AgentFailed(_) => "agent_failed",
             Self::Sessions(_) => "sessions",
+            Self::RexResume { .. } => "rex_resume",
             Self::Btw { .. } => "btw",
             Self::Side { .. } => "side",
             Self::Subagent(_) => "subagent",
@@ -344,6 +352,7 @@ pub struct App {
     pub(crate) workspace_files: Option<Vec<String>>,
     pub(crate) workspace_skills: Option<Vec<String>>,
     pub(crate) files_loading: bool,
+    pub(crate) finder_panes: crate::rex_mentions::FinderPanes,
     pub(crate) attachments: Vec<PathBuf>,
     attachments_by_id: HashMap<String, Vec<PathBuf>>,
     next_attachments: Vec<PathBuf>,
@@ -1038,6 +1047,10 @@ impl App {
                 self.files_loaded(files);
                 Redraw::Immediate
             }
+            AppEvent::RexPanes(panes) => {
+                self.rex_panes_loaded(panes);
+                Redraw::Immediate
+            }
             AppEvent::ShellOutput { index, bytes } => {
                 self.shell_output(index, &bytes);
                 Redraw::Streaming
@@ -1225,6 +1238,11 @@ impl App {
                 );
                 Redraw::Immediate
             }
+            AppEvent::RexResume {
+                generation,
+                session_id,
+                result,
+            } => self.rex_resume(generation, session_id, result),
             AppEvent::Sessions(result) => {
                 match result {
                     Ok(sessions) if sessions.is_empty() => {
@@ -1327,6 +1345,30 @@ impl App {
                 Redraw::Immediate
             }
         }
+    }
+
+    fn rex_resume(
+        &mut self,
+        generation: u64,
+        session_id: String,
+        result: std::result::Result<Option<String>, crate::rex::Error>,
+    ) -> Redraw {
+        if generation != self.generation {
+            return Redraw::None;
+        }
+        self.starting = false;
+        match result {
+            Ok(Some(window)) => {
+                self.notice(NoticeLevel::Info, format!("focused Rex tab {window:?}"));
+                self.after_turn();
+            }
+            Ok(None) => self.resume_here(session_id),
+            Err(error) => {
+                self.notice(NoticeLevel::Error, error.to_string());
+                self.after_turn();
+            }
+        }
+        Redraw::Immediate
     }
 
     fn ready(&mut self, ready: Ready) {
@@ -1765,6 +1807,7 @@ impl App {
         let span = self.spans.begin(&id, Some(agent.session_id()));
         let task = nanocode_trace::Instrument::instrument(
             async move {
+                let sent = crate::extras::attach_rex_prompt(sent, &tx).await;
                 let request = PromptRequest::new(sent.clone()).request_id(id.clone());
                 match agent.prompt(request).await {
                     Ok(turn) => {
@@ -1870,6 +1913,7 @@ impl App {
             let tx = self.tx.clone();
             let generation = self.generation;
             nanocode_platform::spawn_joined(&mut self.submissions, async move {
+                let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
                 let result = control
                     .steer_with_id(id.clone(), prompt)
                     .await
@@ -1910,6 +1954,7 @@ impl App {
             let agent = agent.clone();
             let tx = self.tx.clone();
             nanocode_platform::spawn_joined(&mut self.submissions, async move {
+                let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
                 match agent.route_prompt(prompt).await {
                     Ok(PromptRoute::Steered) => {
                         drop(tx.send(AppEvent::SteerSent { id, result: Ok(()) }))

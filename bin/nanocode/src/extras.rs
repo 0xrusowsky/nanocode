@@ -12,7 +12,10 @@ use nanocode_tui::{
     transcript::{CellKind, NoticeLevel, ToolBody, ToolCell, ToolStatus},
 };
 
-use crate::app::{App, AppEvent, Overlay, PickerPurpose};
+use crate::{
+    app::{App, AppEvent, Overlay, PickerPurpose},
+    rex_mentions::{FinderPanes, Pane},
+};
 
 pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -79,6 +82,27 @@ pub fn prompt_for(text: &str, attachments: &[PathBuf]) -> Prompt {
             detail: None,
         })),
     )
+}
+
+pub(crate) async fn attach_rex_prompt(
+    prompt: Prompt,
+    tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
+) -> Prompt {
+    crate::rex_mentions::attach_prompt(prompt, &|level, text| {
+        drop(tx.send(AppEvent::Notice(level, text)));
+    })
+    .await
+}
+
+pub(crate) async fn attach_rex_text(
+    mut text: String,
+    tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
+) -> String {
+    crate::rex_mentions::attach_text(&mut text, &|level, text| {
+        drop(tx.send(AppEvent::Notice(level, text)));
+    })
+    .await;
+    text
 }
 
 pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
@@ -215,6 +239,7 @@ impl App {
         else {
             self.finder = None;
             self.finder_dismissed = None;
+            self.reset_rex_finder();
             return;
         };
         if self.finder_dismissed == Some(start) {
@@ -228,15 +253,23 @@ impl App {
             self.finder = None;
         }
         if mention == Mention::Skill {
+            self.reset_rex_finder();
             self.update_skill_finder(start, &query);
             return;
         }
+        self.load_rex_panes();
         match &self.workspace_files {
             Some(files) => {
                 let finder = self.finder.get_or_insert_with(|| Finder {
                     start,
                     mention,
-                    finder: FileFinder::new(files.clone()),
+                    finder: match &self.finder_panes {
+                        FinderPanes::Listed(panes) => FileFinder::with_choices(
+                            files.clone(),
+                            panes.iter().map(|pane| pane.choice().to_owned()).collect(),
+                        ),
+                        _ => FileFinder::new(files.clone()),
+                    },
                 });
                 finder.start = start;
                 finder.finder.set_query(&query);
@@ -250,6 +283,48 @@ impl App {
                 });
             }
             None => {}
+        }
+    }
+
+    fn load_rex_panes(&mut self) {
+        if !matches!(self.finder_panes, FinderPanes::Idle) {
+            return;
+        }
+        let Some(current) = crate::rex::current_block() else {
+            self.finder_panes = FinderPanes::Unavailable;
+            return;
+        };
+        self.finder_panes = FinderPanes::Loading;
+        let tx = self.tx.clone();
+        nanocode_platform::spawn_task(async move {
+            drop(tx.send(AppEvent::RexPanes(
+                crate::rex_mentions::list(&current).await,
+            )));
+        });
+    }
+
+    pub(crate) fn rex_panes_loaded(&mut self, result: Result<Vec<Pane>, crate::rex::Error>) {
+        self.finder_panes = match result {
+            Ok(panes) => FinderPanes::Listed(panes),
+            Err(error) if error.is_missing_cli() => FinderPanes::Unavailable,
+            Err(error) => {
+                self.notice(NoticeLevel::Error, format!("Rex pane finder: {error}"));
+                FinderPanes::Listed(Vec::new())
+            }
+        };
+        if self
+            .finder
+            .as_ref()
+            .is_some_and(|finder| finder.mention == Mention::File)
+        {
+            self.finder = None;
+        }
+        self.update_finder();
+    }
+
+    fn reset_rex_finder(&mut self) {
+        if matches!(self.finder_panes, FinderPanes::Listed(_)) {
+            self.finder_panes = FinderPanes::Idle;
         }
     }
 
@@ -311,6 +386,18 @@ impl App {
             self.finder = Some(finder);
             return false;
         };
+        if finder.mention == Mention::File
+            && let FinderPanes::Listed(panes) = &self.finder_panes
+            && let Some(pane) = finder
+                .finder
+                .selected_choice()
+                .and_then(|index| panes.get(index))
+        {
+            self.composer
+                .replace_before_cursor(finder.start, &format!("{} ", pane.token()));
+            self.reset_rex_finder();
+            return true;
+        }
         let sigil = finder.mention.sigil();
         if open && finder.mention == Mention::File && selected.ends_with('/') {
             self.composer
@@ -321,6 +408,7 @@ impl App {
         }
         self.composer
             .replace_before_cursor(finder.start, &format!("{sigil}{selected} "));
+        self.reset_rex_finder();
         true
     }
 
@@ -328,6 +416,7 @@ impl App {
         if let Some(finder) = self.finder.take() {
             self.finder_dismissed = Some(finder.start);
         }
+        self.reset_rex_finder();
     }
 
     pub(crate) fn run_shell(&mut self, command: String) {

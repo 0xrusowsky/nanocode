@@ -367,6 +367,28 @@ impl App {
             self.flash("already in this session");
             return;
         }
+        if let Some(block) = crate::rex::current_block() {
+            if self.starting {
+                self.flash("wait for the session to finish starting");
+                return;
+            }
+            let tx = self.tx.clone();
+            let generation = self.generation;
+            self.starting = true;
+            nanocode_platform::spawn_task(async move {
+                let result = crate::rex::focus_live_session(&block, &session_id).await;
+                drop(tx.send(AppEvent::RexResume {
+                    generation,
+                    session_id,
+                    result,
+                }));
+            });
+        } else {
+            self.resume_here(session_id);
+        }
+    }
+
+    pub(crate) fn resume_here(&mut self, session_id: String) {
         let previous = self.agent.take();
         let host = self.host.clone();
         let tx = self.tx.clone();

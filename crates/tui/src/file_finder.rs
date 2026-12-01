@@ -8,6 +8,7 @@ use crate::theme::Theme;
 #[derive(Clone, Debug, Default)]
 pub struct FileFinder {
     files: Vec<String>,
+    choice_count: usize,
     query: String,
     normalized: Vec<(String, usize)>,
     matches: Vec<usize>,
@@ -18,6 +19,11 @@ pub struct FileFinder {
 impl FileFinder {
     #[must_use]
     pub fn new(files: Vec<String>) -> Self {
+        Self::with_choices(files, Vec::new())
+    }
+
+    #[must_use]
+    pub fn with_choices(files: Vec<String>, mut choices: Vec<String>) -> Self {
         let mut entries = files
             .iter()
             .flat_map(|path| {
@@ -28,8 +34,10 @@ impl FileFinder {
         entries.extend(files);
         let mut files = entries.into_iter().collect::<Vec<_>>();
         files.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+        let choice_count = choices.len();
+        choices.extend(files);
         let mut finder = Self {
-            normalized: files
+            normalized: choices
                 .iter()
                 .map(|path| {
                     let normalized = path.to_lowercase();
@@ -40,7 +48,8 @@ impl FileFinder {
                     (normalized, name_start)
                 })
                 .collect(),
-            files,
+            files: choices,
+            choice_count,
             ..Self::default()
         };
         finder.refresh("", false);
@@ -81,6 +90,14 @@ impl FileFinder {
         self.matches
             .get(self.selected)
             .map(|index| self.files[*index].as_str())
+    }
+
+    #[must_use]
+    pub fn selected_choice(&self) -> Option<usize> {
+        self.matches
+            .get(self.selected)
+            .copied()
+            .filter(|&index| index < self.choice_count)
     }
 
     pub const fn select_next(&mut self) {

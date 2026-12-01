@@ -484,6 +484,7 @@ impl App {
         }
         let tx = self.tx.clone();
         nanocode_platform::spawn_task(async move {
+            let text = crate::extras::attach_rex_text(text, &tx).await;
             if let Err(error) = control
                 .send_user_message(&root, id, MessagePriority::Urgent, text)
                 .await
