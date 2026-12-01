@@ -1335,6 +1335,10 @@ impl Plains {
         Ok(Some(records))
     }
 
+    fn holds(&self, row: u64) -> bool {
+        self.rows.contains_key(&row)
+    }
+
     fn clear(&mut self) {
         self.bytes = 0;
         self.held = None;
@@ -1601,6 +1605,32 @@ impl Reads {
         Ok(())
     }
 
+    async fn chained(
+        &mut self,
+        host: &dyn LogHost,
+        scope: &str,
+        row: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<(u64, String)>, StoreError> {
+        if let Some(rows) = self.chain(row, from) {
+            return Ok(rows);
+        }
+        let Some(links) = self.links.get(&row) else {
+            return self.scan(host, scope, from, to).await;
+        };
+        let wanted = links
+            .iter()
+            .filter(|link| link.start >= from)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.fetch(host, scope, wanted).await?;
+        match self.chain(row, from) {
+            Some(rows) => Ok(rows),
+            None => self.scan(host, scope, from, to).await,
+        }
+    }
+
     async fn scan(
         &mut self,
         host: &dyn LogHost,
@@ -1646,7 +1676,12 @@ async fn read_sections(
         let mut wanted = Vec::with_capacity(batch.len());
         for (_, section) in batch {
             let range = chained(fold, chains, *section);
+            let held = chains.plains.holds(section.row);
             match fold.chain_links(*section) {
+                Some(links) if held => {
+                    wanted.push(section.row..section.row + section.rows);
+                    chains.reads.links.insert(section.row, links);
+                }
                 Some(links) => {
                     wanted.extend(
                         links
@@ -1851,10 +1886,12 @@ async fn section_records(
                 monotonic_counter.nc.turnlog.chain_rows_skipped = from - first
             });
             if from < section.row {
-                stored = match chains.reads.chain(section.row, from) {
-                    Some(rows) => chain_rows(rows),
-                    None => chain_rows(chains.reads.scan(host, scope, from, end).await?),
-                };
+                stored = chain_rows(
+                    chains
+                        .reads
+                        .chained(host, scope, section.row, from, end)
+                        .await?,
+                );
             }
         }
     }

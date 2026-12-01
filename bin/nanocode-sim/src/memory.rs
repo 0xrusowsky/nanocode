@@ -258,6 +258,7 @@ struct Case {
     row_bytes: Option<u64>,
     released: bool,
     threads: bool,
+    ahead: bool,
 }
 
 #[derive(Clone)]
@@ -293,6 +294,7 @@ impl Gated {
                 ("rule", "index") => case.rule = Rule::Index,
                 ("compact", turns) => case.compact = Some(turns.parse().ok()?),
                 ("formats", "released") => case.released = true,
+                ("layout", "written_ahead") => case.ahead = true,
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
@@ -347,6 +349,7 @@ struct Options {
     reopen: Option<usize>,
     row_bytes: u64,
     released: bool,
+    ahead: bool,
     seed: u64,
     only: Vec<Gated>,
     gate: bool,
@@ -375,6 +378,7 @@ impl Options {
             thought: None,
             compact: None,
             released: false,
+            ahead: false,
             budget: None,
             reopen: None,
             row_bytes: CLOUDFLARE_VALUE_BYTES,
@@ -465,6 +469,7 @@ impl Options {
         }
         options.compact = case.compact.or(options.compact);
         options.released |= case.released;
+        options.ahead |= case.ahead;
         options.budget = case.budget.or(options.budget);
         options.reopen = case.reopen.or(options.reopen);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
@@ -549,7 +554,7 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
 pub fn main(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         eprintln!(
-            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
+            "usage: nanocode-sim --memory [--memory-gate | --memory-gate-retained] [--only 'BACKEND/MODE[=retained|=limits|=report|=measure] [peak_bytes=N margin_bytes=N] [turns=N] [rounds=N] [profile=P] [rule=index] [compact=N] [budget=N] [reopen_bytes=N] [row_bytes=N] [formats=released] [layout=written_ahead]',...] [--mutation {}] [--turns N] [--rounds N] [--size-profile mixed|tools|chat|agent|thinking] [--memory-budget N] [--reopen-bytes N] [--row-bytes N] [--compact N] [--released] [--min-bytes N] [--max-bytes N] [--seed S] [--retained-k K] [--retained-m M] [--verbose]",
             MemoryMutation::names()
         );
         return ExitCode::FAILURE;
@@ -1134,10 +1139,12 @@ async fn session(
     if options.gemini_copies {
         nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
     }
+    nanocode_turnlog::sim::release_written_ahead(options.ahead);
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
     disk.remove();
     release_formats(false, false);
+    nanocode_turnlog::sim::release_written_ahead(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_turnlog::sim::mutate(TurnLogMutation::None);
     nanocode_backend_antigravity::sim::mutate(GeminiMutation::None);
