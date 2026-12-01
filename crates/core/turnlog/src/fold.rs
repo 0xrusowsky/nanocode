@@ -2672,15 +2672,21 @@ impl Fold {
             .collect()
     }
 
-    pub(crate) fn written_pages(&self) -> usize {
+    pub(crate) fn touched_pages(&self) -> usize {
+        let shelved = self.shelved.values().flat_map(|shelf| {
+            (0..shelf.ends.len())
+                .filter_map(|index| self.page_of(&shelf.key(index)).map(|(first, _)| first))
+        });
         let pages = self
             .writes()
             .into_iter()
+            .chain(self.unindexed().map(String::as_str))
             .filter_map(|owner| self.page_of(owner).map(|(first, _)| first))
+            .chain(shelved)
             .collect::<BTreeSet<_>>();
         assert!(
             pages.len() <= self.pages.len(),
-            "written owners lie in listed pages"
+            "owners touched since the snapshot lie in listed pages"
         );
         pages.len()
     }

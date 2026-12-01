@@ -177,6 +177,7 @@ struct Index {
     leaves: BTreeMap<u64, Page>,
     merged: Vec<u64>,
     next: u64,
+    page_bytes: usize,
     pages: BTreeMap<String, Page>,
     root: Option<Section>,
     rows: Vec<(u64, String)>,
@@ -939,6 +940,7 @@ fn index(
         leaves: BTreeMap::new(),
         merged: Vec::new(),
         next: sections.next,
+        page_bytes: 0,
         pages: plan.kept,
         root: None,
         rows: Vec::new(),
@@ -951,6 +953,7 @@ fn index(
     };
     let mut lines = Vec::new();
     index_runs(spare, fold, sections, &mut index, limit)?;
+    let paged = index.bytes;
     for (first, records) in plan.pages {
         let mut fence = Some(first);
         let mut open: Option<(String, codec::Packer)> = None;
@@ -981,6 +984,7 @@ fn index(
             index.seal(spare, first, packer, limit)?;
         }
     }
+    index.page_bytes = index.bytes - paged;
     let paging = !fold.interiors().is_empty()
         || (Formats::writes(Layout::PagedRoot)
             && !crate::sim::mutated(crate::sim::Mutation::RootUnpaged));
@@ -3989,6 +3993,7 @@ impl Follower {
 #[derive(Clone, Copy)]
 struct Measured {
     packed: usize,
+    page_bytes: usize,
     pages: usize,
     plain: usize,
     rewrite: usize,
@@ -4005,17 +4010,47 @@ impl Measured {
     }
 
     fn rewrite(self, pages: usize) -> usize {
-        let scaled = (self.rewrite as u128 * pages.max(self.pages) as u128)
+        assert!(
+            self.page_bytes <= self.rewrite,
+            "a measured rewrite holds its index pages"
+        );
+        let scaled = (self.page_bytes as u128 * pages.max(self.pages) as u128)
             .checked_div(self.pages as u128)
-            .map_or(self.rewrite, |scaled| {
+            .map_or(self.page_bytes, |scaled| {
                 usize::try_from(scaled).unwrap_or(usize::MAX)
             });
+        let rewrite = (self.rewrite - self.page_bytes).saturating_add(scaled);
         assert!(
-            scaled >= self.rewrite,
+            rewrite >= self.rewrite,
             "a rewrite estimate never falls below its measurement"
         );
-        scaled
+        rewrite
     }
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    later: usize,
+    rewrite: usize,
+    size: usize,
+}
+
+fn committed_bytes(buffer: &[Record]) -> Result<usize, StoreError> {
+    let mut line = Vec::new();
+    let mut committed = 0;
+    for record in buffer {
+        let held = match record {
+            Record::Event { .. } | Record::Fact { .. } => true,
+            Record::Stored { key, .. } => !key.contains('\n'),
+            _ => false,
+        };
+        if held {
+            crate::record::write(record, &mut line)?;
+            committed += line.len() + 1;
+            line.clear();
+        }
+    }
+    Ok(committed)
 }
 
 fn inline_bytes(buffer: &[Record]) -> Result<usize, StoreError> {
@@ -4056,28 +4091,39 @@ impl Writer {
         basis: Measured,
         keep: u64,
         keep_fact: u64,
-    ) -> Result<(usize, usize), StoreError> {
+    ) -> Result<Trial, StoreError> {
         let plain = measured(&self.fold, keep, keep_fact)?;
         let inline = inline_bytes(&self.buffer)?;
-        let rewrite = basis.rewrite(self.fold.written_pages());
+        let rewrite = basis.rewrite(self.fold.touched_pages());
         let size = basis.size(plain - inline.min(plain), rewrite);
         assert!(size >= rewrite, "a snapshot's size holds its rewrite");
+        let committed = committed_bytes(&self.buffer)?;
+        let later = basis.size(plain - committed.min(plain), rewrite);
+        assert!(
+            later >= rewrite,
+            "a later snapshot's size holds its rewrite"
+        );
         self.state = plain;
-        Ok((size, rewrite))
+        Ok(Trial {
+            later,
+            rewrite,
+            size,
+        })
     }
 
-    fn decide(
-        &mut self,
-        (ratio, cost): (usize, Option<usize>),
-        tail: usize,
-        size: usize,
-        rewrite: usize,
-    ) -> bool {
+    fn decide(&mut self, (ratio, cost): (usize, Option<usize>), tail: usize, trial: Trial) -> bool {
+        let Trial {
+            later,
+            rewrite,
+            size,
+        } = trial;
         let cost = cost.filter(|_| !crate::sim::mutated(crate::sim::Mutation::SnapshotCostIgnored));
         let paid = cost.map_or(0, |cost| cost * size);
         if self.snapshot + self.tail > ratio * size && tail >= ratio * rewrite && tail >= paid {
             return true;
         }
+        let size = later;
+        let paid = cost.map_or(0, |cost| cost * size);
         let due = (ratio * size).saturating_sub(self.snapshot);
         let projected = match self.tried {
             Some((before, size_before)) if tail > before && size > size_before => {
@@ -7132,9 +7178,7 @@ impl Writing {
             _ => None,
         };
         let written = match estimate {
-            Some((size, rewrite)) => {
-                writer.decide((self.ratio, self.cost_ratio), tail, size, rewrite)
-            }
+            Some(trial) => writer.decide((self.ratio, self.cost_ratio), tail, trial),
             None => due || bound,
         };
         let declined = estimate.is_some() && !written;
@@ -7307,7 +7351,8 @@ impl Writing {
                 })?;
             let measured = Measured {
                 packed: packed.packed.len(),
-                pages: writer.fold.written_pages(),
+                page_bytes: index.page_bytes,
+                pages: writer.fold.touched_pages(),
                 plain: packed.plain,
                 rewrite,
             };
@@ -7316,11 +7361,19 @@ impl Writing {
             let size = measured.size(packed.plain - inline.min(packed.plain), rewrite);
             let unmeasured =
                 written && crate::sim::mutated(crate::sim::Mutation::EstimatedTrialWrites);
-            if due
-                || bound
-                || unmeasured
-                || (!declined && writer.decide((self.ratio, self.cost_ratio), tail, size, rewrite))
-            {
+            let forced = due || bound || unmeasured;
+            let write = forced
+                || (!declined && {
+                    let committed = committed_bytes(&writer.buffer)?;
+                    let later = measured.size(packed.plain - committed.min(packed.plain), rewrite);
+                    let trial = Trial {
+                        later,
+                        rewrite,
+                        size,
+                    };
+                    writer.decide((self.ratio, self.cost_ratio), tail, trial)
+                });
+            if write {
                 snapshot = Some(Partitioned {
                     head: packed,
                     index,
