@@ -72,10 +72,11 @@ pub enum FactsMutation {
     AheadRewritten,
     AheadLandedEarly,
     AheadEdited,
+    AheadOrphaned,
 }
 
 impl FactsMutation {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::UndecidedCompaction,
         Self::DispatchBeforeIntent,
         Self::ReplaysIntent,
@@ -92,6 +93,7 @@ impl FactsMutation {
         Self::AheadRewritten,
         Self::AheadLandedEarly,
         Self::AheadEdited,
+        Self::AheadOrphaned,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -113,6 +115,7 @@ impl FactsMutation {
             Self::AheadRewritten => "ahead_rewritten",
             Self::AheadLandedEarly => "ahead_landed_early",
             Self::AheadEdited => "ahead_edited",
+            Self::AheadOrphaned => "ahead_orphaned",
         }
     }
 
@@ -276,6 +279,7 @@ struct FactsStats {
     archives: u64,
     big: u64,
     faults: u64,
+    plain_faults: u64,
     appended_max: u64,
 }
 
@@ -423,6 +427,7 @@ impl World {
             || mutated(FactsMutation::AheadUnskipped)
             || mutated(FactsMutation::AheadRewritten)
             || mutated(FactsMutation::AheadLandedEarly)
+            || mutated(FactsMutation::AheadOrphaned)
             || huge.is_some();
         let released = forced || drawn.chance(AHEAD_PPM);
         let big = released
@@ -939,12 +944,15 @@ fn run(seed: u64, verbose: bool) -> Result<u64, String> {
             big: world.ahead.big,
             forced: crate::factsahead::forced(),
             always_fault: mutated(FactsMutation::AheadUnskipped)
-                || mutated(FactsMutation::AheadLandedEarly),
+                || mutated(FactsMutation::AheadLandedEarly)
+                || mutated(FactsMutation::AheadOrphaned),
             always_repeat: mutated(FactsMutation::AheadRewritten),
             always_edit: mutated(FactsMutation::AheadEdited),
+            plain_fault: mutated(FactsMutation::AheadOrphaned),
         })?;
         world.stats.big += ahead.big;
         world.stats.faults += ahead.faults;
+        world.stats.plain_faults += ahead.plain_faults;
         world.stats.appended_max = world.stats.appended_max.max(ahead.appended_max);
     }
     if world.ahead.released && world.stats.appended_max > APPEND_BYTES_MAX as u64 {
@@ -996,6 +1004,9 @@ fn run_seed(seed: u64, mutation: FactsMutation, verbose: bool) -> Result<u64, St
         }
         FactsMutation::AheadEdited => {
             nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadEdited);
+        }
+        FactsMutation::AheadOrphaned => {
+            nanocode_turnlog::sim::mutate(nanocode_turnlog::sim::Mutation::AheadOrphaned);
         }
         _ => {}
     }

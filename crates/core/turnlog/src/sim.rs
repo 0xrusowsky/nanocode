@@ -99,6 +99,7 @@ pub enum Mutation {
     AheadRewritten,
     AheadLandedEarly,
     AheadEdited,
+    AheadOrphaned,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -118,6 +119,8 @@ thread_local! {
     static APPENDS_AHEAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BODIES_REWRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ROWS_UNPOINTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ORPHANS: std::cell::RefCell<BTreeMap<String, BTreeMap<u64, u64>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static ORPHAN_ROWS_SCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SEGMENT_ROWS_PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FETCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -340,6 +343,58 @@ pub(crate) fn appended_ahead() {
 #[must_use]
 pub fn bodies_rewritten() -> u64 {
     BODIES_REWRITTEN.replace(0)
+}
+
+#[must_use]
+pub fn orphan_rows_scanned() -> u64 {
+    ORPHAN_ROWS_SCANNED.replace(0)
+}
+
+pub fn forget_orphans() {
+    ORPHANS.with_borrow_mut(BTreeMap::clear);
+    ORPHAN_ROWS_SCANNED.set(0);
+    assert!(
+        ORPHANS.with_borrow(BTreeMap::is_empty),
+        "a forgotten log holds no orphaned rows"
+    );
+}
+
+pub(crate) fn orphaned(scope: &str, rows: std::ops::Range<u64>) {
+    assert!(!rows.is_empty(), "an orphaned run holds a row");
+    ORPHANS.with_borrow_mut(|orphans| {
+        let runs = orphans.entry(scope.to_owned()).or_default();
+        let end = runs.entry(rows.start).or_insert(rows.end);
+        *end = (*end).max(rows.end);
+    });
+}
+
+pub(crate) fn unorphaned(scope: &str, from: u64) {
+    ORPHANS.with_borrow_mut(|orphans| {
+        if let Some(runs) = orphans.get_mut(scope) {
+            runs.remove(&from);
+        }
+    });
+}
+
+pub(crate) fn scanned(scope: &str, rows: &[(u64, String)]) {
+    let orphan = ORPHANS.with_borrow(|orphans| {
+        let Some(runs) = orphans.get(scope) else {
+            return 0;
+        };
+        rows.iter()
+            .filter(|(seq, _)| {
+                runs.range(..=*seq)
+                    .next_back()
+                    .is_some_and(|(_, end)| *seq < *end)
+            })
+            .count() as u64
+    });
+    let before = ORPHAN_ROWS_SCANNED.get();
+    ORPHAN_ROWS_SCANNED.set(before + orphan);
+    assert!(
+        ORPHAN_ROWS_SCANNED.get() >= before,
+        "scanned orphan rows add up"
+    );
 }
 
 #[must_use]

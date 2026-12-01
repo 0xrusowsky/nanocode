@@ -825,6 +825,7 @@ pub struct Fold {
     segment_ends: BTreeMap<u64, u64>,
     segment_pages: SegmentPages,
     ending: Option<u64>,
+    fact_ending: Option<u64>,
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
@@ -3800,7 +3801,22 @@ impl Fold {
         })
     }
 
-    pub(crate) fn seal_facts(&mut self, row: u64, keep: u64) {
+    pub(crate) fn seal_facts(&mut self, row: u64, keep: u64, end: Option<u64>) {
+        if let Some(end) = end {
+            assert!(
+                self.fact_row < end,
+                "a sealed fact segment ends past its first row"
+            );
+            assert!(
+                end <= row,
+                "a sealed fact segment ends at or below its head"
+            );
+            let held = *self.segment_ends.entry(self.fact_row).or_insert(end);
+            assert_eq!(
+                held, end,
+                "a fact segment ends where its event segment ends"
+            );
+        }
         if let Some(segment) = self.sealed_fact_segment(keep) {
             let sealed = usize::try_from(segment.last - self.fact_base)
                 .expect("a sealed fact count fits in usize");
@@ -3933,13 +3949,30 @@ impl Fold {
         self.ending = end;
     }
 
+    pub(crate) const fn ending_facts(&mut self, end: Option<u64>) {
+        self.fact_ending = end;
+    }
+
     fn recorded_ends(&self) -> Vec<(u64, u64)> {
-        let pending = self.ending.map(|end| (self.segment_row, end));
+        let facts = self
+            .fact_ending
+            .filter(|_| self.fact_row != self.segment_row)
+            .map(|end| (self.fact_row, end));
+        let pending = self
+            .ending
+            .map(|end| (self.segment_row, end))
+            .into_iter()
+            .chain(facts)
+            .collect::<Vec<_>>();
+        assert!(
+            facts.is_none_or(|(row, end)| row < end),
+            "a pending fact segment end follows its first row"
+        );
         self.segment_ends
             .range(self.first_segment_row()..)
             .map(|(row, end)| (*row, *end))
-            .filter(|(row, _)| pending.is_none_or(|(sealing, _)| *row != sealing))
-            .chain(pending)
+            .filter(|(row, _)| pending.iter().all(|(sealing, _)| row != sealing))
+            .chain(pending.iter().copied())
             .collect()
     }
 

@@ -8,6 +8,7 @@ use nanocode_turnlog::{Compaction, Extension, LogHost, MemoryLog, ScopeRows, Sto
 
 const SECTION_TAG: char = 'p';
 const PART_TAG: char = '+';
+const HEAD_TAG: char = 's';
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -21,7 +22,9 @@ pub struct AheadFaults {
     inner: Arc<MemoryLog>,
     armed: AtomicU8,
     ahead: AtomicBool,
+    plain: AtomicBool,
     injected: AtomicU64,
+    injected_plain: AtomicU64,
 }
 
 fn written_ahead(rows: &[(u64, String)]) -> bool {
@@ -43,11 +46,18 @@ impl AheadFaults {
             inner,
             armed: AtomicU8::new(Fault::None as u8),
             ahead: AtomicBool::new(false),
+            plain: AtomicBool::new(false),
             injected: AtomicU64::new(0),
+            injected_plain: AtomicU64::new(0),
         }
     }
 
     pub fn arm(&self, fault: Fault) {
+        self.arm_on(fault, false);
+    }
+
+    pub fn arm_on(&self, fault: Fault, plain: bool) {
+        self.plain.store(plain, Ordering::SeqCst);
         self.armed.store(fault as u8, Ordering::SeqCst);
         self.ahead.store(false, Ordering::SeqCst);
         assert_eq!(
@@ -65,12 +75,22 @@ impl AheadFaults {
         self.injected.load(Ordering::SeqCst)
     }
 
+    pub fn injected_plain(&self) -> u64 {
+        self.injected_plain.load(Ordering::SeqCst)
+    }
+
     fn fault(&self, rows: &[(u64, String)]) -> Fault {
         if written_ahead(rows) {
             self.ahead.store(true, Ordering::SeqCst);
             return Fault::None;
         }
         if !self.ahead.swap(false, Ordering::SeqCst) {
+            return Fault::None;
+        }
+        let head = rows
+            .first()
+            .is_some_and(|(_, body)| body.starts_with(HEAD_TAG));
+        if head && self.plain.load(Ordering::SeqCst) {
             return Fault::None;
         }
         let fault = match self.armed.swap(Fault::None as u8, Ordering::SeqCst) {
@@ -80,6 +100,9 @@ impl AheadFaults {
         };
         if fault != Fault::None {
             self.injected.fetch_add(1, Ordering::SeqCst);
+            if !head {
+                self.injected_plain.fetch_add(1, Ordering::SeqCst);
+            }
         }
         fault
     }

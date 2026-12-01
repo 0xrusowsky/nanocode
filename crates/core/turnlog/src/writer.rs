@@ -1919,6 +1919,8 @@ struct Landing {
     written_len: usize,
     snapshot: Option<Partitioned>,
     ahead_rows: u64,
+    ahead_from: Option<u64>,
+    orphaned: Option<u64>,
 }
 
 struct Sealing {
@@ -1930,6 +1932,7 @@ struct Sealing {
     written_len: usize,
     sectioned_rows: u64,
     ahead_rows: u64,
+    orphaned: Option<u64>,
 }
 
 impl Attempt {
@@ -3150,6 +3153,25 @@ impl Ahead {
     }
 }
 
+fn orphan(writer: &mut Writer, scope: &str, from: u64, past: u64) {
+    assert!(from < past, "orphaned rows lie below the next row");
+    crate::sim::orphaned(scope, from..past);
+    if crate::sim::mutated(crate::sim::Mutation::AheadOrphaned) {
+        return;
+    }
+    let segment = writer.fold.segment_row();
+    if segment == 0 || from <= segment {
+        writer.fold.start_segment(past);
+        return;
+    }
+    let end = writer.orphans.entry(from).or_insert(past);
+    *end = (*end).max(past);
+    assert!(
+        writer.orphans.keys().all(|start| *start < past),
+        "every orphaned run lies below the next row"
+    );
+}
+
 async fn write_ahead(
     host: &dyn LogHost,
     scope: &str,
@@ -3202,6 +3224,7 @@ pub struct Follower {
     tail: usize,
     tail_plain: usize,
     within: Option<Duration>,
+    orphaned: Option<u64>,
 }
 
 impl Follower {
@@ -3231,6 +3254,7 @@ impl Follower {
             tail: 0,
             tail_plain: 0,
             within,
+            orphaned: None,
         };
         follower.take(stored).await?;
         Ok(follower)
@@ -3307,12 +3331,23 @@ impl Follower {
         let (Some(&(first, _)), Some(&(last, _))) = (stored.first(), stored.last()) else {
             return Ok(0);
         };
-        if self.first.is_none() {
-            self.first = Some(first);
-            self.fold.start_segment(first);
+        let (mut stored, apart) = apart(stored);
+        let landed = if crate::sim::mutated(crate::sim::Mutation::AheadOrphaned) {
+            Some(first)
+        } else {
+            stored.first().map(|(row, _)| *row)
+        };
+        if self.first.is_none()
+            && let Some(row) = landed
+        {
+            self.first = Some(row);
+            self.fold.start_segment(row);
         }
         self.next = last + 1;
-        let (mut stored, apart) = apart(stored);
+        self.orphaned = match stored.last() {
+            Some((row, _)) => apart.range(row + 1..).next().map(|(seq, _)| *seq),
+            None => self.orphaned.or_else(|| apart.keys().next().copied()),
+        };
         self.on_hand.extend(apart);
         if stored.is_empty() {
             self.held = Vec::new();
@@ -3466,7 +3501,7 @@ impl Follower {
         .await?;
         fold.reopen(EVENT_GAP);
         let floor = Some(fold.last_event());
-        Ok(Writer {
+        let mut writer = Writer {
             bases: BTreeMap::new(),
             buffer: Vec::new(),
             chains: Chains::default(),
@@ -3491,7 +3526,12 @@ impl Follower {
             measured: None,
             attempts: Vec::new(),
             stamps: Stamps::new(0),
-        })
+            orphans: BTreeMap::new(),
+        };
+        if let Some(from) = self.orphaned {
+            orphan(&mut writer, &self.scope, from, next);
+        }
+        Ok(writer)
     }
 
     async fn finish(mut self) -> Result<TurnLog, StoreError> {
@@ -3689,6 +3729,7 @@ impl Writer {
             written_len,
             sectioned_rows,
             ahead_rows,
+            orphaned,
         } = *sealing;
         let packed = part.head;
         let rewritten = part.sections.bytes + part.index.bytes;
@@ -3709,11 +3750,11 @@ impl Writer {
             .runs_indexed(part.index.runs, &part.index.merged, part.index.run_written);
         self.stats.sections += sectioned_rows;
         self.stats.snapshot_bytes += rewritten as u64;
-        self.fold.ending(
-            Formats::writes(Layout::SegmentEnds).then_some(seq - sectioned_rows - ahead_rows),
-        );
+        self.fold.ending(orphaned.or_else(|| {
+            Formats::writes(Layout::SegmentEnds).then_some(seq - sectioned_rows - ahead_rows)
+        }));
         self.fold.seal(seq, keep);
-        self.fold.seal_facts(seq, keep_fact);
+        self.fold.seal_facts(seq, keep_fact, orphaned);
         self.fold.prune_ends();
         self.history.clear();
         self.history.extend(packed.suffix());
@@ -3797,6 +3838,7 @@ struct Writer {
     measured: Option<Measured>,
     attempts: Vec<Attempt>,
     stamps: Stamps,
+    orphans: BTreeMap<u64, u64>,
 }
 
 type Job = Box<dyn for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, ()> + Send>;
@@ -5028,8 +5070,9 @@ async fn blobs(
     for (paged, wanted) in sealed.into_values() {
         let segment = paged.segment();
         let end = paged.end();
-        let (stored, apart) =
-            segment_apart(host.scan(scope, segment.row, end).await?, paged.recorded());
+        let held = host.scan(scope, segment.row, end).await?;
+        crate::sim::scanned(scope, &held);
+        let (stored, apart) = segment_apart(held, paged.recorded());
         ahead.extend(apart);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
@@ -5196,7 +5239,9 @@ async fn sealed_facts(
         if segment.last <= after {
             continue;
         }
-        let stored = segment_rows(host.scan(scope, segment.row, end).await?, recorded);
+        let held = host.scan(scope, segment.row, end).await?;
+        crate::sim::scanned(scope, &held);
+        let stored = segment_rows(held, recorded);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
         scanned += 1;
@@ -6086,9 +6131,11 @@ impl Writing {
         let placed_rows = placing
             .as_ref()
             .map_or(0, |placing| placing.section.rows as usize);
-        let due = self
-            .rows
-            .is_some_and(|rows| writer.tail_rows + placed_rows >= rows);
+        let orphaned = writer.orphans.keys().next().copied();
+        let due = orphaned.is_some()
+            || self
+                .rows
+                .is_some_and(|rows| writer.tail_rows + placed_rows >= rows);
         let bound = self
             .max_tail
             .is_some_and(|max| writer.tail_plain + plain.len() >= max)
@@ -6254,7 +6301,8 @@ impl Writing {
             writer.fold.committed(head);
             writer
                 .fold
-                .ending(Formats::writes(Layout::SegmentEnds).then_some(seq));
+                .ending(orphaned.or_else(|| Formats::writes(Layout::SegmentEnds).then_some(seq)));
+            writer.fold.ending_facts(orphaned);
             let packed = packed(
                 &mut spare,
                 &writer.fold,
@@ -6263,6 +6311,7 @@ impl Writing {
                 index.root,
             );
             writer.fold.ending(None);
+            writer.fold.ending_facts(None);
             writer.fold.committed(previous);
             let packed = match packed {
                 Ok(packed) => packed,
@@ -6512,10 +6561,12 @@ impl Writing {
             keep,
             keep_fact,
             written_len,
+            orphaned: snapshot.as_ref().and(orphaned),
             snapshot,
             ahead_rows,
+            ahead_from: written_ahead.first().map(|(row, _)| *row),
         };
-        let wrote_ahead = !written_ahead.is_empty();
+        let ahead_from = landing.ahead_from;
         self.written_ahead(&written_ahead, past).await?;
         drop(written_ahead);
         crate::sim::appended(
@@ -6607,8 +6658,11 @@ impl Writing {
             }
             Err(unsettled) => unsettled,
         };
-        if wrote_ahead && !crate::sim::mutated(crate::sim::Mutation::AheadUnskipped) {
+        if let Some(from) = ahead_from
+            && !crate::sim::mutated(crate::sim::Mutation::AheadUnskipped)
+        {
             self.writer.next = past;
+            orphan(&mut self.writer, &self.scope, from, past);
         }
         let fold = self.writer.fold.clone();
         self.writer.attempts.push(Attempt {
@@ -6642,6 +6696,7 @@ impl Writing {
         if let Err(error) = write_ahead(&*self.host, &self.scope, rows).await {
             if !crate::sim::mutated(crate::sim::Mutation::AheadUnskipped) {
                 self.writer.next = past;
+                orphan(&mut self.writer, &self.scope, rows[0].0, past);
             }
             if matches!(error, StoreError::Fenced) {
                 self.writer.fenced.store(true, Ordering::Release);
@@ -6685,8 +6740,17 @@ impl Writing {
             written_len,
             snapshot,
             ahead_rows,
+            ahead_from,
+            orphaned,
         } = landing;
+        if let Some(from) = ahead_from {
+            crate::sim::unorphaned(&self.scope, from);
+        }
         let writer = &mut self.writer;
+        if let Some(from) = ahead_from {
+            writer.orphans.remove(&from);
+        }
+        writer.orphans.retain(|start, _| *start > seq);
         let landed = writer.fold.land_ahead();
         assert!(
             landed.is_empty() || !crate::sim::mutated(crate::sim::Mutation::AheadLandedEarly),
@@ -6740,6 +6804,7 @@ impl Writing {
                     written_len,
                     sectioned_rows,
                     ahead_rows,
+                    orphaned,
                 };
                 writer.snapshotted(part, &sealing);
             }

@@ -32,6 +32,7 @@ const CACHE_PPM: u64 = 300_000;
 const REOPEN_PPM: u64 = 250_000;
 const FAULT_PPM: u64 = 250_000;
 const LANDED_PPM: u64 = 500_000;
+const PLAIN_FAULT_PPM: u64 = 500_000;
 const REPEAT_PPM: u64 = 300_000;
 const EDIT_PPM: u64 = 300_000;
 const EDIT_REPEAT_PPM: u64 = 500_000;
@@ -49,6 +50,7 @@ pub struct AheadStats {
     pub repeats: u64,
     pub edits: u64,
     pub faults: u64,
+    pub plain_faults: u64,
     pub reopens: u64,
     pub appended_max: u64,
 }
@@ -84,6 +86,7 @@ pub struct Phase<'a> {
     pub always_fault: bool,
     pub always_repeat: bool,
     pub always_edit: bool,
+    pub plain_fault: bool,
 }
 
 struct World<'a> {
@@ -128,11 +131,13 @@ fn open(host: &Arc<AheadFaults>, rows: usize) -> Result<TurnLog, String> {
 impl World<'_> {
     fn arm(&mut self) -> u64 {
         if self.phase.always_fault || self.phase.rng.chance(FAULT_PPM) {
-            self.phase.faults.arm(if self.phase.rng.chance(LANDED_PPM) {
+            let fault = if self.phase.rng.chance(LANDED_PPM) {
                 Fault::Landed
             } else {
                 Fault::Dropped
-            });
+            };
+            let plain = self.phase.plain_fault || self.phase.rng.chance(PLAIN_FAULT_PPM);
+            self.phase.faults.arm_on(fault, plain);
         }
         self.phase.faults.injected()
     }
@@ -142,6 +147,7 @@ impl World<'_> {
         write: impl FnOnce(&mut nanocode_turnlog::Writing) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         let before = self.arm();
+        let plain = self.phase.faults.injected_plain();
         let faults = Arc::clone(self.phase.faults);
         writing(&self.log, move |writing| {
             write(writing)?;
@@ -175,9 +181,23 @@ impl World<'_> {
                 "a host append wrote {appended} bytes, past the {APPEND_BYTES_MAX} one append may hold"
             ));
         }
+        self.orphans_unread()?;
+        if self.phase.faults.injected_plain() > plain {
+            self.stats.plain_faults += 1;
+        }
         if self.phase.faults.injected() > before {
             self.stats.faults += 1;
             self.reopen()?;
+        }
+        Ok(())
+    }
+
+    fn orphans_unread(&self) -> Result<(), String> {
+        let orphans = nanocode_turnlog::sim::orphan_rows_scanned();
+        if orphans > 0 {
+            return Err(format!(
+                "a fact scan read {orphans} rows that a failed commit wrote ahead and never landed"
+            ));
         }
         Ok(())
     }
@@ -408,13 +428,14 @@ impl World<'_> {
                 return Err("the cached fold written ahead reads back changed".to_owned());
             }
         }
-        Ok(())
+        self.orphans_unread()
     }
 }
 
 pub fn run(phase: Phase<'_>) -> Result<AheadStats, String> {
     let rows = usize::try_from(phase.rng.range(SNAPSHOT_ROWS_MIN, SNAPSHOT_ROWS_MAX))
         .expect("a row count fits");
+    nanocode_turnlog::sim::forget_orphans();
     let log = open(phase.faults, rows)?;
     let _ = nanocode_turnlog::sim::bodies_rewritten();
     let mut world = World {
