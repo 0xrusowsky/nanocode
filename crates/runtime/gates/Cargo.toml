@@ -1,0 +1,23 @@
+[package]
+name = "nanocode-gates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Minimum write set sessions: one owning writer per session over a GateStore, with uncertain-append resolution, fencing, reconciliation of open effects and compaction"
+autotests = false
+autobenches = false
+
+[dependencies]
+nanocode-durability-core.workspace = true
+nanocode-gatelog.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false

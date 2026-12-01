@@ -32,6 +32,7 @@ members = [
     "crates/runtime/board",
     "crates/runtime/dispatcher",
     "crates/runtime/board-sync",
+    "crates/runtime/gates",
     "crates/runtime/live",
     "crates/runtime/hands",
     "crates/backends/antigravity",
@@ -196,6 +197,7 @@ nanocode-board = { version = "0.7.0", path = "crates/runtime/board" }
 nanocode-dispatcher = { version = "0.7.0", path = "crates/runtime/dispatcher" }
 nanocode-board-sync = { version = "0.7.0", path = "crates/runtime/board-sync" }
 nanocode-live = { version = "0.7.0", path = "crates/runtime/live" }
+nanocode-gates = { version = "0.7.0", path = "crates/runtime/gates" }
 nanocode-scope = { version = "0.7.0", path = "crates/runtime/scope" }
 nanocode-hands = { version = "0.7.0", path = "crates/runtime/hands" }
 nanocode-code-mode = { version = "0.7.0", path = "crates/runtime/code-mode"  }

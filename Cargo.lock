@@ -784,6 +784,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-gates"
+version = "0.7.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-gatelog",
+]
+
+[[package]]
 name = "nanocode-gif"
 version = "0.7.0"
 

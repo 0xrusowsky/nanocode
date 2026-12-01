@@ -52,6 +52,7 @@
 | `nanocode-code-mode-engine` | The QuickJS cell worker pool (native) and stepped execution (WASM) |
 | `nanocode-workspace` | A workspace without a machine: the psh shell and file host interfaces over an embedder's filesystem, owned by one worker |
 | `nanocode-durability` | Session drivers, the `SessionStore` catalog, `SharedStore`, `MemoryStore`, branches, the record cache |
+| `nanocode-gates` | Minimum write set sessions (unreleased, opt-in for new sessions): one writer per session over a `GateStore`, uncertain-append resolution, fencing, reconciliation of open effects, compaction with a caller-set dedupe window |
 | `nanocode-tool-host` | The `Tools` builder, tool selection, admission, `FunctionTool`, description pins |
 | `nanocode-hands` | Per-call Code Mode targets (workspace, hosted, pool, native, mac), the `HandHost` contract, lazy start and idle release, sha-checked atomic copies |
 | `nanocode-live` | Live views over a partitioned log: one follower and one fold per view instance per node, diffs encoded once per access level and shared by every subscribed socket |
