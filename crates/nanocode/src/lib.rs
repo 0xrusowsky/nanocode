@@ -380,4 +380,4 @@ pub mod backend {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use nanocode_store_jsonl::{CompactionStats, JsonlArchiver, JsonlStore};
+pub use nanocode_store_jsonl::{CompactionStats, JsonlArchiver, JsonlStore, JsonlSync};
