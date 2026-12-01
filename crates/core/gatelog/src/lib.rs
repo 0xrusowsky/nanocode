@@ -3,6 +3,8 @@ pub mod sim;
 
 mod content;
 mod dictionary;
+mod memory;
+mod store;
 mod wire;
 
 pub use content::{
@@ -11,6 +13,11 @@ pub use content::{
 };
 pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
+};
+pub use memory::{Fault, MemoryGates, Meter, Reads};
+pub use store::{
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Resolution, Session, Tip, check,
+    resolve,
 };
 pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
