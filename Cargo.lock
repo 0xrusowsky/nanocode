@@ -776,9 +776,11 @@ version = "0.7.0"
 dependencies = [
  "nanocode-digest",
  "nanocode-durability-core",
+ "nanocode-machine",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-zstd",
+ "serde",
 ]
 
 [[package]]

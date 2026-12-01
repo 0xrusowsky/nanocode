@@ -3,6 +3,8 @@ pub mod sim;
 
 mod content;
 mod dictionary;
+mod gate;
+mod live;
 mod memory;
 mod store;
 mod wire;
@@ -14,6 +16,10 @@ pub use content::{
 pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
 };
+pub use gate::{
+    Accepted, AtRisk, Call, Committed, Effect, Key, Turn, TurnGate, Writer, WriterError, key,
+};
+pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Resolution, Session, Tip, check,
