@@ -5,7 +5,7 @@ pub(super) fn call_tool<'a>(
     state: &'a State,
     id: &'a str,
     name: &'a str,
-    input: &'a Value,
+    input: Value,
     handler: &'a Handler,
     events: &'a AgentEventPublisher,
     control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>),
@@ -19,7 +19,7 @@ pub(super) fn call_tool<'a>(
             event::ToolCall {
                 call_id: id,
                 tool: name,
-                arguments: std::borrow::Cow::Borrowed(input),
+                arguments: std::borrow::Cow::Borrowed(&input),
                 model_call_index: index,
                 parent_call_id: None,
                 truncated: None,
@@ -57,7 +57,7 @@ pub(super) fn call_tool<'a>(
             let stopper = sender.clone();
             let mut invocation = invocation;
             invocation.progress = Some(ClaudeToolProgress(sender));
-            let mut call = handler(input.clone(), invocation);
+            let mut call = handler(input, invocation);
             let outcome = loop {
                 nanocode_sync::select! {
                     Some(update) = updates.recv() => live.publish(update),
@@ -125,7 +125,7 @@ pub(super) fn call_tool<'a>(
                 }
             }
         } else {
-            handler(input.clone(), invocation).await
+            handler(input, invocation).await
         };
         let (mut content, mut is_error, metadata, structured_result) = match outcome {
             Ok(reply) => (

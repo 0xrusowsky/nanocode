@@ -5,6 +5,7 @@ use crate::{
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::SwapOption;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::{
     ops::{Deref, DerefMut},
     sync::{
@@ -836,11 +837,12 @@ impl HistoryMessage {
         mut message: Message,
         record: EncodedPayload,
         indexed: bool,
-    ) -> (Self, MessageView<'static>) {
+    ) -> (Self, MessageView<'static>, Vec<Value>) {
         if crate::sim::mutated(crate::sim::Mutation::ResponseTypedKept) {
             let recorded = Self::recorded(message, record);
             let view = recorded.view();
-            return (recorded, view);
+            let inputs = tool_inputs(&view);
+            return (recorded, view, inputs);
         }
         assert!(
             record.json().is_ok(),
@@ -856,6 +858,7 @@ impl HistoryMessage {
             let indexed = Content::Full(record.clone(), Some(Box::new(stored)));
             entry.content.store(Some(Arc::new(indexed)));
         }
+        let mut inputs = Vec::new();
         for block in &mut message.content {
             match block {
                 ContentBlock::Thinking {
@@ -867,6 +870,13 @@ impl HistoryMessage {
                     drop(std::mem::take(signature));
                 }
                 ContentBlock::RedactedThinking { data, .. } => drop(std::mem::take(data)),
+                ContentBlock::ToolUse { input, .. } => inputs.push(
+                    if crate::sim::mutated(crate::sim::Mutation::ToolInputKept) {
+                        input.clone()
+                    } else {
+                        std::mem::take(input)
+                    },
+                ),
                 _ => {}
             }
         }
@@ -877,8 +887,19 @@ impl HistoryMessage {
         (
             Self(Arc::new(entry), wire_id()),
             MessageView::Shared(Arc::new(message)),
+            inputs,
         )
     }
+}
+
+pub(super) fn tool_inputs(view: &MessageView<'_>) -> Vec<Value> {
+    view.content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl From<Message> for HistoryMessage {

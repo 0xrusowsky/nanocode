@@ -286,7 +286,7 @@ pub(crate) const NOT_DISPATCHED: &str =
 
 pub(crate) enum Recovered {
     NotDispatched,
-    Reply(ContentBlock),
+    Reply(ClaudeToolReply),
     Unknown,
 }
 pub(crate) type Steer = Arc<dyn Fn(String) -> BackendFuture<bool> + Send + Sync>;
@@ -6527,8 +6527,6 @@ impl State {
         &self,
         id: &str,
         name: &str,
-        input: &Value,
-        handler: &Handler,
         events: &AgentEventPublisher,
         control: (&Cursor, &Cancellation),
     ) -> Result<Recovered> {
@@ -6542,17 +6540,7 @@ impl State {
             () = cancel.cancelled() => return Ok(Recovered::Unknown),
         };
         match reply {
-            Ok(reply) => self
-                .call_tool(
-                    id,
-                    name,
-                    input,
-                    handler,
-                    events,
-                    (cursor, cancel, Some(reply)),
-                )
-                .await
-                .map(Recovered::Reply),
+            Ok(reply) => Ok(Recovered::Reply(reply)),
             Err(message) if message == NOT_DISPATCHED => Ok(Recovered::NotDispatched),
             Err(_) => Ok(Recovered::Unknown),
         }
@@ -6562,7 +6550,7 @@ impl State {
         &self,
         id: &str,
         name: &str,
-        input: &Value,
+        input: Value,
         handler: &Handler,
         events: &AgentEventPublisher,
         control: (&Cursor, &Cancellation, Option<ClaudeToolReply>),

@@ -1067,7 +1067,7 @@ impl State {
     pub(super) async fn durable_tool(
         &self,
         control: (&Cursor, &Cancellation),
-        call: (&str, &str, &Value),
+        call: (&str, &str, Value),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
         journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
@@ -1093,8 +1093,12 @@ impl State {
         let admitted = if let Some(effect) = &effect {
             effect
                 .begin_tool(
-                    serde_json::value::to_raw_value(&Call { id, input, name })
-                        .map_err(provider_error)?,
+                    serde_json::value::to_raw_value(&Call {
+                        id,
+                        input: &input,
+                        name,
+                    })
+                    .map_err(provider_error)?,
                     writes,
                 )
                 .await?
@@ -1138,16 +1142,16 @@ impl State {
             ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
         };
         let recovered = match handler {
-            Some(handler) if interrupted => {
-                self.recover_tool(id, name, input, handler, events, (cursor, cancel))
+            Some(_) if interrupted => {
+                self.recover_tool(id, name, events, (cursor, cancel))
                     .await?
             }
             _ => Recovered::Unknown,
         };
         let undispatched = matches!(recovered, Recovered::NotDispatched);
-        let recovered = match recovered {
-            Recovered::Reply(block) => Some(block),
-            Recovered::NotDispatched | Recovered::Unknown => None,
+        let recovered = match (recovered, handler) {
+            (Recovered::Reply(reply), Some(handler)) => Some((reply, handler)),
+            _ => None,
         };
         let interrupted = interrupted && recovered.is_none() && !undispatched;
         let checked = handler
@@ -1155,17 +1159,40 @@ impl State {
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
                     ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), input),
+                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input),
                     ),
                     _ => None,
                 })
             });
-        let called = match &checked {
-            Some(Ok(Some(coerced))) => coerced,
-            _ => input,
+        let unparsed = input
+            .as_object()
+            .filter(|input| input.len() == 1)
+            .and_then(|input| input.get("__unparsedToolInput"))
+            .map(|unparsed| {
+                (
+                    unparsed
+                        .get("raw")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    unparsed.get("len").and_then(Value::as_u64),
+                )
+            });
+        let (called, invalid) = match checked {
+            _ if recovered.is_some() => (input, None),
+            Some(Ok(Some(coerced))) => (coerced, None),
+            Some(Err(error)) => (input, Some(error)),
+            Some(Ok(None)) | None => (input, None),
         };
-        let result = if let Some(recovered) = recovered {
-            recovered
+        let result = if let Some((reply, handler)) = recovered {
+            self.call_tool(
+                id,
+                name,
+                called,
+                handler,
+                events,
+                (cursor, cancel, Some(reply)),
+            )
+            .await?
         } else if interrupted && let Some(settled) = self.settled_fact(id).await? {
             settled
         } else if interrupted {
@@ -1173,14 +1200,7 @@ impl State {
         } else if cancel.is_cancelled() {
             unknown()
         } else if handler.is_some()
-            && let Some(unparsed) = input
-                .as_object()
-                .filter(|input| input.len() == 1)
-                .and_then(|input| input.get("__unparsedToolInput"))
-            && let (Some(raw), Some(len)) = (
-                unparsed.get("raw").and_then(Value::as_str),
-                unparsed.get("len").and_then(Value::as_u64),
-            )
+            && let Some((Some(raw), Some(len))) = &unparsed
         {
             let mut units = 0;
             let shown: String = raw
@@ -1198,7 +1218,7 @@ impl State {
                 )),
                 true,
             )
-        } else if let Some(Err(error)) = &checked {
+        } else if let Some(error) = &invalid {
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(format!(

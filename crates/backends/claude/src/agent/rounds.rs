@@ -672,16 +672,18 @@ pub(super) fn run_rounds<'a>(
                 content: std::mem::take(&mut response.content),
                 output_config: None,
             };
-            let (assistant, assistant_view) = match record {
+            let (assistant, assistant_view, inputs) = match record {
                 Some(record) => {
                     HistoryMessage::recorded_view(assistant, record, state.memory_budget.is_some())
                 }
                 None => {
                     let assistant = HistoryMessage::from(assistant);
                     let view = assistant.view();
-                    (assistant, view)
+                    let inputs = super::history::tool_inputs(&view);
+                    (assistant, view, inputs)
                 }
             };
+            let mut call_inputs = inputs.into_iter().map(Some).collect::<Vec<_>>();
             state.publish_side_view(Some(pending.iter().chain([&assistant]).cloned().collect()));
             if cursor.model_step_offset == 0 {
                 cursor.model_step_offset = 1;
@@ -889,9 +891,7 @@ pub(super) fn run_rounds<'a>(
                                 citations.extend(items.iter().cloned());
                             }
                         }
-                        ContentBlock::ToolUse {
-                            id, name, input, ..
-                        } => {
+                        ContentBlock::ToolUse { id, name, .. } => {
                             if !matches!(
                                 response.stop_reason,
                                 Some(StopReason::ToolUse | StopReason::MaxTokens)
@@ -945,7 +945,7 @@ pub(super) fn run_rounds<'a>(
                             } else {
                                 state.handlers.get(name)
                             };
-                            tool_calls.push((id, name, input, handler));
+                            tool_calls.push((id, name, (), handler));
                         }
                         ContentBlock::Thinking { .. }
                         | ContentBlock::RedactedThinking { .. }
@@ -980,7 +980,14 @@ pub(super) fn run_rounds<'a>(
                 Ok((tool_calls, text, citations))
             })();
             let (tool_calls, text, citations) = match validated {
-                Ok(validated) => validated,
+                Ok(validated) => {
+                    assert_eq!(
+                        validated.0.len(),
+                        call_inputs.len(),
+                        "every tool call has its input"
+                    );
+                    validated
+                }
                 Err(error) => {
                     if has_server_effects || unfinished_server_turn_start(&pending).is_some() {
                         const EVIDENCE_LIMIT: usize = 64 * 1024;
@@ -1058,7 +1065,10 @@ pub(super) fn run_rounds<'a>(
                     let mut writes = journal.take();
                     let mut calls = nanocode_sync::InOrder::new();
                     for position in batch {
-                        let (id, name, input, handler) = &tool_calls[position];
+                        let (id, name, (), handler) = &tool_calls[position];
+                        let input = call_inputs[position]
+                            .take()
+                            .expect("a tool input is dispatched once");
                         let cursor = &cursor;
                         let writes = std::mem::take(&mut writes);
                         calls.push(async move {
@@ -1099,7 +1109,10 @@ pub(super) fn run_rounds<'a>(
                     let mut calls = nanocode_sync::InOrder::new();
                     let mut remaining = batch.len();
                     for position in batch {
-                        let (id, name, input, handler) = &tool_calls[position];
+                        let (id, name, (), handler) = &tool_calls[position];
+                        let input = call_inputs[position]
+                            .take()
+                            .expect("a tool input is dispatched once");
                         let cursor = &cursor;
                         calls.push(async move {
                             let result = if cancel.is_cancelled() {
