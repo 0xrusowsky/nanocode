@@ -613,19 +613,27 @@ fn placeable(fold: &Fold, buffer: &[Record]) -> Result<Option<Placeable>, StoreE
     if values.is_empty() {
         return Ok(None);
     }
-    let mut plain = Vec::new();
     let mut lines = Vec::new();
     let mut owners = Vec::with_capacity(values.len());
-    for (key, record) in values {
+    let mut plain_bytes = values.len() - 1;
+    for (key, record) in &values {
         lines.clear();
         line(&mut lines, record)?;
-        if !plain.is_empty() {
-            plain.push(b'\n');
-        }
-        plain.extend_from_slice(&lines);
-        owners.push((key.to_owned(), lines.len() as u64));
+        plain_bytes += lines.len();
+        owners.push(((*key).to_owned(), lines.len() as u64));
+    }
+    let mut plain = Vec::with_capacity(plain_bytes);
+    for ((_, record), (_, bytes)) in values.into_iter().zip(&owners) {
+        let start = plain.len() + usize::from(!plain.is_empty());
+        line(&mut plain, record)?;
+        assert_eq!(
+            (plain.len() - start) as u64,
+            *bytes,
+            "a placed line serializes as it was measured"
+        );
     }
     assert!(!owners.is_empty(), "a placeable buffer names an owner");
+    assert_eq!(plain.len(), plain_bytes, "a placed body fills its measured size");
     Ok(Some(Placeable { owners, plain }))
 }
 
