@@ -460,7 +460,7 @@ impl ModelRun {
                 model.wire_thinking(effort.effort),
             ));
         }
-        let history = evict_images(&history, model);
+        let history = sent_history(&history, model, &self.config);
         let started_at = Instant::now();
         self.stats.compactions += 1;
         self.events.emit(
