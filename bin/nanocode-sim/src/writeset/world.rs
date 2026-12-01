@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     Invariant, Run,
     record::ID_BYTES,
+    render,
     store::{Crashed, Store},
 };
 
@@ -52,6 +53,7 @@ pub struct World {
     pub armed: Option<u64>,
     pub crash: Option<u64>,
     pub touched: BTreeSet<u64>,
+    pub workspace: render::Workspace,
 }
 
 impl World {

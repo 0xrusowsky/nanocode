@@ -38,11 +38,21 @@ pub struct TurnMeter {
     pub crashed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResumeMeter {
+    pub read: u64,
+    pub live: u64,
+    pub envelope: u64,
+    pub peak: u64,
+    pub bound: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Meter {
     pub gates: Vec<GateMeter>,
     pub turns: Vec<TurnMeter>,
     pub store: StoreMeter,
+    pub resumes: Vec<ResumeMeter>,
 }
 
 impl Meter {
@@ -73,6 +83,7 @@ impl Meter {
 
 pub fn judge(run: &mut Run) {
     super::writer::judge(run);
+    super::resume::judge(run);
     let gates = run.meter.gates.len() as u64;
     let plain = run.meter.gates.iter().map(|gate| gate.plain).sum();
     let must = run.meter.gates.iter().map(|gate| gate.must).sum();

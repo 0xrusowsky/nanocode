@@ -2,6 +2,7 @@ use super::{
     Invariant, WriteSetMutation,
     disk::{Disk, Key},
     record::HASH_BYTES,
+    resume,
     store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
 };
 
@@ -181,7 +182,8 @@ impl Store for DoStore {
     fn live(&mut self, sink: &mut dyn FnMut(u64, &[u8])) -> Result<Head, Crashed> {
         self.ops.step()?;
         let head = read_head(&self.disk, self.instance);
-        for (key, body) in self.disk.table(GATES, head.root) {
+        let from = resume::read_from(self.mutation, head.root);
+        for (key, body) in self.disk.table(GATES, from) {
             self.ops.meter.read += body.len() as u64;
             sink(key.a, body);
         }

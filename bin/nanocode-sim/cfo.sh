@@ -680,6 +680,11 @@ default_table='
 1 canary_write_set_extra_gate_per_read_batch canary:16 --scenario write_set --mutation extra_gate_per_read_batch
 
 # write_set render and resume
+1 canary_write_set_render_reorders canary:16 --scenario write_set --mutation render_reorders
+1 canary_write_set_reproducible_ref_unverified canary:16 --scenario write_set --mutation reproducible_ref_unverified
+1 canary_write_set_thinking_dropped_live_only canary:16 --scenario write_set --mutation thinking_dropped_live_only
+1 canary_write_set_resume_collects_all canary:16 --scenario write_set --mutation resume_collects_all
+1 canary_write_set_resume_reads_from_start canary:16 --scenario write_set --mutation resume_reads_from_start
 
 # write_set meter and scale
 

@@ -342,7 +342,7 @@ impl Writer {
         self.last = Some(kind);
         self.dispatched = false;
         self.live.apply(seq, gate);
-        render::check(run, store, &self.live);
+        render::check(run, store, &mut self.live, &bytes, &world.workspace);
         Ok(seq)
     }
 
@@ -551,15 +551,16 @@ impl Writer {
                     return Err(Stop::Crashed);
                 };
                 self.dispatched = true;
-                output
+                world.workspace.edit(tool);
+                Content::Inline(output)
             } else {
-                tool.output.clone()
+                render::content(&mut world.workspace, tool, tool.output.clone())
             };
             results.push(Entry::Result {
                 call: at as u64,
                 block: block as u64,
                 status: Status::Ok,
-                content: Content::Inline(output),
+                content: output,
             });
         }
         Ok(())
@@ -648,7 +649,11 @@ impl Writer {
                                 call: call as u64,
                                 block: (first + at) as u64,
                                 status: Status::Ok,
-                                content: Content::Inline(tool.output.clone()),
+                                content: render::content(
+                                    &mut world.workspace,
+                                    tool,
+                                    tool.output.clone(),
+                                ),
                             });
                         }
                         TurnGate::Pending {
@@ -750,6 +755,7 @@ impl Writer {
                             return Err(Stop::Crashed);
                         };
                         self.dispatched = true;
+                        world.workspace.edit(tool);
                         Some((Status::Ok, output))
                     }
                     Recovery::Unknown => (!run
@@ -841,7 +847,7 @@ fn owed(run: &mut Run, world: &mut World, live: &Live, head: Head) {
 fn settle(run: &mut Run, store: &dyn Store, world: &mut World) {
     let mut fork = store.fork();
     fork.crash();
-    match resume::resume(fork.as_mut(), run.key) {
+    match resume::resume(fork.as_mut(), run) {
         Ok(resumed) => owed(run, world, &resumed.live, resumed.head),
         Err(_) => run.fail(
             Invariant::D1,
@@ -864,7 +870,7 @@ fn open(run: &mut Run, store: &mut dyn Store, world: &mut World) -> Result<Write
     if world.due(store) {
         return Err(Opened::Live);
     }
-    let resumed = resume::resume(store, run.key).map_err(|_| Opened::Live)?;
+    let resumed = resume::resume(store, run).map_err(|_| Opened::Live)?;
     run.count("resume_torn", resumed.torn);
     Ok(Writer::new(
         Head {

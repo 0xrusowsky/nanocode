@@ -285,18 +285,18 @@ pub fn power(run: &mut Run, store: &dyn Store, live: &Live, append: &Append<'_>)
         run.cover("power_torn");
     }
     run.count("power_losses", 1);
-    let Ok(resumed) = resume::resume(fork.as_mut(), run.key) else {
+    let Ok(resumed) = resume::resume(fork.as_mut(), run) else {
         run.fail(
             Invariant::D10,
             "a resume after power loss crashed with no fault armed".to_owned(),
         );
         return;
     };
-    let got = render::render(&resumed.live);
+    let got = render::bare(run, &resumed.live);
     let mut next = live.clone();
     next.apply(append.seq, gate);
-    let kept = resumed.head.last == append.seq && got == render::render(&next);
-    let lost = resumed.head.last + 1 == append.seq && got == render::render(live);
+    let kept = resumed.head.last == append.seq && got == render::bare(run, &next);
+    let lost = resumed.head.last + 1 == append.seq && got == render::bare(run, live);
     if resumed.torn > 0 {
         run.fail(
             Invariant::D10,

@@ -196,7 +196,13 @@ impl Core {
         }
         self.writer.committed(head.after(gate.header.kind, seq))?;
         self.mirror.apply(seq, decoded);
-        render::check(run, store, &self.mirror);
+        render::check(
+            run,
+            store,
+            &mut self.mirror,
+            &gate.bytes,
+            &render::Workspace::new(),
+        );
         Ok(seq)
     }
 
@@ -262,11 +268,11 @@ impl Core {
                 })
                 .collect();
             let gated = self.writer.batch(calls)?.is_some();
-            let keys = if gated {
-                self.commit(run, store)?;
-                self.writer.dispatch()?
+            let (keys, gate) = if gated {
+                let gate = self.commit(run, store)?;
+                (self.writer.dispatch()?, gate)
             } else {
-                Vec::new()
+                (Vec::new(), 0)
             };
             for (at, tool) in call.tools.iter().enumerate() {
                 let block = (first + at) as u64;
@@ -277,7 +283,9 @@ impl Core {
                     })
                     .map(|(_, key)| *key);
                 let output = match key {
-                    Some(key) => world.dispatch(key, &tool.output),
+                    Some(key) => {
+                        world.dispatch(run, key, gate, &tool.id, &tool.output, tool.receipt)?
+                    }
                     None => tool.output.clone(),
                 };
                 self.writer

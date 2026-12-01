@@ -2,6 +2,7 @@ use super::{
     Invariant, WriteSetMutation,
     disk::{self, Disk, Key},
     record::HASH_BYTES,
+    resume,
     store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
 };
 
@@ -339,7 +340,8 @@ impl Store for PgStore {
         self.ops.step()?;
         self.ops.meter.statements += 1;
         let head = read_head(&self.disk).unwrap_or_default();
-        for (key, body) in self.disk.table(GATE, head.root) {
+        let from = resume::read_from(self.mutation, head.root);
+        for (key, body) in self.disk.table(GATE, from) {
             if key.a > head.last {
                 break;
             }
