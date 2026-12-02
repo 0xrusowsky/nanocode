@@ -1,41 +1,25 @@
 use std::sync::Arc;
 
-use nanocode_gatelog::{
-    Accepted, ClientId, Content, Entry, GateStore, ID_BYTES, InputClass, LiveEntry, Outcome,
-    Session, ValueKind, hash,
+use nanocode_durability::facts::{
+    Fact, FactLog, Input, InputKind, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
-use nanocode_gates::{GateSession, GatesError, Policy};
+use nanocode_gates::{GateFactLog, GatesError, prompt_id};
 use nanocode_sync::{Actor, Stopped};
 use nanocode_tool_host::embedded::HostFuture;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, value::RawValue};
+use serde::Serialize;
+use serde_json::{Map, Value as Json, value::RawValue};
 
 use crate::{
     durability::StoreError,
     input::Prompt,
     one_log::{encoded, logged, raw},
     session_log::{
-        LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now,
-        submission_digest,
+        LoggedEvent, Started, Submission, Submitted, TurnRecord, TurnState, now, submission_digest,
     },
     turn_log::{EventLog, Logged, Recording, TurnLog},
 };
 
 type Answered = Option<(TurnRecord, Option<LoggedEvent>)>;
-
-#[derive(Serialize, Deserialize)]
-struct Input {
-    request_id: String,
-    prompt: Prompt,
-    hand: Option<String>,
-    metadata: Box<RawValue>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Withdrawn {
-    request_id: String,
-    outcome: u8,
-}
 
 #[derive(Serialize)]
 struct Lifecycle<'a> {
@@ -51,85 +35,69 @@ struct Finished<'a> {
     request_id: &'a str,
     status: &'static str,
     #[serde(flatten)]
-    fields: &'a Map<String, Value>,
-}
-
-struct Held {
-    id: ClientId,
-    record: TurnRecord,
+    fields: &'a Map<String, Json>,
 }
 
 struct State {
-    gates: GateSession,
-    turns: Vec<Held>,
-    running: Option<usize>,
+    facts: Arc<GateFactLog>,
+    turns: Vec<TurnRecord>,
     seq: u64,
 }
 
 pub struct GateLog {
     state: Actor<State>,
+    facts: Arc<GateFactLog>,
     session_id: Arc<str>,
 }
 
 fn refused(error: GatesError) -> StoreError {
     match error {
         GatesError::Store(error) => error,
+        GatesError::Fenced(_) => StoreError::Fenced,
         error => StoreError::NotCommitted(error.to_string()),
     }
 }
 
 fn stopped(_: Stopped) -> StoreError {
-    StoreError::NotCommitted("the session's gate writer stopped".to_owned())
+    StoreError::NotCommitted("the session's turn log task stopped".to_owned())
 }
 
 fn invalid(what: &str, error: &serde_json::Error) -> StoreError {
     StoreError::NotCommitted(format!("{what}: {error}"))
 }
 
-fn client(class: InputClass, request_id: &str) -> ClientId {
-    let mut bytes = Vec::with_capacity(1 + request_id.len());
-    bytes.push(class.byte());
-    bytes.extend_from_slice(request_id.as_bytes());
-    let mut id = [0; ID_BYTES];
-    id.copy_from_slice(&hash(&bytes)[..ID_BYTES]);
-    id
-}
-
-const fn outcome_of(state: TurnState) -> Option<Outcome> {
+const fn fact_outcome(state: TurnState) -> Option<FactOutcome> {
     match state {
-        TurnState::Completed => Some(Outcome::Completed),
-        TurnState::Failed => Some(Outcome::Failed),
-        TurnState::Cancelled => Some(Outcome::Cancelled),
+        TurnState::Completed => Some(FactOutcome::Completed),
+        TurnState::Failed => Some(FactOutcome::Failed),
+        TurnState::Cancelled => Some(FactOutcome::Cancelled),
         TurnState::Queued | TurnState::Running => None,
     }
 }
 
-const fn state_of(outcome: Outcome) -> TurnState {
+const fn state_of(outcome: &FactOutcome) -> TurnState {
     match outcome {
-        Outcome::Completed => TurnState::Completed,
-        Outcome::Cancelled => TurnState::Cancelled,
-        Outcome::Failed | Outcome::Interrupted => TurnState::Failed,
+        FactOutcome::Completed => TurnState::Completed,
+        FactOutcome::Failed => TurnState::Failed,
+        FactOutcome::Cancelled => TurnState::Cancelled,
     }
 }
 
-fn inline(content: &Content) -> Result<&[u8], StoreError> {
-    match content {
-        Content::Inline(bytes) => Ok(bytes),
-        Content::Chunks { .. } | Content::Same { .. } | Content::Workspace { .. } => Err(
-            StoreError::NotCommitted("a turn input is not stored inline".to_owned()),
-        ),
-    }
-}
-
-fn queued(input: Input, seq: u64) -> Result<TurnRecord, StoreError> {
-    let digest = submission_digest(&input.prompt, input.hand.as_deref())?;
+fn queued(
+    request_id: String,
+    prompt: Prompt,
+    hand: Option<String>,
+    metadata: Box<RawValue>,
+    seq: u64,
+) -> Result<TurnRecord, StoreError> {
+    let digest = submission_digest(&prompt, hand.as_deref())?;
     Ok(TurnRecord {
-        request_id: input.request_id,
+        request_id,
         state: TurnState::Queued,
         digest,
-        prompt: Some(input.prompt),
-        hand: input.hand,
-        metadata: input.metadata,
+        prompt: Some(prompt),
+        hand,
+        metadata,
         cancel_requested: false,
         note: None,
         first_seq: seq,
@@ -139,102 +107,88 @@ fn queued(input: Input, seq: u64) -> Result<TurnRecord, StoreError> {
     })
 }
 
-fn close(
-    record: &mut TurnRecord,
+fn result_body(
+    record: &TurnRecord,
     state: TurnState,
-    fields: &Map<String, Value>,
-    seq: u64,
-) -> Result<LoggedEvent, StoreError> {
-    let body = raw(&Finished {
+    fields: &Map<String, Json>,
+) -> Result<Box<RawValue>, StoreError> {
+    raw(&Finished {
         kind: "result",
         request_id: &record.request_id,
         status: state.as_str(),
         fields,
-    })?;
+    })
+}
+
+fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u64) -> LoggedEvent {
     record.state = state;
     record.prompt = None;
     record.note = None;
     record.retry = None;
     record.last_seq = Some(seq);
     record.result = Some(body.clone());
-    Ok(logged(seq, Some(&record.request_id), now(), body))
+    logged(seq, Some(&record.request_id), now(), body)
+}
+
+async fn put(facts: &GateFactLog, fact: StoredFact) -> Result<u64, StoreError> {
+    facts
+        .append(
+            facts.last(),
+            Box::new(move |_unseen, sink| sink.append(fact)),
+        )
+        .await
 }
 
 impl State {
-    fn rebuilt(gates: GateSession) -> Result<Self, StoreError> {
-        let mut state = Self {
-            gates,
-            turns: Vec::new(),
-            running: None,
-            seq: 0,
-        };
-        let entries = state.gates.live().map_err(refused)?.entries().to_vec();
-        for LiveEntry { entry, .. } in entries {
-            state.replayed(entry)?;
-        }
-        Ok(state)
-    }
-
-    fn replayed(&mut self, entry: Entry) -> Result<(), StoreError> {
-        match entry {
-            Entry::Input {
-                class: InputClass::Prompt,
-                id,
-                content,
-            } => {
-                let input: Input = serde_json::from_slice(inline(&content)?)
-                    .map_err(|error| invalid("decode a turn input", &error))?;
-                let seq = self.next();
-                let record = queued(input, seq)?;
-                self.turns.push(Held { id, record });
-            }
-            Entry::Input {
-                class: InputClass::Edit,
-                content,
-                ..
-            } => {
-                let withdrawn: Withdrawn = serde_json::from_slice(inline(&content)?)
-                    .map_err(|error| invalid("decode a withdrawn turn", &error))?;
-                let outcome = Outcome::from_byte(withdrawn.outcome).ok_or_else(|| {
-                    StoreError::NotCommitted("a withdrawn turn has no outcome".to_owned())
-                })?;
-                if let Some(index) = self.position(&withdrawn.request_id) {
-                    let seq = self.next();
-                    close(
-                        &mut self.turns[index].record,
-                        state_of(outcome),
-                        &Map::new(),
-                        seq,
-                    )?;
+    fn rebuilt(&mut self, facts: Vec<(u64, StoredFact)>) -> Result<(), StoreError> {
+        for (_, fact) in facts {
+            match fact {
+                Fact::Input(Input {
+                    turn,
+                    kind: InputKind::Prompt,
+                    value: Value::Inline(value),
+                    metadata: Value::Inline(metadata),
+                    hand,
+                    first,
+                }) => {
+                    if self.position(&turn).is_some() {
+                        continue;
+                    }
+                    let prompt: Prompt = serde_json::from_str(value.get())
+                        .map_err(|error| invalid("decode a turn prompt", &error))?;
+                    let seq = first.unwrap_or(self.seq + 1);
+                    self.seq = self.seq.max(seq);
+                    let mut record = queued(turn, prompt, hand, metadata, seq)?;
+                    record.state = TurnState::Running;
+                    self.turns.push(record);
                 }
-            }
-            Entry::Value {
-                what: ValueKind::Route,
-                bytes,
-            } => {
-                self.running = self.turns.iter().position(|held| held.id[..] == bytes[..]);
-                if let Some(index) = self.running {
-                    self.turns[index].record.state = TurnState::Running;
+                Fact::Marker(Marker::Status { turn, status }) => {
+                    let Some(index) = self.position(&turn) else {
+                        continue;
+                    };
+                    match status {
+                        TurnStatus::Finished { outcome, .. } => {
+                            let state = state_of(&outcome);
+                            let body = result_body(&self.turns[index], state, &Map::new())?;
+                            let seq = self.next();
+                            close(&mut self.turns[index], state, body, seq);
+                        }
+                        TurnStatus::Interrupted { note } => {
+                            self.turns[index].note = Some(note);
+                        }
+                        TurnStatus::Running
+                        | TurnStatus::Cancelling
+                        | TurnStatus::Retrying { .. } => {}
+                    }
                 }
+                Fact::Input(_)
+                | Fact::ModelOut(_)
+                | Fact::Intent(_)
+                | Fact::EffectResult(_)
+                | Fact::Decision(_)
+                | Fact::Base(_)
+                | Fact::Marker(_) => {}
             }
-            Entry::Close(outcome) => {
-                if let Some(index) = self.running.take() {
-                    let seq = self.next();
-                    close(
-                        &mut self.turns[index].record,
-                        state_of(outcome),
-                        &Map::new(),
-                        seq,
-                    )?;
-                }
-            }
-            Entry::Input { .. }
-            | Entry::Output { .. }
-            | Entry::Result { .. }
-            | Entry::Template(_)
-            | Entry::Value { .. }
-            | Entry::Summary(_)
-            | Entry::Seen(_) => {}
         }
         Ok(())
     }
@@ -247,35 +201,32 @@ impl State {
     fn position(&self, request_id: &str) -> Option<usize> {
         self.turns
             .iter()
-            .position(|held| held.record.request_id == request_id)
+            .position(|record| record.request_id == request_id)
     }
 
-    fn submitted(&mut self, submission: &Submission) -> Result<Submitted, StoreError> {
+    async fn submitted(&mut self, submission: &Submission) -> Result<Submitted, StoreError> {
         let digest = submission_digest(&submission.prompt, submission.hand.as_deref())?;
         if let Some(index) = self.position(&submission.request_id) {
-            let record = self.turns[index].record.clone();
+            let record = self.turns[index].clone();
             return Ok(if record.digest == digest {
                 Submitted::Existing(record)
             } else {
                 Submitted::Conflict(record)
             });
         }
-        let input = Input {
-            request_id: submission.request_id.clone(),
-            prompt: submission.prompt.clone(),
-            hand: submission.hand.clone(),
-            metadata: submission.metadata.clone(),
-        };
-        let bytes =
-            serde_json::to_vec(&input).map_err(|error| invalid("encode a turn input", &error))?;
-        let id = client(InputClass::Prompt, &submission.request_id);
         let seq = self.next();
-        let mut record = queued(input, seq)?;
-        if self
-            .gates
-            .input(InputClass::Prompt, id, &bytes)
+        let mut record = queued(
+            submission.request_id.clone(),
+            submission.prompt.clone(),
+            submission.hand.clone(),
+            submission.metadata.clone(),
+            seq,
+        )?;
+        let task = self.facts.task().await.map_err(refused)?;
+        if task
+            .seen(prompt_id(&submission.request_id))
+            .await
             .map_err(refused)?
-            == Accepted::Duplicate
         {
             record.state = TurnState::Completed;
             record.prompt = None;
@@ -286,94 +237,76 @@ impl State {
             request_id: &record.request_id,
         })?;
         let event = logged(seq, Some(&record.request_id), now(), body);
-        self.turns.push(Held {
-            id,
-            record: record.clone(),
-        });
+        self.turns.push(record.clone());
         Ok(Submitted::Accepted { record, event })
     }
 
-    fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
+    async fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let previous = self.turns[index].record.state;
+        let previous = self.turns[index].state;
         if previous.is_terminal() {
             return Ok(None);
         }
         if previous == TurnState::Queued {
-            let id = self.turns[index].id;
-            self.gates
-                .value(ValueKind::Route, id.to_vec())
-                .map_err(refused)?;
-            self.running = Some(index);
+            let record = &self.turns[index];
+            let prompt = record.prompt.as_ref().ok_or_else(|| {
+                StoreError::NotCommitted("a queued turn has no prompt".to_owned())
+            })?;
+            let fact = Fact::Input(Input {
+                turn: record.request_id.clone(),
+                kind: InputKind::Prompt,
+                value: Value::Inline(raw(prompt)?),
+                metadata: Value::Inline(record.metadata.clone()),
+                hand: record.hand.clone(),
+                first: Some(record.first_seq),
+            });
+            put(&self.facts, fact).await?;
         }
         let seq = self.next();
-        let held = &mut self.turns[index].record;
-        held.state = TurnState::Running;
-        held.note = None;
-        held.retry = None;
+        let record = &mut self.turns[index];
+        record.state = TurnState::Running;
+        record.note = None;
+        record.retry = None;
         let body = raw(&Lifecycle {
             kind: "running",
             request_id,
         })?;
         Ok(Some(Started {
             previous,
-            record: held.clone(),
+            record: record.clone(),
             event: logged(seq, Some(request_id), now(), body),
         }))
-    }
-
-    async fn replied(&mut self, outcome: Outcome) -> Result<(), StoreError> {
-        let resending = self.gates.writer().map_err(refused)?.sending().is_some();
-        if resending {
-            self.gates.flush().await.map_err(refused)?;
-        } else {
-            self.gates.reply(outcome).await.map_err(refused)?;
-        }
-        self.gates.published().map_err(refused)
     }
 
     async fn closed(
         &mut self,
         index: usize,
         state: TurnState,
-        fields: &Map<String, Value>,
+        fields: &Map<String, Json>,
     ) -> Result<(TurnRecord, LoggedEvent), StoreError> {
-        let Some(outcome) = outcome_of(state) else {
+        let Some(outcome) = fact_outcome(state) else {
             return Err(StoreError::NotCommitted(format!(
                 "a turn cannot finish as {}",
                 state.as_str()
             )));
         };
-        match self.running {
-            Some(running) if running != index => {
-                let withdrawn = Withdrawn {
-                    request_id: self.turns[index].record.request_id.clone(),
-                    outcome: outcome.byte(),
-                };
-                let bytes = serde_json::to_vec(&withdrawn)
-                    .map_err(|error| invalid("encode a withdrawn turn", &error))?;
-                let id = client(InputClass::Edit, &withdrawn.request_id);
-                self.gates
-                    .input(InputClass::Edit, id, &bytes)
-                    .map_err(refused)?;
-            }
-            Some(_) => {
-                self.replied(outcome).await?;
-                self.running = None;
-            }
-            None => {
-                let id = self.turns[index].id;
-                self.gates
-                    .value(ValueKind::Route, id.to_vec())
-                    .map_err(refused)?;
-                self.replied(outcome).await?;
-            }
-        }
+        let body = result_body(&self.turns[index], state, fields)?;
         let seq = self.next();
-        let record = &mut self.turns[index].record;
-        let event = close(record, state, fields, seq)?;
+        if self.turns[index].state == TurnState::Running {
+            let fact = Fact::Marker(Marker::Status {
+                turn: self.turns[index].request_id.clone(),
+                status: TurnStatus::Finished {
+                    last: seq,
+                    outcome,
+                    result: body.clone(),
+                },
+            });
+            put(&self.facts, fact).await?;
+        }
+        let record = &mut self.turns[index];
+        let event = close(record, state, body, seq);
         Ok((record.clone(), event))
     }
 
@@ -381,12 +314,12 @@ impl State {
         &mut self,
         request_id: &str,
         state: TurnState,
-        fields: &Map<String, Value>,
+        fields: &Map<String, Json>,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        if self.turns[index].record.state.is_terminal() {
+        if self.turns[index].state.is_terminal() {
             return Ok(None);
         }
         self.closed(index, state, fields).await.map(Some)
@@ -395,12 +328,12 @@ impl State {
     async fn cancelled(
         &mut self,
         request_id: &str,
-        fields: &Map<String, Value>,
+        fields: &Map<String, Json>,
     ) -> Result<Answered, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let record = &mut self.turns[index].record;
+        let record = &mut self.turns[index];
         match record.state {
             TurnState::Queued => {
                 let (record, event) = self.closed(index, TurnState::Cancelled, fields).await?;
@@ -424,13 +357,13 @@ impl State {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let record = &self.turns[index].record;
+        let record = &self.turns[index];
         if record.state != TurnState::Queued || record.digest != digest {
             return Ok(None);
         }
         let fields = Map::from_iter([
-            ("cancelled".to_owned(), Value::Bool(true)),
-            ("steered".to_owned(), Value::Bool(true)),
+            ("cancelled".to_owned(), Json::Bool(true)),
+            ("steered".to_owned(), Json::Bool(true)),
         ]);
         self.closed(index, TurnState::Cancelled, &fields)
             .await
@@ -439,18 +372,19 @@ impl State {
 }
 
 impl GateLog {
-    pub async fn open(
-        store: Arc<dyn GateStore>,
-        session_id: &str,
-        policy: Policy,
-    ) -> Result<Self, StoreError> {
-        let gates = GateSession::open(store, Session::new(session_id), policy)
-            .await
-            .map_err(refused)?;
-        let state = State::rebuilt(gates)?;
-        let state = Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))?;
+    pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
+        let replay = facts.replay().await?;
+        let mut state = State {
+            facts: Arc::clone(&facts),
+            turns: Vec::new(),
+            seq: 0,
+        };
+        state.rebuilt(replay.facts)?;
+        let state =
+            Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))?;
         Ok(Self {
             state,
+            facts,
             session_id: Arc::from(session_id),
         })
     }
@@ -460,10 +394,15 @@ impl GateLog {
         &self.session_id
     }
 
+    #[must_use]
+    pub const fn facts(&self) -> &Arc<GateFactLog> {
+        &self.facts
+    }
+
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
         let submission = submission.clone();
         self.state
-            .run(move |state| Box::pin(async move { state.submitted(&submission) }))
+            .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
             .map_err(stopped)?
     }
@@ -471,7 +410,7 @@ impl GateLog {
     async fn recorded(&self, recording: Recording<'_>) -> Result<Vec<LoggedEvent>, String> {
         let encoded = encoded(&recording)?;
         let at = now();
-        let first = self
+        let (first, encoded) = self
             .state
             .run(move |state| {
                 Box::pin(async move {
@@ -482,7 +421,6 @@ impl GateLog {
             })
             .await
             .map_err(|error| stopped(error).to_string())?;
-        let (first, encoded) = first;
         Ok(encoded
             .into_iter()
             .zip(first..)
@@ -510,11 +448,9 @@ impl TurnLog for GateLog {
         Box::pin(async move {
             self.state
                 .run(move |state| {
-                    Box::pin(async move {
-                        state
-                            .position(&id)
-                            .map(|index| state.turns[index].record.clone())
-                    })
+                    Box::pin(
+                        async move { state.position(&id).map(|index| state.turns[index].clone()) },
+                    )
                 })
                 .await
                 .map_err(stopped)
@@ -529,8 +465,8 @@ impl TurnLog for GateLog {
                         state
                             .turns
                             .iter()
-                            .filter(|held| !held.record.state.is_terminal())
-                            .map(|held| held.record.clone())
+                            .filter(|record| !record.state.is_terminal())
+                            .cloned()
                             .collect()
                     })
                 })
@@ -543,7 +479,7 @@ impl TurnLog for GateLog {
         let id = request_id.to_owned();
         Box::pin(async move {
             self.state
-                .run(move |state| Box::pin(async move { state.started(&id) }))
+                .run(move |state| Box::pin(async move { state.started(&id).await }))
                 .await
                 .map_err(stopped)?
         })
@@ -553,7 +489,7 @@ impl TurnLog for GateLog {
         &'a self,
         request_id: &'a str,
         state: TurnState,
-        fields: &'a Map<String, Value>,
+        fields: &'a Map<String, Json>,
     ) -> Logged<'a, Option<(TurnRecord, LoggedEvent)>> {
         let id = request_id.to_owned();
         let fields = fields.clone();
@@ -568,7 +504,7 @@ impl TurnLog for GateLog {
     fn cancel<'a>(
         &'a self,
         request_id: &'a str,
-        fields: &'a Map<String, Value>,
+        fields: &'a Map<String, Json>,
     ) -> Logged<'a, Answered> {
         let id = request_id.to_owned();
         let fields = fields.clone();
