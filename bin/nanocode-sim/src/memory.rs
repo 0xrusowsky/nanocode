@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod disklog;
+mod pglog;
 mod rebuilt;
 mod scan;
 mod thought;
@@ -1523,12 +1524,15 @@ async fn logged(
     } else {
         options.row_bytes
     };
-    let host: Arc<dyn nanocode::turnlog::LogHost> = Arc::new(disklog::DiskLog::new(
-        disk.0.join("log"),
-        host_row_bytes,
-        Arc::clone(largest),
-        Arc::clone(reads),
-    )?);
+    let host: Arc<dyn nanocode::turnlog::LogHost> = match pglog::url() {
+        Some(url) => pglog::log(&url, largest, reads).await?,
+        None => Arc::new(disklog::DiskLog::new(
+            disk.0.join("log"),
+            host_row_bytes,
+            Arc::clone(largest),
+            Arc::clone(reads),
+        )?),
+    };
     let policy = Policy {
         max_row_bytes: (!options.rows_unsplit).then_some(limit - key),
         chain_bytes_max: Some(nanocode::turnlog::CHAIN_WINDOW_BYTES),
