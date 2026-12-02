@@ -76,6 +76,7 @@ struct Shared {
     compact: bool,
     receipts: bool,
     escalate: bool,
+    at_risk: bool,
     bodies: Atom<Vec<String>>,
     ran: Atom<Vec<String>>,
     runs: AtomicU64,
@@ -83,13 +84,22 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(rounds: u64, reads: bool, compact: bool, receipts: bool, escalate: bool) -> Arc<Self> {
+    fn new(draws: Draws) -> Arc<Self> {
+        let Draws {
+            rounds,
+            reads,
+            compact,
+            receipts,
+            escalate,
+            at_risk,
+        } = draws;
         Arc::new(Self {
             rounds,
             reads,
             compact,
             receipts,
             escalate,
+            at_risk,
             bodies: Atom::default(),
             ran: Atom::default(),
             runs: AtomicU64::new(0),
@@ -382,7 +392,9 @@ fn config(gates: Arc<MemoryGates>, shared: Arc<Shared>) -> GateConfig {
         store: gates,
         policy: Policy {
             codec: Codec::Plain,
-            at_risk: AtRisk { max: None },
+            at_risk: AtRisk {
+                max: shared.at_risk.then_some(0),
+            },
             seen: Window::Turns(SEEN_TURNS),
             thinking: ThinkingRetention::Session,
         },
@@ -588,6 +600,12 @@ fn compacted(request: &[u8]) -> bool {
     })
 }
 
+fn model(request: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(request)
+        .ok()
+        .and_then(|body| body["model"].as_str().map(str::to_owned))
+}
+
 fn crashed_looks(body: &Value) -> usize {
     body["messages"]
         .as_array()
@@ -684,6 +702,7 @@ struct Draws {
     compact: bool,
     receipts: bool,
     escalate: bool,
+    at_risk: bool,
 }
 
 pub(super) fn run(seed: u64) -> Result<u64, String> {
@@ -702,43 +721,48 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         compact,
         receipts: !compact || rng.below(COMPACT_ODDS) != 0,
         escalate: rng.below(COMPACT_ODDS) != 0,
+        at_risk: rng.below(2) == 1,
     };
+    let escalated = (compact && !draws.escalate).then_some(Draws {
+        escalate: true,
+        ..draws
+    });
     crate::host::entered(seed, &clock, || {
-        let live = reference(
-            seed,
-            &clock,
-            &Shared::new(
-                draws.rounds,
-                draws.reads,
-                draws.compact,
-                draws.receipts,
-                draws.escalate,
-            ),
-        )?;
-        let settled = live
-            .iter()
-            .position(|body| compacting(body))
-            .map_or(0, |at| at + COMPACTED_GATE);
-        let mut crashes = vec![
-            usize::try_from(rng.below(live.len() as u64)).expect("a request index fits usize"),
-        ];
-        crashes.extend(
-            live.len()
-                .checked_sub(settled)
-                .filter(|after| *after > 0 && settled > 0)
-                .map(|after| {
-                    settled
-                        + usize::try_from(rng.below(after as u64))
-                            .expect("a request index fits usize")
-                }),
-        );
-        crashes.extend(live.iter().position(|body| body.contains(ESCALATED)));
-        crashes.sort_unstable();
-        crashes.dedup();
-        crashes.into_iter().try_fold(FNV_OFFSET, |digest, crash| {
-            crash_and_resume(seed, &clock, &live, crash, draws)
-                .map(|sent| fnv(digest, &sent.to_le_bytes()))
-        })
+        std::iter::once(draws)
+            .chain(escalated)
+            .try_fold(FNV_OFFSET, |digest, draws| {
+                sweep(seed, &clock, &mut rng, draws).map(|swept| fnv(digest, &swept.to_le_bytes()))
+            })
+    })
+}
+
+fn sweep(seed: u64, clock: &Arc<Clock>, rng: &mut Rng, draws: Draws) -> Result<u64, String> {
+    let live = reference(seed, clock, &Shared::new(draws))?;
+    let compacted_at = live.iter().position(|body| compacting(body));
+    let settled = compacted_at.map_or(0, |at| at + COMPACTED_GATE);
+    let mut crashes =
+        vec![usize::try_from(rng.below(live.len() as u64)).expect("a request index fits usize")];
+    crashes.extend(
+        live.len()
+            .checked_sub(settled)
+            .filter(|after| *after > 0 && settled > 0)
+            .map(|after| {
+                settled
+                    + usize::try_from(rng.below(after as u64)).expect("a request index fits usize")
+            }),
+    );
+    crashes.extend(
+        compacted_at
+            .map(|at| at + 1)
+            .filter(|after| *after < live.len()),
+    );
+    crashes.extend(live.iter().position(|body| body.contains(ESCALATED)));
+    crashes.extend(live.len().checked_sub(1));
+    crashes.sort_unstable();
+    crashes.dedup();
+    crashes.into_iter().try_fold(FNV_OFFSET, |digest, crash| {
+        crash_and_resume(seed, clock, &live, crash, draws)
+            .map(|sent| fnv(digest, &sent.to_le_bytes()))
     })
 }
 
@@ -755,12 +779,13 @@ fn crash_and_resume(
         compact,
         receipts,
         escalate,
+        at_risk,
     } = draws;
     let shape = format!(
-        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}",
+        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}",
         live.len()
     );
-    let shared = Shared::new(rounds, reads, compact, receipts, escalate);
+    let shared = Shared::new(draws);
     let gates = Arc::new(MemoryGates::new());
     let held = Wire {
         shared: Arc::clone(&shared),
@@ -802,6 +827,15 @@ fn crash_and_resume(
                 &expected[at.saturating_sub(120)..(at + 120).min(expected.len())]
             ),
             &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
+        ));
+    }
+    if let Some(expected) = expected.as_deref().filter(|expected| compacted(expected))
+        && model(expected) != model(resent.as_bytes())
+    {
+        return Err(format!(
+            "claude_gates_resume_route: a compacted gate log ({shape}) renders model {:?} where the resumed turn sends {:?}",
+            model(expected),
+            model(resent.as_bytes())
         ));
     }
     if !bodies[sent..]

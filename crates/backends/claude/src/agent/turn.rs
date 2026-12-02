@@ -530,7 +530,11 @@ pub(super) fn summarize_locked<'a>(
                 cursor.operation.as_deref().unwrap_or_default(),
                 &response,
                 &context.packed_messages(),
-                (context.container.as_deref(), context.rapid_compactions),
+                (
+                    context.container.as_deref(),
+                    context.rapid_compactions,
+                    state.course(context),
+                ),
             )
             .await?;
 

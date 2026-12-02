@@ -469,6 +469,16 @@ impl State {
         facts.commit(fact).await.map(drop)
     }
 
+    pub(super) async fn fact_route(&self, model: &str) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        let fact = Fact::Decision(nanocode_durability::facts::Decision::Route {
+            model: model.to_owned(),
+        });
+        facts.commit(fact).await.map(drop)
+    }
+
     pub(super) async fn fact_compaction(
         &self,
         turn: &str,
@@ -496,12 +506,12 @@ impl State {
         turn: &str,
         response: &crate::MessageResponse,
         replacement: &[HistoryMessage],
-        (container, rapid): (Option<&str>, u8),
+        (container, rapid, course): (Option<&str>, u8, crate::durability::ClaudeCourse),
     ) -> Result<()> {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
         };
-        let lasting = facts.read(move |fold| fold.lasting(rapid)).await?;
+        let lasting = facts.read(move |fold| fold.lasting(rapid, course)).await?;
         let decision = ClaudeDecision::Compacted {
             messages: self.typed_messages(replacement).await?,
             container: container.map(str::to_owned),

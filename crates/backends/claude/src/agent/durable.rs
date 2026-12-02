@@ -3625,6 +3625,15 @@ const fn fresh_tasks(_: &Value) -> bool {
 }
 
 impl State {
+    pub(super) fn course(&self, conversation: &Conversation) -> crate::durability::ClaudeCourse {
+        crate::durability::ClaudeCourse {
+            fallback_latch: conversation.fallback_latch.clone(),
+            escalated: conversation.escalated,
+            tool_error_streak: conversation.tool_error_streak,
+            summary_refused: self.summary_refused.load(Ordering::SeqCst),
+        }
+    }
+
     pub(super) async fn sync_standing(
         &self,
         turn: &str,
@@ -3638,12 +3647,7 @@ impl State {
                 "a facts-only Claude session keeps every code round in memory",
             ));
         }
-        let course = crate::durability::ClaudeCourse {
-            fallback_latch: conversation.fallback_latch.clone(),
-            escalated: conversation.escalated,
-            tool_error_streak: conversation.tool_error_streak,
-            summary_refused: self.summary_refused.load(Ordering::SeqCst),
-        };
+        let course = self.course(conversation);
         let tasks = self
             .task_snapshot()?
             .map(|tasks| (fresh_tasks(&tasks), tasks));

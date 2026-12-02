@@ -78,10 +78,11 @@ pub enum BackendFactsMutation {
     SummaryRefusalForgotten,
     CompactionPaceUnrestored,
     CompactionBeforeReplay,
+    CompactionValuesDropped,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -105,6 +106,7 @@ impl BackendFactsMutation {
         Self::SummaryRefusalForgotten,
         Self::CompactionPaceUnrestored,
         Self::CompactionBeforeReplay,
+        Self::CompactionValuesDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -133,6 +135,7 @@ impl BackendFactsMutation {
             Self::SummaryRefusalForgotten => "summary_refusal_forgotten",
             Self::CompactionPaceUnrestored => "compaction_pace_unrestored",
             Self::CompactionBeforeReplay => "compaction_before_replay",
+            Self::CompactionValuesDropped => "compaction_values_dropped",
         }
     }
 
@@ -967,6 +970,12 @@ fn owned_mutation(mutation: BackendFactsMutation) {
     };
     nanocode::claude::sim::mutate(claude);
     nanocode_backend_codex::sim::mutate(codex);
+    nanocode_gatelog::sim::mutate(match mutation {
+        BackendFactsMutation::CompactionValuesDropped => {
+            nanocode_gatelog::sim::Mutation::CompactionValuesDropped
+        }
+        _ => nanocode_gatelog::sim::Mutation::None,
+    });
 }
 
 fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {

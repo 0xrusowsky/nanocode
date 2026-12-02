@@ -1318,6 +1318,7 @@ pub(super) fn run_rounds<'a>(
                     );
                     conversation.escalated = true;
                     cursor.template.model.clone_from(&escalation.model);
+                    state.fact_route(&escalation.model).await?;
                 }
 
                 state.publish_round_boundary(conversation).await;

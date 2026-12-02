@@ -636,7 +636,7 @@ impl ClaudeFold {
             .map(str::to_owned)
     }
 
-    pub(crate) fn lasting(&self, rapid: u8) -> Lasting {
+    pub(crate) fn lasting(&self, rapid: u8, course: ClaudeCourse) -> Lasting {
         if crate::sim::mutated(crate::sim::Mutation::CompactionForgetsLasting) {
             return Lasting::default();
         }
@@ -646,7 +646,7 @@ impl ClaudeFold {
             nested: self.nested.clone(),
             abandoned: self.abandoned.clone(),
             open: self.open.clone(),
-            course: self.course.clone(),
+            course,
             tasks: self.tasks.clone(),
             code_calls: self.code_calls.clone(),
         }
@@ -1232,6 +1232,7 @@ impl ClaudeFold {
                     rejected(seq, "a Claude route switch arrived before its template")
                 })?;
                 template.request.model = model;
+                self.course.escalated = true;
                 Ok(())
             }
             Decision::Backend(decision) => self.backend(seq, decision),

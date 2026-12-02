@@ -315,7 +315,10 @@ impl GateSession {
         let mut summarized: Option<Summarized> = None;
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
         for (at, entry) in entries {
-            if summarized.is_some() && !matches!(entry, Entry::Seen(_)) && !client(&entry) {
+            if summarized.is_some()
+                && !matches!(entry, Entry::Seen(_) | Entry::Value { .. })
+                && !client(&entry)
+            {
                 continue;
             }
             match entry {

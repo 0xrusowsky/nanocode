@@ -451,8 +451,10 @@ impl Writer {
     }
 
     fn carried(&self) -> impl Iterator<Item = &Entry> {
-        self.pending.entries.iter().filter(|entry| {
-            matches!(entry, Entry::Input { class, .. } if *class != InputClass::Harness)
+        self.pending.entries.iter().filter(|entry| match entry {
+            Entry::Input { class, .. } => *class != InputClass::Harness,
+            Entry::Value { .. } => !sim::mutated(Mutation::CompactionValuesDropped),
+            _ => false,
         })
     }
 
@@ -543,6 +545,17 @@ impl Writer {
                 Ok((entry.clone(), bytes))
             })
             .collect::<Result<Vec<_>, WriterError>>()?;
+        let values: Vec<Entry> = self
+            .live
+            .entries()
+            .iter()
+            .filter(|live| {
+                live.turn == self.ordinal
+                    && matches!(live.entry, Entry::Value { .. })
+                    && !sim::mutated(Mutation::CompactionValuesDropped)
+            })
+            .map(|live| live.entry.clone())
+            .collect();
         let seq = self.next_seq();
         let mut index = ContentIndex::default();
         let mut rows = Vec::new();
@@ -582,6 +595,7 @@ impl Writer {
             }
             entries.push(entry);
         }
+        entries.extend(values);
         for (mut entry, bytes) in carried {
             if let (Entry::Input { content, .. }, Some(bytes)) = (&mut entry, bytes) {
                 *content = place(&bytes, entries.len(), &mut rows);
