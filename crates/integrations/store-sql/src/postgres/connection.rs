@@ -652,6 +652,9 @@ impl PgConnection {
         if let Err(error) = self.stream.write_all(&self.out).await {
             return Err(self.broken(error.into()));
         }
+        if self.out.capacity() > wire::READ_BUFFER_BYTES {
+            self.out = Vec::with_capacity(wire::READ_BUFFER_BYTES);
+        }
         Ok(())
     }
 
