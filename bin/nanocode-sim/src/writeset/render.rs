@@ -65,7 +65,7 @@ pub struct Audit {
     canonical: Vec<u8>,
 }
 
-const TURN_RETENTION_EVERY: u64 = 4;
+const TURN_RETENTION_EVERY: u64 = 2;
 const CLEAR_KEEP_TURNS: u64 = 4;
 const CLEAR_STEP_TURNS: u64 = 4;
 const VARINT_MORE: u8 = 0x80;

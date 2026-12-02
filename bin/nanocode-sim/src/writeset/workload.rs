@@ -43,12 +43,14 @@ const TOOLS: (u64, u64) = (1, 3);
 const TOOL_TABLE: u64 = 12;
 const HARNESS_PPM: u64 = 250_000;
 const THINKING_PPM: u64 = 250_000;
+const ADAPTIVE_THINKING_PPM: u64 = 750_000;
 const COMPACT_AT: (u64, u64) = (16 << 10, 64 << 10);
 const SEEN_WINDOW: (u64, u64) = (2, 8);
 const STEER_PPM: u64 = 150_000;
 const RECEIPT_PPM: u64 = 500_000;
 const ACK_LOST_PPM: u64 = 100_000;
 const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz ";
+const ADAPTIVE_LABEL: &str = "write_set_thinking";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -137,6 +139,7 @@ fn tool(rng: &mut Rng, turn: usize, call: usize, at: u64) -> Tool {
 pub fn turns(run: &mut Run) -> Workload {
     let count = scale::turns(run);
     let thinking = run.rng.chance(THINKING_PPM);
+    let mut adaptive = Rng::derive(run.seed, ADAPTIVE_LABEL);
     let rng = &mut run.rng;
     let compact_at = rng.range(COMPACT_AT.0, COMPACT_AT.1);
     let seen_window =
@@ -160,8 +163,16 @@ pub fn turns(run: &mut Run) -> Workload {
                             steer: (call > 0 && rng.chance(STEER_PPM))
                                 .then(|| (id(rng), sized(rng, PROMPT_BYTES))),
                             text: sized(rng, TEXT_BYTES),
-                            thinking: thinking
-                                .then(|| (sized(rng, THINKING_BYTES), sized(rng, SIGNATURE_BYTES))),
+                            thinking: if thinking {
+                                Some((sized(rng, THINKING_BYTES), sized(rng, SIGNATURE_BYTES)))
+                            } else {
+                                adaptive.chance(ADAPTIVE_THINKING_PPM).then(|| {
+                                    (
+                                        sized(&mut adaptive, THINKING_BYTES),
+                                        sized(&mut adaptive, SIGNATURE_BYTES),
+                                    )
+                                })
+                            },
                             tools: if call + 1 == calls {
                                 Vec::new()
                             } else {
