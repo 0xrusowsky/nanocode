@@ -217,6 +217,18 @@ impl BranchSpawner {
             );
         };
         let mut config = (*self.config).clone();
+        let model = snapshot.model()?;
+        if model != config.model && !crate::sim::mutated(crate::sim::Mutation::FactsModelUnrestored)
+        {
+            config.retarget(model);
+            if let Some((_, instructions)) = config
+                .model_system_prompts
+                .iter()
+                .find(|(configured, _)| *configured == model)
+            {
+                config.system_prompt = Some(Arc::clone(instructions));
+            }
+        }
         if let Some(thinking) = snapshot.thinking() {
             config.thinking = thinking;
         }

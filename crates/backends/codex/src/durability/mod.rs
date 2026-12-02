@@ -1171,6 +1171,11 @@ impl ExecutionPolicy for LazyExecution {
         self.acquired()?.facts.as_ref()
     }
 
+    fn facts_store(&self) -> Option<SharedStore> {
+        (self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsChildInMemory))
+            .then(|| self.store.clone())
+    }
+
     fn commits_initial(&self) -> bool {
         self.deferred.is_some()
     }

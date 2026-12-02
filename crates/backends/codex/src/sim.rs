@@ -29,6 +29,8 @@ pub enum Mutation {
     HistoryDiffedStale,
     UndispatchedUnknown,
     FactsStaleFoldKept,
+    FactsBatchInMemory,
+    FactsModelUnrestored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

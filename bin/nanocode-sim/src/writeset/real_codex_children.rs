@@ -35,21 +35,32 @@ pub const COVERAGE: &[&str] = &[
     "codex_children_crash_in_model_call",
     "codex_children_reopened_with_history",
     "codex_children_tool_rounds",
+    "codex_children_batch",
+    "codex_children_reopened_other_model",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     ChildInMemory,
     PromptTwice,
+    BatchInMemory,
+    ModelUnrestored,
 }
 
-pub const ALL: [Mutation; 2] = [Mutation::ChildInMemory, Mutation::PromptTwice];
+pub const ALL: [Mutation; 4] = [
+    Mutation::ChildInMemory,
+    Mutation::PromptTwice,
+    Mutation::BatchInMemory,
+    Mutation::ModelUnrestored,
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ChildInMemory => "codex_children_in_memory",
             Self::PromptTwice => "codex_children_prompt_twice",
+            Self::BatchInMemory => "codex_children_batch_in_memory",
+            Self::ModelUnrestored => "codex_children_model_unrestored",
         }
     }
 
@@ -57,6 +68,8 @@ impl Mutation {
         match self {
             Self::ChildInMemory => Invariant::D5,
             Self::PromptTwice => Invariant::D2,
+            Self::BatchInMemory => Invariant::D1,
+            Self::ModelUnrestored => Invariant::D5,
         }
     }
 
@@ -64,6 +77,8 @@ impl Mutation {
         match self {
             Self::ChildInMemory => nanocode_backend_codex::sim::Mutation::FactsChildInMemory,
             Self::PromptTwice => nanocode_backend_codex::sim::Mutation::HistoryDiffedStale,
+            Self::BatchInMemory => nanocode_backend_codex::sim::Mutation::FactsBatchInMemory,
+            Self::ModelUnrestored => nanocode_backend_codex::sim::Mutation::FactsModelUnrestored,
         }
     }
 }
@@ -82,6 +97,9 @@ const EPOCH_LIMIT: Duration = Duration::from_secs(600);
 
 struct Shared {
     rounds: Vec<u64>,
+    batch: bool,
+    reopened_model: Option<Model>,
+    spawned: Atom<Option<String>>,
     bodies: Atom<Vec<String>>,
     runs: Atom<BTreeMap<(u64, u64), u64>>,
     unclosed: AtomicU64,
@@ -233,7 +251,7 @@ fn config(memory: Arc<MemoryGates>) -> GateConfig {
     }
 }
 
-fn catalog(shared: &Arc<Shared>) -> Result<nanocode::Tools, String> {
+fn catalog(shared: &Arc<Shared>) -> Result<nanocode::Tools, nanocode_tool_host::ToolsBuildError> {
     nanocode::Tools::builder()
         .without_defaults()
         .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
@@ -244,7 +262,6 @@ fn catalog(shared: &Arc<Shared>) -> Result<nanocode::Tools, String> {
             Arc::new(Act(Arc::clone(shared))),
         ))
         .build()
-        .map_err(|error| format!("codex child tools: {error}"))
 }
 
 async fn child(
@@ -253,6 +270,7 @@ async fn child(
     hold: Option<usize>,
     turns: std::ops::Range<u64>,
     prompted: Option<u64>,
+    reopened: bool,
 ) -> Result<(), String> {
     let gates = Arc::new(GateFacts::new(config(memory)));
     let state = DurableSession::open(GateStateStore::new(Arc::clone(&gates)), ROOT)
@@ -269,19 +287,53 @@ async fn child(
         .store(false)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
+    let host = Arc::new(nanocode_sync::Slot::default());
+    let kept = Arc::clone(&host);
+    let tooled = Arc::clone(&shared);
     let (parent, _) = nanocode::Agent::builder(openai)
-        .tools(catalog(&shared)?)
+        .tools_factory(move |handle| {
+            if handle.session_id() == ROOT {
+                kept.put(handle.clone());
+            }
+            catalog(&tooled)
+        })
         .workspace(std::env::temp_dir())
         .durability(state)
         .await
         .map_err(|error| format!("facts-only parent: {error}"))?
         .build()
         .map_err(|error| format!("build the parent: {error}"))?;
-    let session = facts::child_state(ROOT, SPAWN_CALL);
-    let (child, _): (Agent, _) = parent
-        .spawn_with(SpawnOptions::new().session_id(session.clone()))
-        .await
-        .map_err(|error| format!("spawn the child: {error}"))?;
+    let (child, _): (Agent, _) = match (shared.batch, reopened) {
+        (true, false) => {
+            let handle = host
+                .take()
+                .ok_or("the facts-only parent built no tools for its own session")?;
+            let mut spawned = handle
+                .spawn_many(1)
+                .await
+                .map_err(|error| format!("spawn the batch child: {error}"))?;
+            let child = spawned.pop().ok_or("a batch of one spawned no child")?;
+            let id = child.0.session_id().to_owned();
+            shared.spawned.update(|spawned| *spawned = Some(id.clone()));
+            child
+        }
+        _ => {
+            let session = shared
+                .spawned
+                .read(Clone::clone)
+                .unwrap_or_else(|| facts::child_state(ROOT, SPAWN_CALL));
+            let options = SpawnOptions::new().session_id(session);
+            let options = match shared.reopened_model.filter(|_| reopened) {
+                Some(model) => options.model(model),
+                None => options,
+            };
+            parent
+                .spawn_with(options)
+                .await
+                .map_err(|error| format!("spawn the child: {error}"))?
+        }
+    };
+    let session = child.session_id().to_owned();
     let log = gates.scoped(&session, false);
     let mut after = 0;
     for turn in turns {
@@ -386,9 +438,12 @@ fn prompt_ids(bodies: &[String]) -> BTreeMap<u64, String> {
     ids
 }
 
-fn shared(rounds: &[u64]) -> Arc<Shared> {
+fn shared(rounds: &[u64], batch: bool, reopened_model: Option<Model>) -> Arc<Shared> {
     Arc::new(Shared {
         rounds: rounds.to_vec(),
+        batch,
+        reopened_model,
+        spawned: Atom::default(),
         bodies: Atom::default(),
         runs: Atom::default(),
         unclosed: AtomicU64::new(0),
@@ -420,8 +475,16 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     if rounds.iter().any(|&rounds| rounds > 0) {
         run.cover("codex_children_tool_rounds");
     }
+    let batch = run.rng.below(2) == 0;
+    if batch {
+        run.cover("codex_children_batch");
+    }
+    let reopened_model = (run.rng.below(2) == 0).then_some(Model::Sol);
+    if reopened_model.is_some() {
+        run.cover("codex_children_reopened_other_model");
+    }
     let clock = Clock::new();
-    let reference = shared(&rounds);
+    let reference = shared(&rounds, batch, reopened_model);
     finished(
         "the never-crashed child",
         epoch(
@@ -434,6 +497,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
                 None,
                 0..turns,
                 None,
+                false,
             ),
         ),
     )?;
@@ -448,7 +512,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let crashed = run.rng.range(1, turns - 1);
     let in_call = run.rng.below(2) == 0;
     let memory = Arc::new(MemoryGates::new());
-    let live = shared(&rounds);
+    let live = shared(&rounds, batch, reopened_model);
     let (resumed_from, kept) = if in_call {
         run.cover("codex_children_crash_in_model_call");
         let held = first_turns[usize::try_from(crashed).expect("a turn index fits in usize")];
@@ -456,7 +520,14 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             seed,
             &clock,
             SCOPE,
-            child(Arc::clone(&memory), Arc::clone(&live), Some(held), 0..turns, None),
+            child(
+                Arc::clone(&memory),
+                Arc::clone(&live),
+                Some(held),
+                0..turns,
+                None,
+                false,
+            ),
         );
         if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
             return Err(format!(
@@ -473,7 +544,14 @@ fn scenario(run: &mut Run) -> Result<(), String> {
                 seed,
                 &clock,
                 SCOPE,
-                child(Arc::clone(&memory), Arc::clone(&live), None, 0..crashed, None),
+                child(
+                    Arc::clone(&memory),
+                    Arc::clone(&live),
+                    None,
+                    0..crashed,
+                    None,
+                    false,
+                ),
             ),
         )?;
         let sent = live.bodies.read(Vec::len);
@@ -498,6 +576,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
                 None,
                 crashed..turns,
                 in_call.then_some(crashed),
+                true,
             ),
         ),
     )?;
