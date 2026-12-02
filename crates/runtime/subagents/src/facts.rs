@@ -5,7 +5,7 @@ use std::{
 
 use nanocode_durability_core::{
     AgentMessageInput, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome, Replay,
-    StoreError, StoredFact, TurnStatus, Value,
+    StoreError, StoreFuture, StoredFact, TurnStatus, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -29,9 +29,14 @@ pub trait Calls: Send + Sync {
     fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String>;
 }
 
+pub trait Probe: Send + Sync {
+    fn holds<'a>(&'a self, state: &'a str) -> StoreFuture<'a, Result<bool, StoreError>>;
+}
+
 pub struct Host {
     pub logs: Arc<dyn FactLogs>,
     pub calls: Arc<dyn Calls>,
+    pub probe: Option<Arc<dyn Probe>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -255,7 +260,16 @@ fn read(
         replay,
         blobs: Vec::new(),
     };
-    let mut session = Session {
+    let mut session = Session::empty();
+    for (_, fact) in &replay.facts {
+        read_fact(fact, &mut values, calls, state, &mut session, delivered)?;
+    }
+    Ok(session)
+}
+
+impl Session {
+    const fn empty() -> Self {
+        Self {
         spawns: Vec::new(),
         reports: BTreeMap::new(),
         sends: Vec::new(),
@@ -265,11 +279,8 @@ fn read(
         finished: 0,
         inputs: Vec::new(),
         closed: BTreeSet::new(),
-    };
-    for (_, fact) in &replay.facts {
-        read_fact(fact, &mut values, calls, state, &mut session, delivered)?;
+        }
     }
-    Ok(session)
 }
 
 fn read_fact<'a>(
@@ -359,6 +370,7 @@ fn read_fact<'a>(
 pub async fn rebuild(
     logs: &dyn FactLogs,
     calls: &dyn Calls,
+    probe: Option<&dyn Probe>,
     root: &str,
 ) -> Result<Tree, StoreError> {
     let mut tree = Tree::default();
@@ -380,8 +392,16 @@ pub async fn rebuild(
                 continue;
             }
             let state = child_state(&parent, &call);
-            let replay = logs.scoped(&state, false).replay().await?;
-            let child = read(&replay, calls, &state, &mut tree.delivered)?;
+            let held = match probe.filter(|_| !mutated(Mutation::FactsProbeSkipped)) {
+                Some(probe) => probe.holds(&state).await?,
+                None => true,
+            };
+            let child = if held {
+                let replay = logs.scoped(&state, false).replay().await?;
+                read(&replay, calls, &state, &mut tree.delivered)?
+            } else {
+                Session::empty()
+            };
             let started = child.child.is_some();
             let of = match (child.child, reported) {
                 (Some(of), Some(id)) if of.agent_id != id || of.parent != parent => {

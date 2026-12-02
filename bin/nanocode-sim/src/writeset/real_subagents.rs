@@ -40,9 +40,10 @@ pub enum Mutation {
     ChildUnkeyed,
     ReopenRestarts,
     ReopenForgetsSends,
+    ProbeSkipped,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -50,6 +51,7 @@ pub const ALL: [Mutation; 7] = [
     Mutation::ChildUnkeyed,
     Mutation::ReopenRestarts,
     Mutation::ReopenForgetsSends,
+    Mutation::ProbeSkipped,
 ];
 
 impl Mutation {
@@ -62,6 +64,7 @@ impl Mutation {
             Self::ChildUnkeyed => "subagents_child_unkeyed",
             Self::ReopenRestarts => "subagents_reopen_restarts",
             Self::ReopenForgetsSends => "subagents_reopen_forgets_sends",
+            Self::ProbeSkipped => "subagents_probe_skipped",
         }
     }
 
@@ -74,6 +77,7 @@ impl Mutation {
             Self::ChildUnkeyed => Invariant::D1,
             Self::ReopenRestarts => Invariant::D3,
             Self::ReopenForgetsSends => Invariant::D2,
+            Self::ProbeSkipped => Invariant::D6,
         }
     }
 
@@ -86,6 +90,7 @@ impl Mutation {
             Self::ChildUnkeyed => Crate::FactsChildUnkeyed,
             Self::ReopenRestarts => Crate::FactsReopenRestarts,
             Self::ReopenForgetsSends => Crate::FactsReopenForgetsSends,
+            Self::ProbeSkipped => Crate::FactsProbeSkipped,
         }
     }
 }
@@ -207,6 +212,14 @@ impl Tools for Effects {
         _key: &'a nanocode_gatelog::Key,
     ) -> HostFuture<'a, Result<Recovery, String>> {
         Box::pin(async { Ok(Recovery::NotDispatched) })
+    }
+}
+
+struct Tips(Arc<MemoryGates>);
+
+impl facts::Probe for Tips {
+    fn holds<'a>(&'a self, state: &'a str) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move { Ok(self.0.tip(&Session::new(state)).await?.is_some()) })
     }
 }
 
@@ -363,6 +376,7 @@ struct World {
     later: Vec<Later>,
     last: Vec<Later>,
     covered: BTreeSet<&'static str>,
+    headed: Vec<String>,
 }
 
 struct Ctx<'a> {
@@ -910,14 +924,44 @@ async fn reopened<'a>(
     plan: &'a Plan,
 ) -> Result<(Tree, BTreeSet<&'static str>, World), String> {
     let facts = gate_facts(store(memory, Crash::Never));
-    let tree = facts::rebuild(&facts, &Uses(Messages::new(table())), ROOT)
-        .await
-        .map_err(|error| format!("rebuild the task tree: {error}"))?;
+    let mut headless = Vec::new();
+    for agent in &plan.agents {
+        if memory
+            .tip(&Session::new(agent.state.as_str()))
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            headless.push(agent.state.clone());
+        }
+    }
+    let tree = facts::rebuild(
+        &facts,
+        &Uses(Messages::new(table())),
+        Some(&Tips(Arc::clone(memory))),
+        ROOT,
+    )
+    .await
+    .map_err(|error| format!("rebuild the task tree: {error}"))?;
+    let mut headed = Vec::new();
+    for state in headless {
+        if memory
+            .tip(&Session::new(state.as_str()))
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            headed.push(state);
+        }
+    }
     let ctx = Ctx {
         facts,
         plan,
         tree: Some(tree.clone()),
-        world: RefCell::new(World::default()),
+        world: RefCell::new(World {
+            headed,
+            ..World::default()
+        }),
     };
     life(&ctx).await?;
     let world = ctx.world.into_inner();
@@ -1002,6 +1046,16 @@ fn judge(
                 ),
             );
         }
+    }
+    run.checked(Invariant::D6);
+    if !world.headed.is_empty() {
+        run.fail(
+            Invariant::D6,
+            format!(
+                "subagents: rebuilding the task tree wrote a head for {} child sessions that held no gate",
+                world.headed.len()
+            ),
+        );
     }
     for ((to, call), _) in &world.deliveries {
         let Some(at) = plan.agents.iter().position(|agent| agent.state == *to) else {
@@ -1231,7 +1285,12 @@ struct Live {
     _session: nanocode_durability::DurableSession,
 }
 
-async fn open_live(seed: u64, clock: &Arc<Clock>, facts: Arc<GateFacts>) -> Result<Live, String> {
+async fn open_live(
+    seed: u64,
+    clock: &Arc<Clock>,
+    memory: &Arc<MemoryGates>,
+    facts: Arc<GateFacts>,
+) -> Result<Live, String> {
     let session = nanocode_durability::DurableSession::open(
         nanocode_gates::GateStateStore::new(Arc::clone(&facts)),
         ROOT,
@@ -1257,6 +1316,7 @@ async fn open_live(seed: u64, clock: &Arc<Clock>, facts: Arc<GateFacts>) -> Resu
         facts::Host {
             logs: Arc::clone(&facts) as Arc<dyn nanocode_durability_core::FactLogs>,
             calls: Arc::new(Uses(Messages::new(table()))),
+            probe: Some(Arc::new(Tips(Arc::clone(memory)))),
         },
     );
     let root = nanocode_agent_core::AgentHandle::new(
@@ -1513,7 +1573,7 @@ async fn live_run(
     crash: Crash,
 ) -> Result<(Arc<CrashGates>, AgentIds), String> {
     let (facts, crashing) = live_facts(memory, crash);
-    let live = open_live(seed, clock, facts).await?;
+    let live = open_live(seed, clock, memory, facts).await?;
     let ids = drive_live(&live, plan, None).await?;
     settle_live(memory, plan).await?;
     live.control
@@ -1530,13 +1590,13 @@ async fn live_reopened(
     memory: &Arc<MemoryGates>,
 ) -> Result<(Tree, Tree, AgentIds, Vec<String>), String> {
     let (facts, _) = live_facts(memory, Crash::Never);
-    let mut live = open_live(seed, clock, facts).await?;
+    let mut live = open_live(seed, clock, memory, facts).await?;
     let reopened = nanocode_subagents::reopen_facts(&live.root, &live.registry, ROOT)
         .await
         .map_err(|error| format!("reopen the live task tree: {error}"))?;
     let ids = drive_live(&live, plan, Some(&reopened)).await?;
     settle_live(memory, plan).await?;
-    let tree = facts::rebuild(&*live.facts, &Uses(Messages::new(table())), ROOT)
+    let tree = facts::rebuild(&*live.facts, &Uses(Messages::new(table())), None, ROOT)
         .await
         .map_err(|error| format!("rebuild the live task tree: {error}"))?;
     let mut ran = BTreeSet::new();

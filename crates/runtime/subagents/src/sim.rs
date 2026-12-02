@@ -33,10 +33,11 @@ pub enum Mutation {
     FactsChildUnkeyed,
     FactsReopenRestarts,
     FactsReopenForgetsSends,
+    FactsProbeSkipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -67,6 +68,7 @@ impl Mutation {
         Self::FactsChildUnkeyed,
         Self::FactsReopenRestarts,
         Self::FactsReopenForgetsSends,
+        Self::FactsProbeSkipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -101,6 +103,7 @@ impl Mutation {
             Self::FactsChildUnkeyed => "subagents_facts_child_unkeyed",
             Self::FactsReopenRestarts => "subagents_facts_reopen_restarts",
             Self::FactsReopenForgetsSends => "subagents_facts_reopen_forgets_sends",
+            Self::FactsProbeSkipped => "subagents_facts_probe_skipped",
         }
     }
 }

@@ -709,7 +709,13 @@ pub async fn reopen_facts(
     let host = registry
         .facts_host(root_session_id)
         .ok_or("a facts-only root reopens only with its facts host kept")?;
-    let tree = crate::facts::rebuild(&*host.logs, &*host.calls, root_session_id).await?;
+    let tree = crate::facts::rebuild(
+        &*host.logs,
+        &*host.calls,
+        host.probe.as_deref(),
+        root_session_id,
+    )
+    .await?;
     registry.facts_reopened(root_session_id, &tree);
     registry.load_providers().await;
     let providers = registry.spawn_policy().providers;
