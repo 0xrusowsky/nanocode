@@ -183,6 +183,8 @@ dependencies = [
  "nanocode-computer",
  "nanocode-durability",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-io",
  "nanocode-platform",

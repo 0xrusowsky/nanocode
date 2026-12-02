@@ -266,6 +266,14 @@ pub use nanocode_agent::{
 
 pub use nanocode_scope as scope;
 
+pub mod gates {
+    pub use nanocode_agent::GateLog;
+    pub use nanocode_backend_claude::durability::ClaudeExtract;
+    pub use nanocode_backend_codex::durability::CodexExtract;
+    pub use nanocode_gatelog as log;
+    pub use nanocode_gates::*;
+}
+
 pub mod session_host {
     pub use nanocode_agent::Guarded;
     pub use nanocode_agent::{
