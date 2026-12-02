@@ -743,6 +743,8 @@ default_table='
 1 canary_write_set_subagents_message_unkeyed canary:16 --scenario write_set --subject subagents --mutation subagents_message_unkeyed
 1 canary_write_set_subagents_spawn_unprobed canary:16 --scenario write_set --subject subagents --mutation subagents_spawn_unprobed
 1 canary_write_set_subagents_tree_from_results canary:16 --scenario write_set --subject subagents --mutation subagents_tree_from_results
+1 canary_write_set_subagents_turn_unlogged canary:16 --scenario write_set --subject subagents --mutation subagents_turn_unlogged
+1 canary_write_set_subagents_child_unkeyed canary:16 --scenario write_set --subject subagents --mutation subagents_child_unkeyed
 
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice

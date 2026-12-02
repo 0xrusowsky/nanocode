@@ -1,8 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nanocode_durability_core::{
-    Digest, Fact, FactLogs, Input, InputKind, Marker, Replay, StoreError, StoredFact, TurnStatus,
-    Value,
+    Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome, Replay, StoreError,
+    StoredFact, TurnStatus, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -26,11 +29,21 @@ pub trait Calls: Send + Sync {
     fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String>;
 }
 
+pub struct Host {
+    pub logs: Arc<dyn FactLogs>,
+    pub calls: Arc<dyn Calls>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ChildOf {
     pub agent_id: AgentId,
     pub parent: String,
     pub call: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Sends {
+    sends: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -85,9 +98,22 @@ pub enum Recovered {
     NotDispatched,
 }
 
+const UUID_VERSION_BYTE: usize = 6;
+const UUID_VERSION_MASK: u8 = 0x0f;
+const UUID_VERSION_7: u8 = 0x70;
+const UUID_VARIANT_BYTE: usize = 8;
+const UUID_VARIANT_MASK: u8 = 0x3f;
+const UUID_VARIANT_RFC: u8 = 0x80;
+const CHILD_NAMESPACE: nanocode_platform::Uuid = nanocode_platform::Uuid::from_u128(0);
+
 #[must_use]
 pub fn child_state(parent: &str, call: &str) -> String {
-    nanocode_turnlog::child_scope_key(parent, call)
+    let key = nanocode_turnlog::child_scope_key(parent, call);
+    let named = nanocode_platform::Uuid::new_v5(&CHILD_NAMESPACE, key.as_bytes());
+    let mut bytes = *named.as_bytes();
+    bytes[UUID_VERSION_BYTE] = (bytes[UUID_VERSION_BYTE] & UUID_VERSION_MASK) | UUID_VERSION_7;
+    bytes[UUID_VARIANT_BYTE] = (bytes[UUID_VARIANT_BYTE] & UUID_VARIANT_MASK) | UUID_VARIANT_RFC;
+    nanocode_platform::Uuid::from_bytes(bytes).to_string()
 }
 
 fn invalid(what: &str, error: impl std::fmt::Display) -> StoreError {
@@ -98,9 +124,13 @@ fn raw<T: Serialize>(value: &T) -> Result<Box<RawValue>, StoreError> {
     serde_json::value::to_raw_value(value).map_err(|error| invalid("does not encode", error))
 }
 
-pub fn started(of: &ChildOf, prompt: Box<RawValue>) -> Result<Input<Box<RawValue>>, StoreError> {
+pub fn started(
+    of: &ChildOf,
+    turn: &str,
+    prompt: Box<RawValue>,
+) -> Result<Input<Box<RawValue>>, StoreError> {
     Ok(Input {
-        turn: of.call.clone(),
+        turn: turn.to_owned(),
         kind: InputKind::Prompt,
         value: prompt,
         metadata: raw(of)?,
@@ -110,23 +140,77 @@ pub fn started(of: &ChildOf, prompt: Box<RawValue>) -> Result<Input<Box<RawValue
 }
 
 pub fn delivered(
-    from: &str,
-    call: &str,
+    sends: &[(String, String)],
     turn: &str,
     prompt: Box<RawValue>,
 ) -> Result<Input<Box<RawValue>>, StoreError> {
-    let message_id = (!mutated(Mutation::FactsMessageUnkeyed)).then(|| call.to_owned());
+    let Some((from, call)) = sends.first() else {
+        return Err(invalid("delivers a message", "with no send"));
+    };
+    let message_id = (!mutated(Mutation::FactsMessageUnkeyed)).then(|| call.clone());
     Ok(Input {
         turn: turn.to_owned(),
         kind: InputKind::AgentMessage {
-            from: from.to_owned(),
+            from: from.clone(),
             message_id,
         },
+        value: prompt,
+        metadata: raw(&Sends {
+            sends: sends.to_vec(),
+        })?,
+        hand: None,
+        first: None,
+    })
+}
+
+pub fn prompted(turn: &str, prompt: Box<RawValue>) -> Result<Input<Box<RawValue>>, StoreError> {
+    Ok(Input {
+        turn: turn.to_owned(),
+        kind: InputKind::Prompt,
         value: prompt,
         metadata: raw(&())?,
         hand: None,
         first: None,
     })
+}
+
+pub fn finished(turn: &str, last: u64, outcome: Outcome) -> Result<StoredFact, StoreError> {
+    Ok(Fact::Marker(Marker::Status {
+        turn: turn.to_owned(),
+        status: TurnStatus::Finished {
+            last,
+            outcome,
+            result: raw(&())?,
+        },
+    }))
+}
+
+#[must_use]
+pub fn stored(input: Input<Box<RawValue>>) -> StoredFact {
+    Fact::Input(Input {
+        turn: input.turn,
+        kind: input.kind,
+        value: Value::Inline(input.value),
+        metadata: Value::Inline(input.metadata),
+        hand: input.hand,
+        first: input.first,
+    })
+}
+
+pub async fn append(log: &dyn FactLog, after: u64, fact: StoredFact) -> Result<u64, StoreError> {
+    let retried = fact.clone();
+    match log
+        .append(after, Box::new(move |_unseen, sink| sink.append(fact)))
+        .await
+    {
+        Ok(seq) => Ok(seq),
+        Err(StoreError::NotCommitted(_)) => {
+            let (_, head) = log.replay_head("", 0).await?;
+            log.append(head, Box::new(move |_unseen, sink| sink.append(retried)))
+                .await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 struct Values<'a> {
@@ -198,15 +282,17 @@ fn read_fact<'a>(
             match &input.kind {
                 InputKind::Prompt if session.child.is_none() => {
                     session.child =
-                        serde_json::from_str::<ChildOf>(values.get(&input.metadata)?.get())
-                            .ok()
-                            .filter(|of| of.call == input.turn);
+                        serde_json::from_str::<ChildOf>(values.get(&input.metadata)?.get()).ok();
                 }
                 InputKind::AgentMessage {
                     from,
                     message_id: Some(id),
                 } => {
-                    delivered.insert((state.to_owned(), from.clone(), id.clone()));
+                    let sends = serde_json::from_str::<Sends>(values.get(&input.metadata)?.get())
+                        .map_or_else(|_| vec![(from.clone(), id.clone())], |sends| sends.sends);
+                    for (from, call) in sends {
+                        delivered.insert((state.to_owned(), from, call));
+                    }
                 }
                 _ => {}
             }
@@ -273,6 +359,7 @@ pub async fn rebuild(
             let state = child_state(&parent, &call);
             let replay = logs.scoped(&state, false).replay().await?;
             let child = read(&replay, calls, &state, &mut tree.delivered)?;
+            let started = child.child.is_some();
             let of = match (child.child, reported) {
                 (Some(of), Some(id)) if of.agent_id != id || of.parent != parent => {
                     return Err(invalid(
@@ -288,7 +375,6 @@ pub async fn rebuild(
                 },
                 (None, None) => continue,
             };
-            let started = child.turns.contains(&of.call);
             if started {
                 parents.push(state.clone());
             }

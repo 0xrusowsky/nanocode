@@ -675,6 +675,30 @@ pub async fn start_agent_with(
     start_agent_with_host_context(parent, registry, session_id, task, options, host_context).await
 }
 
+#[doc(hidden)]
+pub async fn start_agent_called(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    session_id: &str,
+    task: AgentTask,
+    call_id: &str,
+) -> AgentToolResult<AgentStartReport> {
+    let host_context = registry.host_context_for_session(session_id).await;
+    start_child(
+        parent,
+        registry,
+        session_id,
+        task,
+        SpawnOptions::new(),
+        None,
+        host_context,
+        false,
+        None,
+        Some(call_id),
+    )
+    .await
+}
+
 pub async fn start_fork_agent(
     parent: &AgentHandle,
     registry: &Arc<Registry>,
@@ -794,6 +818,10 @@ fn start_child<'a>(
                     .as_ref()
                     .map_or_else(|| options.clone(), |route| route.options(options.clone())),
             )?
+        };
+        let options = match registry.facts_child(session_id, call_id) {
+            Some(child) if !fork => options.session_id(&child),
+            _ => options,
         };
         let (child, events) = if fork {
             parent.fork(ForkRequest::latest()).await?
@@ -933,7 +961,9 @@ async fn enqueue_child(
     };
     let descriptor = AgentDescriptor {
         id,
-        session_id: nanocode_platform::uuid_v7().to_string(),
+        session_id: registry
+            .facts_child(session_id, Some(call_id))
+            .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string()),
         role: role.clone(),
         task,
         parent: reservation.parent,

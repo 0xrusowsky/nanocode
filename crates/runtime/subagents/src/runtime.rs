@@ -812,6 +812,8 @@ struct JournalClaims {
     restored: nanocode_sync::Map<String, RestorationOutcome>,
     reserved: nanocode_sync::Map<String, nanocode_agent_core::backend::ChildJournal>,
     facts: nanocode_sync::Map<String, ()>,
+    hosts: nanocode_sync::Map<String, Arc<crate::facts::Host>>,
+    sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
 }
 
 pub type ParentResolver = Arc<dyn Fn(&str) -> Option<Agent> + Send + Sync>;
@@ -3711,6 +3713,74 @@ impl Registry {
     pub fn keeps_only_facts(&self, root_session_id: &str) -> bool {
         self.claims
             .read(|claims| claims.facts.contains_key(root_session_id))
+    }
+
+    pub fn keep_facts(&self, root_session_id: &str, host: crate::facts::Host) {
+        let host = Arc::new(host);
+        self.claims.update(|claims| {
+            claims.facts.insert(root_session_id.to_owned(), ());
+            claims
+                .hosts
+                .insert(root_session_id.to_owned(), Arc::clone(&host));
+        });
+    }
+
+    pub(crate) fn facts_host(&self, session_id: &str) -> Option<Arc<crate::facts::Host>> {
+        let root = self.root_of(session_id);
+        self.claims.read(|claims| claims.hosts.get(&root).cloned())
+    }
+
+    pub(crate) fn facts_child(&self, caller: &str, call: Option<&str>) -> Option<String> {
+        let call = call?;
+        (self.keeps_only_facts(&self.root_of(caller))
+            && !crate::sim::mutated(crate::sim::Mutation::FactsChildUnkeyed))
+        .then(|| crate::facts::child_state(caller, call))
+    }
+
+    pub(crate) fn facts_sent(&self, root_session_id: &str, id: MessageId, from: &str, call: &str) {
+        if !self
+            .claims
+            .read(|claims| claims.hosts.contains_key(root_session_id))
+        {
+            return;
+        }
+        self.claims.update(|claims| {
+            claims.sends.insert(
+                (root_session_id.to_owned(), id),
+                (from.to_owned(), call.to_owned()),
+            );
+        });
+    }
+
+    pub(crate) async fn facts_of(
+        &self,
+        root_session_id: &str,
+        id: AgentId,
+        messages: Vec<MessageId>,
+    ) -> Option<(Option<crate::facts::ChildOf>, Vec<(String, String)>)> {
+        let root = root_session_id.to_owned();
+        let of = self
+            .state
+            .call(move |state| {
+                let session = state.scopes.get(&root)?.sessions.get(&id)?;
+                let of = session
+                    .spawned
+                    .as_ref()
+                    .map(|spawned| crate::facts::ChildOf {
+                        agent_id: id,
+                        parent: spawned.session.clone(),
+                        call: spawned.call.clone(),
+                    });
+                Some(of)
+            })
+            .await?;
+        let sends = self.claims.update(|claims| {
+            messages
+                .iter()
+                .filter_map(|message| claims.sends.remove(&(root_session_id.to_owned(), *message)))
+                .collect()
+        });
+        Some((of, sends))
     }
 
     fn adopt_journal(self: &Arc<Self>, handle: &AgentHandle) {

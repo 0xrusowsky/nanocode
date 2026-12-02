@@ -133,6 +133,7 @@ struct Harness {
     closing: Arc<Signal>,
     carried: BTreeSet<MessageId>,
     turn: Arc<Atom<Option<TurnControl>>>,
+    facts_after: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +189,7 @@ enum Contract {
 }
 
 struct ActiveTurn {
+    request: Option<String>,
     control: TurnControl,
     result: Task<AgentResult<TurnResult>>,
     _capacity: TurnCapacity,
@@ -416,6 +418,7 @@ pub(super) fn spawn(
             submitted: None,
             closing,
             turn,
+            facts_after: std::sync::atomic::AtomicU64::new(0),
         }
         .run()
         .instrument(span),
@@ -589,6 +592,7 @@ impl Harness {
         self.carry(&id, &session_id).await;
         self.contract = Contract::Delivered;
         self.activate(ActiveTurn {
+            request: Some(id),
             control: turn.control(),
             result: platform::spawn(turn.result()),
             _capacity: capacity,
@@ -1034,6 +1038,7 @@ impl Harness {
             return;
         };
         let result = (&mut active.result).await;
+        self.log_finished(active.request.as_deref(), &result).await;
         self.publish_turn_result(result).await;
     }
 
@@ -1058,6 +1063,11 @@ impl Harness {
     async fn turn_finished(&mut self, result: Result<AgentResult<TurnResult>, TaskError>) {
         self.submitted = None;
         let active = self.take_active();
+        self.log_finished(
+            active.as_ref().and_then(|active| active.request.as_deref()),
+            &result,
+        )
+        .await;
         if let (Some(active), Ok(Ok(finished))) = (active, &result)
             && self.remind(active, finished.usage.clone()).await
         {
@@ -1083,12 +1093,25 @@ impl Harness {
             Some(context) => context.prompt(prompt),
             None => prompt,
         };
+        let request = format!("subagent-reminder:{}:{revision}", agent.session_id());
+        let logged = match serde_json::value::to_raw_value(&prompt) {
+            Ok(value) => match crate::facts::prompted(&request, value) {
+                Ok(input) => self.log_input(&registry, agent.session_id(), input).await,
+                Err(error) => Err(std::io::Error::other(error)),
+            },
+            Err(error) => Err(std::io::Error::other(error)),
+        };
+        if let Err(error) = logged {
+            nanocode_trace::warn!(id = %self.id, %error, "a resumed subagent turn's reminder was not logged");
+            return false;
+        }
         match agent
-            .prompt(nanocode_agent_core::PromptRequest::new(prompt))
+            .prompt(nanocode_agent_core::PromptRequest::new(prompt).request_id(request.clone()))
             .await
         {
             Ok(turn) => {
                 self.activate(ActiveTurn {
+                    request: Some(request),
                     control: turn.control(),
                     result: platform::spawn(turn.result()),
                     _capacity: active._capacity,
@@ -1099,6 +1122,65 @@ impl Harness {
                 nanocode_trace::warn!(id = %self.id, %error, "a resumed subagent turn could not be reminded to submit its result");
                 false
             }
+        }
+    }
+
+    async fn log_input(
+        &self,
+        registry: &Registry,
+        session_id: &str,
+        input: nanocode_durability_core::Input<Box<serde_json::value::RawValue>>,
+    ) -> std::io::Result<()> {
+        let Some(host) = registry
+            .facts_host(&self.root_session_id)
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsTurnUnlogged))
+        else {
+            return Ok(());
+        };
+        self.log_fact(&host, session_id, crate::facts::stored(input))
+            .await
+    }
+
+    async fn log_fact(
+        &self,
+        host: &crate::facts::Host,
+        session_id: &str,
+        fact: nanocode_durability_core::StoredFact,
+    ) -> std::io::Result<()> {
+        let log = host.logs.scoped(session_id, false);
+        let after = self.facts_after.load(Ordering::Acquire);
+        let seq = crate::facts::append(&*log, after, fact)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.facts_after.store(seq, Ordering::Release);
+        Ok(())
+    }
+
+    async fn log_finished(
+        &self,
+        request: Option<&str>,
+        result: &Result<AgentResult<TurnResult>, TaskError>,
+    ) {
+        let (Some(request), Some(registry), Some(agent)) =
+            (request, self.registry.upgrade(), self.agent.as_ref())
+        else {
+            return;
+        };
+        let Some(host) = registry.facts_host(&self.root_session_id) else {
+            return;
+        };
+        let outcome = match result {
+            Ok(Ok(_)) => nanocode_durability_core::Outcome::Completed,
+            Ok(Err(NanocodeError::TurnCancelled)) => nanocode_durability_core::Outcome::Cancelled,
+            Ok(Err(_)) | Err(_) => nanocode_durability_core::Outcome::Failed,
+        };
+        let after = self.facts_after.load(Ordering::Acquire);
+        let logged = match crate::facts::finished(request, after, outcome) {
+            Ok(fact) => self.log_fact(&host, agent.session_id(), fact).await,
+            Err(error) => Err(std::io::Error::other(error)),
+        };
+        if let Err(error) = logged {
+            nanocode_trace::warn!(id = %self.id, %error, "a subagent turn's close was not logged");
         }
     }
 
