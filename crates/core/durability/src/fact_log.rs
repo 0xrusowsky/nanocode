@@ -77,6 +77,10 @@ pub trait FactLog: Send + Sync {
         false
     }
 
+    fn resend_turns(&self) -> Option<u64> {
+        None
+    }
+
     fn remember(&self, _snapshot: Snapshot) {}
 }
 

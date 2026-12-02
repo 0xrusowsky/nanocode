@@ -14,6 +14,7 @@ use nanocode_sync::{AtomMap, OnceCell};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
 use serde_json::value::RawValue;
 
+use crate::compact::Window;
 use crate::effects::{Tools, Workspace};
 use crate::extract::{Decided, Extract};
 use crate::input::framed;
@@ -746,6 +747,12 @@ impl FactLog for GateFactLog {
     fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
         Box::pin(async { Ok(true) })
     }
+
+    fn resend_turns(&self) -> Option<u64> {
+        match self.config.policy.seen {
+            Window::Turns(turns) => Some(turns),
+        }
+    }
 }
 
 struct GateReader {
@@ -777,6 +784,10 @@ impl FactLog for GateReader {
 
     fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
         Box::pin(async { Ok(true) })
+    }
+
+    fn resend_turns(&self) -> Option<u64> {
+        self.log.resend_turns()
     }
 }
 

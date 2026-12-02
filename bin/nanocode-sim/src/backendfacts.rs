@@ -28,6 +28,7 @@ mod abandoned;
 mod cursor_tools;
 mod gates;
 mod prefetch;
+mod resend;
 mod retry;
 mod session;
 mod standing;
@@ -71,10 +72,11 @@ pub enum BackendFactsMutation {
     RetryReadmits,
     StandingUnrestored,
     ImagesKeptAsBlobs,
+    ReceiptsBelowWindow,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -92,6 +94,7 @@ impl BackendFactsMutation {
         Self::RetryReadmits,
         Self::StandingUnrestored,
         Self::ImagesKeptAsBlobs,
+        Self::ReceiptsBelowWindow,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -114,6 +117,7 @@ impl BackendFactsMutation {
             Self::RetryReadmits => "retry_readmits",
             Self::StandingUnrestored => "standing_unrestored",
             Self::ImagesKeptAsBlobs => "images_kept_as_blobs",
+            Self::ReceiptsBelowWindow => "receipts_below_window",
         }
     }
 
@@ -917,6 +921,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::ImagesKeptAsBlobs,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::ReceiptsBelowWindow => (
+            nanocode::claude::sim::Mutation::ReceiptsBelowWindow,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -945,6 +953,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let gated = gates::run(seed)?;
         let retried = retry::run(seed)?;
         let standing = standing::run(seed)?;
+        let resent = resend::run(seed)?;
         Ok([
             owned.to_le_bytes(),
             prefetched.to_le_bytes(),
@@ -954,6 +963,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             gated.to_le_bytes(),
             retried.to_le_bytes(),
             standing.to_le_bytes(),
+            resent.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

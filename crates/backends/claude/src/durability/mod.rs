@@ -326,16 +326,11 @@ impl ClaudeBuilder {
                 "a facts-only durable session keeps a fact log".to_owned(),
             ))
         })?;
+        let state_id = state.state_id().to_owned();
+        let scratch = scratch(&log, state_id.clone()).await?;
         let facts = ClaudeFacts::opened(log, true)?;
         let restored = facts.read(ClaudeFold::restored).await?;
         let standing = facts.read(ClaudeFold::standing).await?;
-        let state_id = state.state_id().to_owned();
-        let scratch = DurableSession::open(
-            nanocode_durability::MemoryStore::new().map_err(agent_error)?,
-            state_id.clone(),
-        )
-        .await
-        .map_err(agent_error)?;
         let journal = scratch.child_journal();
         let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
         let policy = Arc::new(ClaudeExecution {
@@ -417,14 +412,38 @@ impl Folded {
                 "a facts-only durable session keeps a fact log".to_owned(),
             ))
         })?;
-        let scratch = DurableSession::open(
-            nanocode_durability::MemoryStore::new().map_err(agent_error)?,
-            state.state_id().to_owned(),
-        )
-        .await
-        .map_err(agent_error)?;
+        let scratch = scratch(&log, state.state_id().to_owned()).await?;
         Ok(Self { log, scratch })
     }
+}
+
+async fn scratch(
+    log: &Arc<dyn nanocode_durability::FactLog>,
+    state_id: String,
+) -> AgentResult<DurableSession> {
+    let store = nanocode_durability::MemoryStore::new().map_err(agent_error)?;
+    let window = log.resend_turns().map(|turns| {
+        match crate::sim::mutated(crate::sim::Mutation::ReceiptsBelowWindow) {
+            true => turns.saturating_sub(1),
+            false => turns,
+        }
+    });
+    match window {
+        Some(turns) => {
+            DurableSession::open_with_terminal_receipt_limit(
+                store,
+                state_id,
+                usize::try_from(turns).map_err(|_| {
+                    agent_error(nanocode_durability::Error::InvalidState(format!(
+                        "a resend window of {turns} turns does not fit in memory"
+                    )))
+                })?,
+            )
+            .await
+        }
+        None => DurableSession::open(store, state_id).await,
+    }
+    .map_err(agent_error)
 }
 
 struct ClaudeExecution {

@@ -41,6 +41,7 @@ pub enum Mutation {
     ImagesKeptAsBlobs,
     InitialNoticeReopened,
     DeferredJournalOnStore,
+    ReceiptsBelowWindow,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
