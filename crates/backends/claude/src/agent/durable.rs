@@ -2101,21 +2101,6 @@ impl ToolIds {
         }
     }
 
-    fn tool_uses(message: &HistoryMessage) -> Vec<String> {
-        if message.role() != Role::Assistant || !message.mentions("tool_use") {
-            return Vec::new();
-        }
-        message
-            .view()
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
         match admitted.position(id) {
             Some(position) if position < self.mark => {
@@ -2132,7 +2117,7 @@ impl ToolIds {
     }
 
     fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &Self::tool_uses(message) {
+        for id in &history::tool_use_ids(message) {
             let id = id.as_str();
             let count = self.listed.entry(id.into()).or_insert(0);
             *count += 1;
@@ -2151,7 +2136,7 @@ impl ToolIds {
     }
 
     fn unlist_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &Self::tool_uses(message) {
+        for id in &history::tool_use_ids(message) {
             let id = id.as_str();
             let Some(count) = self.listed.get_mut(id) else {
                 continue;

@@ -503,13 +503,17 @@ pub(super) fn summarize_locked<'a>(
         state.kept.set(None);
         state.kept_changed.notify_waiters();
         let replaced = std::mem::replace(&mut context.messages, kept);
-        let dropped = replaced.len().saturating_sub(retained_count);
-        context.compacted.extend(
-            replaced
-                .into_iter()
-                .take(dropped)
-                .filter(|message| !summary_message(message)),
-        );
+        if state.archives_compacted() {
+            let dropped = replaced.len().saturating_sub(retained_count);
+            context.compacted.extend(
+                replaced
+                    .into_iter()
+                    .take(dropped)
+                    .filter(|message| !summary_message(message)),
+            );
+        } else {
+            context.admitted_tool_ids = context.admitted_tool_ids.listed(&context.messages);
+        }
         context.previous_message_id = Some(response.id.clone());
         context.summary = continued;
         context.recovery_notices.drain(..summarized_notices);

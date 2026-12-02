@@ -84,6 +84,10 @@ impl State {
         self.policy.as_deref()?.facts()
     }
 
+    pub(super) fn archives_compacted(&self) -> bool {
+        self.facts().is_none_or(|facts| !facts.facts_only())
+    }
+
     fn tool_result_tokens_bound(&self) -> u64 {
         self.tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get)

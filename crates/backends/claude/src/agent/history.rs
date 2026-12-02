@@ -7,6 +7,7 @@ use nanocode_sync::SwapOption;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     ops::{Deref, DerefMut},
     sync::{
         Arc, LazyLock, OnceLock, Weak,
@@ -1213,6 +1214,21 @@ impl AdmittedIds {
         self.epoch
     }
 
+    pub(super) fn listed(&self, messages: &[HistoryMessage]) -> Self {
+        let listed = messages
+            .iter()
+            .flat_map(tool_use_ids)
+            .collect::<HashSet<_>>();
+        let mut kept = Self::default();
+        kept.extend(
+            self.order
+                .iter()
+                .filter(|id| listed.contains(&***id))
+                .cloned(),
+        );
+        kept
+    }
+
     pub(super) fn since(&self, seen: usize) -> impl Iterator<Item = &Arc<str>> {
         (seen..self.order.len()).map(|at| &self.order[at])
     }
@@ -1264,6 +1280,21 @@ impl<'de> Deserialize<'de> for AdmittedIds {
         ids.extend(Vec::<String>::deserialize(deserializer)?);
         Ok(ids)
     }
+}
+
+pub(super) fn tool_use_ids(message: &HistoryMessage) -> Vec<String> {
+    if message.role() != Role::Assistant || !message.mentions("tool_use") {
+        return Vec::new();
+    }
+    message
+        .view()
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {

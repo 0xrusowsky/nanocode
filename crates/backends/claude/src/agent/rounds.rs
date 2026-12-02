@@ -1527,11 +1527,14 @@ pub(super) fn run_rounds<'a>(
                     }
                     message.content.push(ContentBlock::text(notice));
                 }
-                conversation.compacted.extend(
-                    std::mem::take(&mut pending)
-                        .into_iter()
-                        .filter(|message| !summary_message(message)),
-                );
+                let superseded = std::mem::take(&mut pending);
+                if state.archives_compacted() {
+                    conversation.compacted.extend(
+                        superseded
+                            .into_iter()
+                            .filter(|message| !summary_message(message)),
+                    );
+                }
                 pending.extend(brief.into_iter().map(HistoryMessage::from));
                 pending.extend(state.tool_changes(&pending));
                 if cursor.tool_search {
@@ -1542,6 +1545,10 @@ pub(super) fn run_rounds<'a>(
                 }
                 state.load_all(&[&pending]).await?;
                 conversation.messages = pending.clone();
+                if !state.archives_compacted() {
+                    conversation.admitted_tool_ids =
+                        conversation.admitted_tool_ids.listed(&conversation.messages);
+                }
                 conversation.summary.clear();
                 conversation.previous_message_id = None;
                 previous_message_id = None;
