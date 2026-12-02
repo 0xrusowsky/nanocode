@@ -140,6 +140,12 @@ impl<F> CodexBuilder<F> {
         self
     }
 
+    #[must_use]
+    pub(crate) fn inlined_images(mut self) -> Self {
+        self.codex.images = self.codex.images.inlined();
+        self
+    }
+
     pub fn resume(mut self, checkpoint: SessionCheckpoint) -> Result<Self> {
         let snapshot = ChildState::from_checkpoint(checkpoint)?;
         self = self
