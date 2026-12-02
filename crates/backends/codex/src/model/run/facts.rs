@@ -204,6 +204,38 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         .map(drop)
 }
 
+pub(super) async fn fact_compaction(
+    steps: Option<&ExecutionSteps>,
+    logical_turn: u64,
+    history: &RequestHistory,
+) -> Result<()> {
+    let Some(steps) = steps else {
+        return Ok(());
+    };
+    let Some(facts) = steps.facts().filter(|facts| facts.keeps_only_facts()) else {
+        return Ok(());
+    };
+    let turn = steps.operation_id().to_owned();
+    let compacting = facts
+        .read({
+            let turn = turn.clone();
+            move |fold| fold.compaction(logical_turn, &turn)
+        })
+        .await?;
+    facts
+        .commit(Fact::Decision(Decision::Backend(
+            CodexDecision::Compacting(Box::new(compacting)),
+        )))
+        .await?;
+    let output = history.full().iter().collect::<Vec<_>>();
+    let fact = Fact::ModelOut(ModelOut {
+        turn,
+        response: raw(&serde_json::json!({ "output": output }))?,
+        content: None,
+    });
+    facts.commit(fact).await.map(drop)
+}
+
 pub(super) async fn fact_model(
     facts: &CodexFacts,
     turn: &str,

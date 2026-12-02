@@ -179,6 +179,16 @@ impl ModelRun {
                 );
             }
         }
+        super::facts::fact_compaction(
+            self.execution_steps.as_ref(),
+            factory.profile().logical_turn(),
+            &sent_history(
+                &conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
+        )
+        .await?;
         self.force_compaction = false;
         Ok(true)
     }

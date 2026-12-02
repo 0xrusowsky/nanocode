@@ -1,17 +1,220 @@
-use nanocode_backend_codex::durability::CodexFold;
+use std::sync::Arc;
+
+use nanocode::turnlog::EffectClass;
+use nanocode_backend_codex::durability::{CodexDecision, CodexExtract, CodexFold};
 use nanocode_durability_core::{
-    Decision, Digest, Fact, FoldError, Folded, InputKind, Marker, StoredFact,
+    Decision, Digest, Fact, FoldError, Folded, InputKind, Marker, OwnedFact, StoredFact,
+    commit_fact, fold_facts,
 };
+use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Session, ThinkingRetention};
+use nanocode_gates::{GateConfig, GateFactLog, Policy, Tools, Window};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 const RESPONSE_PREFIX: &str = "resp_carry";
 const FUNCTIONS_NAMESPACE: &str = "functions";
 pub const AUTHORED: [&str; 3] = ["{\"items\"", "{\"splice\"", "{\"prefix\""];
 pub const RENDERED: [&str; 1] = ["{\"logical_turn\""];
+const COMPACTING: &str = "{\"compacting\"";
+const SEEN_TURNS: u64 = 2;
+const DIFF_CONTEXT: usize = 300;
+
+struct External;
+
+impl Tools for External {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
+    }
+}
+
+fn compacting(fact: &StoredFact) -> bool {
+    matches!(fact, Fact::Decision(Decision::Backend(decision)) if decision.get().starts_with(COMPACTING))
+}
+
+fn owned(
+    fact: &StoredFact,
+    digests: &[Digest],
+    blobs: &std::collections::BTreeMap<Digest, Box<RawValue>>,
+) -> Result<Option<OwnedFact<CodexDecision>>, String> {
+    if matches!(fact, Fact::Marker(Marker::Blob { .. }) | Fact::Base(_)) {
+        return Ok(None);
+    }
+    fact.try_map(
+        |value| {
+            crate::claudefacts::json(value, digests, blobs)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    "codex_gates_blob_missing: a fact names a blob the log lacks".to_owned()
+                })
+        },
+        |decision| {
+            serde_json::from_str::<CodexDecision>(decision.get())
+                .map_err(|error| format!("codex_gates_decision_unreadable: {error}"))
+        },
+    )
+    .map(Some)
+}
+
+pub struct Gated {
+    pub compactions: u64,
+    pub gates: u64,
+    pub read: u64,
+}
+
+async fn finish(
+    log: &GateFactLog,
+    folded: Folded<CodexFold>,
+    turn: String,
+) -> Result<Folded<CodexFold>, String> {
+    let last = folded.seq();
+    let result =
+        serde_json::value::to_raw_value(&Value::Null).map_err(|error| error.to_string())?;
+    let fact = Fact::Marker(Marker::Status {
+        turn,
+        status: nanocode_durability_core::TurnStatus::Finished {
+            last,
+            outcome: nanocode_durability_core::Outcome::Completed,
+            result,
+        },
+    });
+    commit_fact(log, folded, fact)
+        .await
+        .map(|(folded, _)| folded)
+        .map_err(|error| format!("codex_gates_close_failed: {error}"))
+}
+
+async fn gated(
+    state: &str,
+    facts: &[(u64, StoredFact)],
+    digests: &[Digest],
+    blobs: &std::collections::BTreeMap<Digest, Box<RawValue>>,
+    tools: Vec<String>,
+) -> Result<Gated, String> {
+    let store = Arc::new(MemoryGates::new());
+    let config = Arc::new(GateConfig {
+        store: Arc::clone(&store) as nanocode_gates::SharedGates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk::default(),
+            seen: Window::Turns(SEEN_TURNS),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(CodexExtract::new(false, tools)),
+        tools: Arc::new(External),
+        workspace: None,
+    });
+    let written = GateFactLog::new(Arc::clone(&config), Session::new(state));
+    let mut folded = fold_facts::<CodexFold>(&written)
+        .await
+        .map_err(|error| format!("codex_gates_unopened: {error}"))?;
+    let mut compactions = 0;
+    let mut moved = std::collections::BTreeMap::new();
+    let mut open: Option<String> = None;
+    let mut replaced = false;
+    for (seq, fact) in facts {
+        compactions += u64::from(compacting(fact));
+        let Some(mut fact) = owned(fact, digests, blobs)? else {
+            continue;
+        };
+        let turn = match &fact {
+            Fact::Input(input) => Some(input.turn.clone()),
+            Fact::ModelOut(out) if !replaced => Some(out.turn.clone()),
+            _ => None,
+        };
+        replaced = matches!(
+            &fact,
+            Fact::Decision(Decision::Backend(CodexDecision::Compacting(_)))
+        );
+        if let Some(turn) = turn
+            && open.as_ref() != Some(&turn)
+        {
+            if let Some(done) = open.replace(turn) {
+                folded = finish(&written, folded, done).await?;
+            }
+        }
+        if let Fact::Intent(nanocode_durability_core::Intent {
+            target: nanocode_durability_core::IntentTarget::ToolUse(block),
+            ..
+        }) = &mut fact
+        {
+            block.model_out = *moved.get(&block.model_out).ok_or_else(|| {
+                format!(
+                    "codex_gates_intent_orphan: fact {seq} names output {} the log lacks",
+                    block.model_out
+                )
+            })?;
+        }
+        let output = matches!(fact, Fact::ModelOut(_));
+        let (next, at) = commit_fact(&written, folded, fact)
+            .await
+            .map_err(|error| format!("codex_gates_append_failed at fact {seq}: {error}"))?;
+        folded = next;
+        if output {
+            moved.insert(*seq, at);
+        }
+    }
+    if let Some(done) = open.take() {
+        folded = finish(&written, folded, done).await?;
+    }
+    let live = folded
+        .request()
+        .map_err(|error| format!("codex_gates_unrendered: {error}"))?;
+    let gates = store.meter().appends;
+    let reopened = GateFactLog::new(config, Session::new(state));
+    let resumed = fold_facts::<CodexFold>(&reopened)
+        .await
+        .map_err(|error| format!("codex_gates_refold_failed: {error}"))?;
+    let rendered = resumed
+        .request()
+        .map_err(|error| format!("codex_gates_resume_unrendered: {error}"))?;
+    if rendered != live {
+        let at = rendered
+            .iter()
+            .zip(&live)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let window = |bytes: &[u8]| {
+            String::from_utf8_lossy(
+                &bytes[at.saturating_sub(DIFF_CONTEXT)..(at + DIFF_CONTEXT).min(bytes.len())],
+            )
+            .into_owned()
+        };
+        return Err(format!(
+            "codex_gates_resume_differs at byte {at} of {} and {}: the session reopened from its gates renders ...{}... where it rendered ...{}... live",
+            rendered.len(),
+            live.len(),
+            window(&rendered),
+            window(&live)
+        ));
+    }
+    let tip = store
+        .tip(&Session::new(state))
+        .await
+        .map_err(|error| format!("codex_gates_tip_unreadable: {error}"))?
+        .ok_or("codex_gates_tip_missing: the gate store holds no head")?;
+    if compactions > 0 && tip.head.root == 0 {
+        return Err(format!(
+            "codex_gates_root_unmoved: {compactions} compactions left the root at the first gate of {gates}"
+        ));
+    }
+    let read = store.reads().gates;
+    if compactions > 0 && read > tip.head.last.saturating_sub(tip.head.root) + 1 {
+        return Err(format!(
+            "codex_gates_resume_reads_history: reopening read {read} gates where the live context holds gates {} through {}",
+            tip.head.root, tip.head.last
+        ));
+    }
+    Ok(Gated {
+        compactions,
+        gates,
+        read,
+    })
+}
 
 pub struct Checked {
     pub calls: u64,
     pub matched: u64,
+    pub gated: Option<Gated>,
 }
 
 fn flattened(tools: &[Value]) -> Vec<Value> {
@@ -57,7 +260,14 @@ fn extracted(
     tools.dedup();
     let extract = nanocode_backend_codex::durability::CodexExtract::new(false, tools);
     let mut outputs = std::collections::BTreeMap::new();
+    let mut replaced = false;
     for (seq, fact) in facts {
+        if matches!(fact, Fact::Marker(Marker::Blob { .. })) {
+            continue;
+        }
+        if std::mem::replace(&mut replaced, compacting(fact)) {
+            continue;
+        }
         match fact {
             Fact::ModelOut(out) => {
                 let response = crate::claudefacts::json(&out.response, digests, blobs).ok_or(
@@ -157,11 +367,20 @@ pub async fn check(
     let mut checked = Checked {
         calls: 0,
         matched: 0,
+        gated: None,
     };
     for at in 0..facts.len() {
         let Fact::ModelOut(out) = &facts[at].1 else {
             continue;
         };
+        if facts[..at]
+            .iter()
+            .rev()
+            .find(|(_, fact)| !matches!(fact, Fact::Marker(Marker::Blob { .. })))
+            .is_some_and(|(_, fact)| compacting(fact))
+        {
+            continue;
+        }
         let response = crate::claudefacts::json(&out.response, &digests, blobs)
             .ok_or("codex_facts_blob_missing: a model output names a blob the log lacks")?;
         let response: Value = serde_json::from_str(response.get())
@@ -215,6 +434,19 @@ pub async fn check(
             ));
         }
         checked.matched += 1;
+    }
+    if exact {
+        let tools = facts
+            .iter()
+            .filter_map(|(_, fact)| match fact {
+                Fact::Intent(intent) => Some(intent.tool.clone()),
+                _ => None,
+            })
+            .chain(std::iter::once(crate::steercarry::TOOL.to_owned()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        checked.gated = Some(gated(state, &facts, &digests, blobs, tools).await?);
     }
     Ok(checked)
 }

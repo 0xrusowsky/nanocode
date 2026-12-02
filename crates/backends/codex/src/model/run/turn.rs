@@ -134,6 +134,16 @@ impl ModelRun {
         session
             .conversation
             .install_pre_turn_compaction(item, session.factory.profile().prefix());
+        super::facts::fact_compaction(
+            self.execution_steps.as_ref(),
+            logical_turn,
+            &sent_history(
+                &session.conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
+        )
+        .await?;
         session.conversation.commit_tail();
         session.context.require_full_reinjection();
         session.preserve_inherited_delta = false;

@@ -44,6 +44,20 @@ pub enum CodexDecision {
         workspace: String,
         item: ResponseItem,
     },
+    Compacting(Box<Compacting>),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Compacting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template: Option<Template>,
+    prefix: Vec<ResponseItem>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    client_authored: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<Context>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render: Option<Rendered>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -65,6 +79,10 @@ pub struct CodexFold {
     open: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     prompted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacting: Option<Box<Compacting>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unrooted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -139,6 +157,11 @@ struct LegacySnapshot {
 }
 
 #[derive(Deserialize)]
+struct Replaced {
+    output: Vec<ResponseItem>,
+}
+
+#[derive(Deserialize)]
 struct Response {
     id: String,
     output: Vec<ResponseItem>,
@@ -168,6 +191,9 @@ impl DurableFold for CodexFold {
     type Decision = CodexDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, CodexDecision>) -> Result<(), FoldError> {
+        if matches!(fact, Fact::Decision(Decision::Backend(_))) && self.pristine() {
+            self.unrooted = true;
+        }
         match fact {
             Fact::Base(base) => self.base(seq, &base),
             Fact::Input(input) => self.input(seq, &input),
@@ -409,6 +435,9 @@ impl CodexFold {
     }
 
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
+        if let Some(compacting) = self.compacting.take() {
+            return self.install(seq, *compacting, out);
+        }
         if out.content.is_some() {
             return Err(rejected(
                 seq,
@@ -550,6 +579,7 @@ impl CodexFold {
     fn decision(&mut self, seq: u64, decision: Decision<&CodexDecision>) -> Result<(), FoldError> {
         match decision {
             Decision::Time { .. } | Decision::Id { .. } | Decision::Host { .. } => Ok(()),
+            Decision::Route { .. } if self.unrooted && self.template.is_none() => Ok(()),
             Decision::Route { model } => {
                 let template = self.template.as_mut().ok_or_else(|| {
                     rejected(seq, "a Codex route switch arrived before its template")
@@ -610,6 +640,7 @@ impl CodexFold {
                 }
                 Ok(())
             }
+            CodexDecision::LogicalTurn(_) if self.unrooted && self.render.is_none() => Ok(()),
             CodexDecision::LogicalTurn(turn) => {
                 let rendered = self.render.as_mut().ok_or_else(|| {
                     rejected(
@@ -627,7 +658,74 @@ impl CodexFold {
                 });
                 Ok(())
             }
+            CodexDecision::Compacting(compacting) => {
+                if self.compacting.is_some() {
+                    return Err(rejected(seq, "a Codex compaction opened twice"));
+                }
+                self.compacting = Some(compacting.clone());
+                Ok(())
+            }
         }
+    }
+
+    fn pristine(&self) -> bool {
+        !self.unrooted
+            && !self.prompted
+            && self.template.is_none()
+            && self.render.is_none()
+            && self.history.is_empty()
+            && self.prefix.is_empty()
+            && self.open.is_none()
+            && matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn compaction(&self, logical_turn: u64, owner: &str) -> Compacting {
+        Compacting {
+            template: self.template.clone(),
+            prefix: self.prefix.clone(),
+            client_authored: self.client_authored.clone(),
+            context: self.context.clone(),
+            render: self.render.as_ref().map(|rendered| Rendered {
+                template: rendered.template.clone(),
+                logical_turn: if crate::sim::mutated(crate::sim::Mutation::CompactionTurnUncounted)
+                {
+                    rendered.logical_turn
+                } else {
+                    logical_turn
+                },
+                sent: None,
+                owner: Some(owner.to_owned()),
+            }),
+        }
+    }
+
+    fn install(
+        &mut self,
+        seq: u64,
+        compacting: Compacting,
+        out: &ModelOut<&RawValue>,
+    ) -> Result<(), FoldError> {
+        if matches!(self.phase, Phase::Tools { .. }) {
+            return Err(rejected(seq, "a Codex compaction arrived inside a round"));
+        }
+        let response: Replaced = decode(seq, "compacted history", out.response)?;
+        let Compacting {
+            template,
+            prefix,
+            client_authored,
+            context,
+            render,
+        } = compacting;
+        self.template = template;
+        self.prefix = prefix;
+        self.client_authored = client_authored;
+        self.context = context;
+        self.render = render;
+        self.history = response.output;
+        self.previous_response_id = None;
+        self.queued.clear();
+        self.unrooted = false;
+        Ok(())
     }
 
     fn discontinue(&mut self) {
@@ -645,6 +743,9 @@ impl CodexFold {
     ) -> Result<(), FoldError> {
         let from = usize::try_from(from).expect("u32 fits usize");
         let to = usize::try_from(to).expect("u32 fits usize");
+        if self.unrooted && to > self.history.len() {
+            return Ok(());
+        }
         if from > to || to > self.history.len() {
             return Err(rejected(seq, "a Codex splice falls outside the history"));
         }

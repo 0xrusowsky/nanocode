@@ -1,11 +1,16 @@
-use nanocode_gatelog::Block;
-use nanocode_gates::{Extract, Extracted, Intended};
+use nanocode_gatelog::{Block, Status};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
+use nanocode_tool_host::{
+    ToolOutput,
+    contract::{ToolOutputBody, ToolOutputWire},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::client::responses::ResponseItem;
 
 const TOOL_SEARCH: &str = "tool_search";
+const COMPACTING: &str = "compacting";
 
 pub struct CodexExtract {
     stored: bool,
@@ -72,6 +77,21 @@ fn called(item: &ResponseItem) -> Option<(&str, String)> {
     }
 }
 
+fn wire(output: ToolOutputBody, success: bool) -> Result<Box<RawValue>, String> {
+    serde_json::value::to_raw_value(&ToolOutputWire {
+        output,
+        success,
+        structured_result: None,
+        metadata: None,
+        process_trace: None,
+    })
+    .map_err(|error| error.to_string())
+}
+
+const fn status(success: bool) -> Status {
+    if success { Status::Ok } else { Status::Error }
+}
+
 fn raw(bytes: &[u8]) -> Result<&RawValue, String> {
     std::str::from_utf8(bytes)
         .map_err(|error| error.to_string())
@@ -135,5 +155,67 @@ impl Extract for CodexExtract {
             tool: self.tools.get(usize::try_from(*tool).ok()?)?.clone(),
             block: u32::try_from(provider).ok()?,
         })
+    }
+
+    fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
+        let read: ToolOutputWire =
+            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
+        Ok((status(read.success), output.get().as_bytes().to_vec()))
+    }
+
+    fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
+        let read: ToolOutputWire = serde_json::from_str(output.get()).ok()?;
+        let ToolOutputBody::Text(text) = read.output else {
+            return None;
+        };
+        let held = status(read.success);
+        let again = self.contained(held, text.as_bytes()).ok()?;
+        (again.get() == output.get()).then(|| (held, text.into_bytes()))
+    }
+
+    fn contained(&self, status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
+        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        wire(
+            ToolOutputBody::Text(text.to_owned()),
+            status != Status::Error,
+        )
+    }
+
+    fn recovered(&self, output: &ToolOutput) -> Option<Box<RawValue>> {
+        serde_json::value::to_raw_value(&ToolOutputWire {
+            output: output.output.clone(),
+            success: output.success,
+            structured_result: None,
+            metadata: output.metadata.clone(),
+            process_trace: None,
+        })
+        .ok()
+    }
+
+    fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
+        wire(ToolOutputBody::Text(text.to_owned()), false)
+    }
+
+    fn decided(&self, decision: &RawValue) -> Decided {
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(decision.get()) {
+            Ok(tagged)
+                if tagged.len() == 1
+                    && tagged.contains_key(COMPACTING)
+                    && !crate::sim::mutated(crate::sim::Mutation::CompactionUnclassified) =>
+            {
+                Decided::Compaction
+            }
+            _ => Decided::Template,
+        }
+    }
+
+    fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&(decision, response)).map_err(|error| error.to_string())
+    }
+
+    fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
+        let (decision, response): (Box<RawValue>, Box<RawValue>) =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        Ok(Summarized { decision, response })
     }
 }

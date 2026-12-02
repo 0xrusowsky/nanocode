@@ -30,7 +30,8 @@ use crate::{
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee12";
-const TOOL: &str = "hold";
+pub(crate) const TOOL: &str = "hold";
+const COMPACTION_TRIGGER: &str = "\"type\":\"compaction_trigger\"";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const STEER_ID: &str = "steer-carried";
@@ -62,10 +63,12 @@ pub enum CarryMutation {
     CodexToolSteerWaits,
     CodexFactsResumeExecutes,
     CodexFactsTurnUnseeded,
+    CodexCompactionUnclassified,
+    CodexCompactionTurnUncounted,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -80,6 +83,8 @@ impl CarryMutation {
         Self::CodexToolSteerWaits,
         Self::CodexFactsResumeExecutes,
         Self::CodexFactsTurnUnseeded,
+        Self::CodexCompactionUnclassified,
+        Self::CodexCompactionTurnUncounted,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -104,6 +109,8 @@ impl CarryMutation {
             Self::CodexToolSteerWaits => "codex_tool_steer_waits",
             Self::CodexFactsResumeExecutes => "codex_facts_resume_executes",
             Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
+            Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
+            Self::CodexCompactionTurnUncounted => "codex_compaction_turn_uncounted",
         }
     }
 
@@ -124,7 +131,9 @@ impl CarryMutation {
             | Self::CodexSamplingSteerPreemptsCell
             | Self::CodexToolSteerWaits
             | Self::CodexFactsResumeExecutes
-            | Self::CodexFactsTurnUnseeded => nanocode_durability::sim::Mutation::None,
+            | Self::CodexFactsTurnUnseeded
+            | Self::CodexCompactionUnclassified
+            | Self::CodexCompactionTurnUncounted => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -147,6 +156,12 @@ impl CarryMutation {
             }
             Self::CodexFactsTurnUnseeded => {
                 nanocode_backend_codex::sim::Mutation::FactsTurnUnseeded
+            }
+            Self::CodexCompactionUnclassified => {
+                nanocode_backend_codex::sim::Mutation::CompactionUnclassified
+            }
+            Self::CodexCompactionTurnUncounted => {
+                nanocode_backend_codex::sim::Mutation::CompactionTurnUncounted
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -179,6 +194,9 @@ pub struct CarryStats {
     pub crashes: u64,
     pub model_calls: u64,
     pub fact_requests: u64,
+    pub compactions: u64,
+    pub gates: u64,
+    pub gates_read: u64,
 }
 
 impl CarryStats {
@@ -189,6 +207,9 @@ impl CarryStats {
         self.crashes += other.crashes;
         self.model_calls += other.model_calls;
         self.fact_requests += other.fact_requests;
+        self.compactions += other.compactions;
+        self.gates += other.gates;
+        self.gates_read += other.gates_read;
     }
 }
 
@@ -354,7 +375,14 @@ impl nanocode::http::Layer for CodexWire {
             drop(request);
             let number = self.0.calls.load(Ordering::Acquire);
             let id = format!("resp_carry{number}");
-            let item = if tool {
+            let compacting = String::from_utf8_lossy(&body).contains(COMPACTION_TRIGGER);
+            let item = if compacting {
+                json!({
+                    "type": "compaction",
+                    "id": format!("cmp_carry{number}"),
+                    "encrypted_content": format!("COMPACTED{number}"),
+                })
+            } else if tool {
                 json!({
                     "type": "function_call",
                     "id": format!("fc_carry{number}"),
@@ -559,7 +587,9 @@ async fn carry_turn(
         | CarryMutation::CodexSamplingSteerPreemptsCell
         | CarryMutation::CodexToolSteerWaits
         | CarryMutation::CodexFactsResumeExecutes
-        | CarryMutation::CodexFactsTurnUnseeded => {
+        | CarryMutation::CodexFactsTurnUnseeded
+        | CarryMutation::CodexCompactionUnclassified
+        | CarryMutation::CodexCompactionTurnUncounted => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -603,6 +633,7 @@ async fn read(store: &SessionStore) -> Result<Option<bool>, String> {
 enum Stage {
     Fresh,
     BetweenTurns,
+    Compacted,
     Carrying,
     Again,
     Done,
@@ -828,6 +859,9 @@ struct Run {
     epochs: u64,
     crashes: u64,
     fact_requests: u64,
+    compactions: u64,
+    gates: u64,
+    gates_read: u64,
 }
 
 struct Seen {
@@ -859,6 +893,17 @@ async fn epoch_work(
         }
         seen.first_read.set(Some(read(&store).await?));
         seen.stage.set(Stage::BetweenTurns);
+        if case.crash == Crash::BetweenTurns && case.store != Store::FactsLog {
+            return Ok(());
+        }
+    }
+    if case.store == Store::FactsLog && *seen.stage.get() == Stage::BetweenTurns {
+        wire.plan(&[]);
+        agent
+            .compact()
+            .await
+            .map_err(|error| format!("compact: {error}"))?;
+        seen.stage.set(Stage::Compacted);
         if case.crash == Crash::BetweenTurns {
             return Ok(());
         }
@@ -872,7 +917,8 @@ async fn epoch_work(
         return Ok(());
     }
     if *seen.stage.get() != Stage::Again {
-        let hang = case.crash == Crash::WhileCarrying && *seen.stage.get() == Stage::BetweenTurns;
+        let hang = case.crash == Crash::WhileCarrying
+            && matches!(*seen.stage.get(), Stage::BetweenTurns | Stage::Compacted);
         seen.stage.set(Stage::Carrying);
         carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, receipts).await?;
         seen.stage.set(Stage::Again);
@@ -983,7 +1029,14 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             .await
         });
         match checked {
-            (Ended::Finished, Some(Ok(checked))) => run.fact_requests += checked.matched,
+            (Ended::Finished, Some(Ok(checked))) => {
+                run.fact_requests += checked.matched;
+                if let Some(gated) = checked.gated {
+                    run.compactions += gated.compactions;
+                    run.gates += gated.gates;
+                    run.gates_read += gated.read;
+                }
+            }
             (Ended::Finished, Some(Err(error))) => {
                 run.wrong.push(error);
                 return (run, calls);
@@ -1026,13 +1079,24 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         let turns = wire.bodies.read(|bodies| {
             bodies
                 .iter()
-                .filter_map(|(body, _)| logical_turn(body))
+                .filter_map(|(body, _)| {
+                    logical_turn(body).map(|turn| (turn, body.contains(COMPACTION_TRIGGER)))
+                })
                 .collect::<Vec<_>>()
         });
-        if let Some(pair) = turns.windows(2).find(|pair| pair[1] < pair[0]) {
+        if let Some(pair) = turns.windows(2).find(|pair| pair[1].0 < pair[0].0) {
             run.wrong.push(format!(
                 "a facts-only session sent logical turn {} after turn {}",
-                pair[1], pair[0]
+                pair[1].0, pair[0].0
+            ));
+        }
+        if let Some(pair) = turns
+            .windows(2)
+            .find(|pair| pair[0].1 && !pair[1].1 && pair[1].0 <= pair[0].0)
+        {
+            run.wrong.push(format!(
+                "a facts-only session sent turn {} after a compaction in turn {}",
+                pair[1].0, pair[0].0
             ));
         }
         return (run, calls);
@@ -1181,6 +1245,9 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         stats.crashes += run.crashes;
         stats.model_calls += calls;
         stats.fact_requests += run.fact_requests;
+        stats.compactions += run.compactions;
+        stats.gates += run.gates;
+        stats.gates_read += run.gates_read;
         let name = format!(
             "{:?} {:?} {:?} {:?}",
             case.backend, case.first, case.crash, case.store
