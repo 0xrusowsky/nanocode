@@ -111,6 +111,12 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_reopened_started",
     "subagents_live_redelivered",
     "subagents_live_crash_after_reply",
+    "subagents_message_to_root",
+    "subagents_message_to_sibling",
+    "subagents_message_to_nested",
+    "subagents_message_to_parent",
+    "subagents_message_folded",
+    "subagents_crash_child_absent",
 ];
 
 const SCOPE: &str = "write-set-subagents";
@@ -118,11 +124,13 @@ const ROOT: &str = "0190f5a2-7c1e-7000-8000-00000005ab7e";
 const ROOT_TURN: &str = "root-turn";
 const CHILDREN: (u64, u64) = (1, 3);
 const SENDS: (u64, u64) = (0, 3);
+const TELLS: (u64, u64) = (0, 2);
 const SYNC_PPM: u64 = 500_000;
 const NESTED_PPM: u64 = 500_000;
 const LATE_PPM: u64 = 500_000;
 const CHILD_CRASH_PPM: u64 = 750_000;
 const START_CRASH_PPM: u64 = 750_000;
+const ABSENT_PPM: u64 = 500_000;
 const REPLY_CRASH_PPM: u64 = 500_000;
 const SEEN_TURNS: u64 = 8;
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
@@ -147,11 +155,26 @@ struct Send {
     sync: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Peer {
+    Root,
+    Agent(usize),
+}
+
+#[derive(Clone)]
+struct Tell {
+    call: String,
+    from: usize,
+    to: Peer,
+    sync: bool,
+}
+
 #[derive(Clone)]
 struct Plan {
     agents: Vec<Agent>,
     roots: Vec<usize>,
     sends: Vec<Send>,
+    tells: Vec<Tell>,
 }
 
 fn plan(rng: &mut Rng) -> Plan {
@@ -192,10 +215,33 @@ fn plan(rng: &mut Rng) -> Plan {
             sync: rng.chance(SYNC_PPM),
         })
         .collect();
+    let mut tells = Vec::new();
+    for from in 0..agents.len() {
+        let mut peers = vec![Peer::Root];
+        peers.extend(agents[from].spawns.iter().map(|&at| Peer::Agent(at)));
+        peers.extend(
+            agents
+                .iter()
+                .position(|agent| agent.state == agents[from].parent)
+                .map(Peer::Agent),
+        );
+        if let Some(rank) = roots.iter().position(|&at| at == from) {
+            peers.extend(roots[..rank].iter().map(|&at| Peer::Agent(at)));
+        }
+        for _ in 0..rng.range(TELLS.0, TELLS.1) {
+            tells.push(Tell {
+                call: format!("tell-{}", tells.len()),
+                from,
+                to: peers[rng.pick(peers.len())],
+                sync: rng.chance(SYNC_PPM),
+            });
+        }
+    }
     Plan {
         agents,
         roots,
         sends,
+        tells,
     }
 }
 
@@ -265,12 +311,20 @@ struct CrashGates {
     appends: AtomicU64,
     children: nanocode_sync::Atom<Vec<u64>>,
     starts: nanocode_sync::Atom<Vec<(u64, u64)>>,
+    ops: nanocode_sync::Atom<Vec<(u64, u64)>>,
+    claims: nanocode_sync::Atom<Vec<(u64, u64)>>,
     root_last: AtomicU64,
     dead: std::sync::atomic::AtomicBool,
 }
 
 impl GateStore for CrashGates {
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        let next = self.appends.load(Ordering::Acquire);
+        self.claims.update(|claims| {
+            if claims.iter().all(|(key, _)| *key != session.key()) {
+                claims.push((session.key(), next));
+            }
+        });
         self.inner.claim(session)
     }
 
@@ -289,6 +343,7 @@ impl GateStore for CrashGates {
             if self.dead.load(Ordering::Acquire) {
                 return std::future::pending().await;
             }
+            self.ops.update(|ops| ops.push((session.key(), op)));
             if session.key() == Session::new(ROOT).key() {
                 self.root_last.fetch_max(op, Ordering::AcqRel);
             } else {
@@ -366,7 +421,7 @@ fn gate_facts(store: Arc<CrashGates>) -> GateFacts {
 
 enum Later {
     Start(usize),
-    Message(usize, String),
+    Message(Peer, String),
 }
 
 #[derive(Default)]
@@ -377,6 +432,7 @@ struct World {
     last: Vec<Later>,
     covered: BTreeSet<&'static str>,
     headed: Vec<String>,
+    turns: BTreeMap<String, String>,
 }
 
 struct Ctx<'a> {
@@ -538,46 +594,76 @@ impl Ctx<'_> {
     fn run_start<'a>(&'a self, at: usize, done: &'a Done) -> Local<'a> {
         Box::pin(async move {
             let agent = &self.plan.agents[at];
+            self.world
+                .borrow_mut()
+                .turns
+                .insert(agent.state.clone(), agent.call.clone());
             self.spawns(&agent.state, &agent.call, &agent.spawns, done)
                 .await?;
-            self.reply(&agent.state, &agent.call, done).await
+            let tells: Vec<(&str, Peer, bool)> = self
+                .plan
+                .tells
+                .iter()
+                .filter(|tell| tell.from == at)
+                .map(|tell| (tell.call.as_str(), tell.to, tell.sync))
+                .collect();
+            self.posts(&agent.state, &agent.call, &tells, done).await?;
+            self.reply(&agent.state, &agent.call, done).await?;
+            self.world.borrow_mut().turns.remove(&agent.state);
+            Ok(())
         })
     }
 
-    async fn deliver(&self, send: &Send, from: &str) -> Result<(), String> {
-        let to = &self.plan.agents[send.to].state;
+    fn state(&self, peer: Peer) -> &str {
+        match peer {
+            Peer::Root => ROOT,
+            Peer::Agent(at) => &self.plan.agents[at].state,
+        }
+    }
+
+    async fn deliver(&self, to: Peer, call: &str, sync: bool, from: &str) -> Result<(), String> {
+        let state = self.state(to).to_owned();
         *self
             .world
             .borrow_mut()
             .deliveries
-            .entry((to.clone(), send.call.clone()))
+            .entry((state.clone(), call.to_owned()))
             .or_default() += 1;
-        let prompt = raw(&json!(format!("message {}", send.call)))?;
-        let input = facts::delivered(&[(from.to_owned(), send.call.clone())], &send.call, prompt)
-            .map_err(|error| error.to_string())?;
-        self.append(to, stored(input)).await?;
+        let running = self.world.borrow().turns.get(&state).cloned();
+        let prompt = raw(&json!(format!("message {call}")))?;
+        let input = facts::delivered(
+            &[(from.to_owned(), call.to_owned())],
+            running.as_deref().unwrap_or(call),
+            prompt,
+        )
+        .map_err(|error| error.to_string())?;
+        self.append(&state, stored(input)).await?;
+        if running.is_some() {
+            self.cover("subagents_message_folded");
+            return Ok(());
+        }
         let mut world = self.world.borrow_mut();
         if world
             .later
             .iter()
             .chain(&world.last)
-            .any(|later| matches!(later, Later::Start(at) if *at == send.to))
+            .any(|later| matches!(later, Later::Start(at) if Peer::Agent(*at) == to))
         {
             return Ok(());
         }
         let queued = world
             .later
             .iter()
-            .position(|later| matches!(later, Later::Message(at, _) if *at == send.to));
-        if send.sync {
+            .position(|later| matches!(later, Later::Message(peer, _) if *peer == to));
+        if sync {
             if let Some(queued) = queued {
                 world.later.remove(queued);
             }
             drop(world);
-            self.reply(to, &send.call, &Done::default()).await
+            self.reply(&state, call, &Done::default()).await
         } else {
             if queued.is_none() {
-                world.later.push(Later::Message(send.to, send.call.clone()));
+                world.later.push(Later::Message(to, call.to_owned()));
             }
             Ok(())
         }
@@ -593,8 +679,7 @@ impl Ctx<'_> {
                 match later {
                     Later::Start(at) => self.run_start(at, &Done::default()).await?,
                     Later::Message(to, turn) => {
-                        self.reply(&self.plan.agents[to].state, &turn, &Done::default())
-                            .await?;
+                        self.reply(self.state(to), &turn, &Done::default()).await?;
                     }
                 }
             }
@@ -703,39 +788,112 @@ impl Ctx<'_> {
         self.drain().await
     }
 
-    async fn sends(&self, done: &Done) -> Result<(), String> {
-        let calls: Vec<(String, &str, serde_json::Value)> = self
-            .plan
-            .sends
+    async fn posts(
+        &self,
+        from: &str,
+        turn: &str,
+        posts: &[(&str, Peer, bool)],
+        done: &Done,
+    ) -> Result<(), String> {
+        let calls: Vec<(String, &str, serde_json::Value)> = posts
             .iter()
-            .map(|send| {
-                (
-                    send.call.clone(),
-                    SEND,
-                    json!({"agent_id": self.plan.agents[send.to].id, "message": format!("message {}", send.call)}),
-                )
+            .map(|&(call, to, _)| {
+                let message = format!("message {call}");
+                let input = match to {
+                    Peer::Root => json!({"message": message}),
+                    Peer::Agent(at) => {
+                        json!({"agent_id": self.plan.agents[at].id, "message": message})
+                    }
+                };
+                (call.to_owned(), SEND, input)
             })
             .collect();
-        self.uses(ROOT, ROOT_TURN, &calls, done).await?;
-        for send in &self.plan.sends {
-            if done.results.contains(&send.call) {
+        self.uses(from, turn, &calls, done).await?;
+        for &(call, to, sync) in posts {
+            if done.results.contains(call) {
                 continue;
             }
-            match self.recovered(ROOT, SEND, &send.call) {
+            match self.recovered(from, SEND, call) {
                 Some(Recovered::Delivered) => self.cover("subagents_send_delivered"),
                 Some(Recovered::NotDispatched) => {
                     self.cover("subagents_send_redelivered");
-                    self.deliver(send, ROOT).await?;
+                    self.deliver(to, call, sync, from).await?;
                 }
                 Some(Recovered::Started(_)) => {
-                    return Err(format!("a send {} recovered as a spawn", send.call));
+                    return Err(format!("a send {call} recovered as a spawn"));
                 }
-                None => self.deliver(send, ROOT).await?,
+                None => self.deliver(to, call, sync, from).await?,
             }
-            self.result(ROOT, &send.call, json!({"state": "sent"}))
-                .await?;
+            self.result(from, call, json!({"state": "sent"})).await?;
         }
         self.drain().await
+    }
+
+    async fn sends(&self, done: &Done) -> Result<(), String> {
+        let sends: Vec<(&str, Peer, bool)> = self
+            .plan
+            .sends
+            .iter()
+            .map(|send| (send.call.as_str(), Peer::Agent(send.to), send.sync))
+            .collect();
+        self.posts(ROOT, ROOT_TURN, &sends, done).await
+    }
+
+    fn inbound(&self, to: Peer) -> Vec<(&str, &str, bool)> {
+        self.plan
+            .sends
+            .iter()
+            .filter(|send| Peer::Agent(send.to) == to)
+            .map(|send| (ROOT, send.call.as_str(), send.sync))
+            .chain(
+                self.plan
+                    .tells
+                    .iter()
+                    .filter(|tell| tell.to == to)
+                    .map(|tell| {
+                        (
+                            self.plan.agents[tell.from].state.as_str(),
+                            tell.call.as_str(),
+                            tell.sync,
+                        )
+                    }),
+            )
+            .collect()
+    }
+
+    async fn redeliver(&self, tree: &Tree, to: Peer) -> Result<(), String> {
+        for (from, call, sync) in self.inbound(to) {
+            if tree
+                .undelivered()
+                .any(|sent| sent.parent == from && sent.call == call)
+            {
+                self.cover("subagents_send_redelivered");
+                self.deliver(to, call, sync, from).await?;
+            }
+        }
+        self.drain().await
+    }
+
+    async fn resumable(&self) -> Result<(), String> {
+        if self.tree.is_none() {
+            return Ok(());
+        }
+        let turns = self
+            .plan
+            .agents
+            .iter()
+            .map(|agent| (agent.state.as_str(), agent.call.as_str()))
+            .chain([(ROOT, ROOT_TURN)]);
+        for (state, turn) in turns {
+            let done = self.done(state).await?;
+            if done.inputs.contains(turn) && !done.finished.contains(turn) {
+                self.world
+                    .borrow_mut()
+                    .turns
+                    .insert(state.to_owned(), turn.to_owned());
+            }
+        }
+        Ok(())
     }
 
     async fn root(&self) -> Result<(), String> {
@@ -751,10 +909,22 @@ impl Ctx<'_> {
         if !done.inputs.contains(ROOT_TURN) {
             self.append(ROOT, stored(prompt)).await?;
         }
+        if !done.finished.contains(ROOT_TURN) {
+            self.world
+                .borrow_mut()
+                .turns
+                .insert(ROOT.to_owned(), ROOT_TURN.to_owned());
+        }
         self.spawns(ROOT, ROOT_TURN, &self.plan.roots, &done)
             .await?;
         self.sends(&done).await?;
         self.reply(ROOT, ROOT_TURN, &done).await?;
+        self.world.borrow_mut().turns.remove(ROOT);
+        if done.finished.contains(ROOT_TURN)
+            && let Some(turn) = done.open.last()
+        {
+            self.reply(ROOT, turn, &Done::default()).await?;
+        }
         let last = std::mem::take(&mut self.world.borrow_mut().last);
         self.world.borrow_mut().later.extend(last);
         self.drain().await
@@ -782,18 +952,9 @@ impl Ctx<'_> {
             } else if let Some(turn) = done.open.last() {
                 self.reply(&agent.state, turn, &Done::default()).await?;
             }
-            for send in self.plan.sends.iter().filter(|send| send.to == at) {
-                if tree
-                    .undelivered()
-                    .any(|sent| sent.parent == ROOT && sent.call == send.call)
-                {
-                    self.cover("subagents_send_redelivered");
-                    self.deliver(send, ROOT).await?;
-                    self.drain().await?;
-                }
-            }
+            self.redeliver(tree, Peer::Agent(at)).await?;
         }
-        Ok(())
+        self.redeliver(tree, Peer::Root).await
     }
 }
 
@@ -895,11 +1056,54 @@ async fn durable(memory: &MemoryGates, state: &str) -> Result<Durable, String> {
 }
 
 async fn everything(memory: &MemoryGates, plan: &Plan) -> Result<Vec<Durable>, String> {
-    let mut all = Vec::with_capacity(plan.agents.len());
+    let mut all = Vec::with_capacity(plan.agents.len() + 1);
     for agent in &plan.agents {
         all.push(durable(memory, &agent.state).await?);
     }
+    all.push(durable(memory, ROOT).await?);
     Ok(all)
+}
+
+async fn absent(
+    memory: &MemoryGates,
+    plan: &Plan,
+    ops: &[(u64, u64)],
+    claims: &[(u64, u64)],
+) -> Result<Vec<u64>, String> {
+    let mut absent = Vec::new();
+    for agent in &plan.agents {
+        let parent = Session::new(agent.parent.as_str());
+        let child = Session::new(agent.state.as_str()).key();
+        let Some(&(_, claimed)) = claims.iter().find(|(key, _)| *key == child) else {
+            continue;
+        };
+        let mut gated = Gated::default();
+        memory
+            .live(&parent, &mut gated)
+            .await
+            .map_err(|error| format!("read {}: {error}", agent.parent))?;
+        let mut spawned = None;
+        for (at, record) in gated.gates.iter().enumerate() {
+            let decoded = nanocode_gatelog::decode(parent.key(), record)
+                .map_err(|error| format!("decode a gate of {}: {error:?}", agent.parent))?;
+            if decoded.entries.iter().any(|entry| {
+                matches!(entry, Entry::Output { blocks, .. } if blocks.iter().any(|block| matches!(block, Block::ToolUse { id, .. } if *id == agent.call)))
+            }) {
+                spawned = Some(at);
+                break;
+            }
+        }
+        let op = spawned.and_then(|at| {
+            ops.iter()
+                .filter(|(key, _)| *key == parent.key())
+                .nth(at)
+                .map(|(_, op)| *op)
+        });
+        if op.is_some_and(|op| op < claimed) {
+            absent.push(claimed - 1);
+        }
+    }
+    Ok(absent)
 }
 
 fn store(memory: &Arc<MemoryGates>, crash: Crash) -> Arc<CrashGates> {
@@ -909,12 +1113,15 @@ fn store(memory: &Arc<MemoryGates>, crash: Crash) -> Arc<CrashGates> {
         appends: AtomicU64::new(0),
         children: nanocode_sync::Atom::default(),
         starts: nanocode_sync::Atom::default(),
+        ops: nanocode_sync::Atom::default(),
+        claims: nanocode_sync::Atom::default(),
         root_last: AtomicU64::new(0),
         dead: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
 async fn life(ctx: &Ctx<'_>) -> Result<(), String> {
+    ctx.resumable().await?;
     ctx.children().await?;
     ctx.root().await
 }
@@ -969,6 +1176,53 @@ async fn reopened<'a>(
     Ok((tree, covered, world))
 }
 
+fn ends(run: &mut Run, name: &str, after: &Durable, messages: u64) {
+    run.checked(Invariant::D1);
+    if after.prompts != 1 || after.open > 0 || (after.messages.len() as u64) < messages {
+        run.fail(
+            Invariant::D1,
+            format!(
+                "subagents: {name} ends with {} durable prompts, {} of {messages} messages and {} inputs no turn answered",
+                after.prompts,
+                after.messages.len(),
+                after.open
+            ),
+        );
+    }
+    run.checked(Invariant::D2);
+    let distinct: BTreeSet<&Vec<u8>> = after.messages.iter().collect();
+    if distinct.len() != after.messages.len() {
+        run.fail(
+            Invariant::D2,
+            format!(
+                "subagents: {name} holds {} messages, {} distinct",
+                after.messages.len(),
+                distinct.len()
+            ),
+        );
+    }
+    run.checked(Invariant::D3);
+    if after.empty > 0 {
+        run.fail(
+            Invariant::D3,
+            format!(
+                "subagents: {name} ran {} turns with no new input",
+                after.empty
+            ),
+        );
+    }
+}
+
+fn inbound(plan: &Plan, to: Peer) -> u64 {
+    let sends = plan
+        .sends
+        .iter()
+        .filter(|send| Peer::Agent(send.to) == to)
+        .count();
+    let tells = plan.tells.iter().filter(|tell| tell.to == to).count();
+    (sends + tells) as u64
+}
+
 fn judge(
     run: &mut Run,
     plan: &Plan,
@@ -978,7 +1232,6 @@ fn judge(
     world: &World,
 ) {
     for (at, agent) in plan.agents.iter().enumerate() {
-        let messages = plan.sends.iter().filter(|send| send.to == at).count() as u64;
         run.checked(Invariant::D1);
         let rebuilt = tree
             .children
@@ -997,35 +1250,12 @@ fn judge(
                 ),
             );
         }
-        run.checked(Invariant::D1);
-        if after[at].prompts != 1
-            || after[at].open > 0
-            || (after[at].messages.len() as u64) < messages
-        {
-            run.fail(
-                Invariant::D1,
-                format!(
-                    "subagents: child {} ends with {} durable prompts, {} of {messages} messages and {} inputs no turn answered",
-                    agent.call,
-                    after[at].prompts,
-                    after[at].messages.len(),
-                    after[at].open
-                ),
-            );
-        }
-        run.checked(Invariant::D2);
-        let distinct: BTreeSet<&Vec<u8>> = after[at].messages.iter().collect();
-        if distinct.len() != after[at].messages.len() {
-            run.fail(
-                Invariant::D2,
-                format!(
-                    "subagents: child {} holds {} messages, {} distinct",
-                    agent.call,
-                    after[at].messages.len(),
-                    distinct.len()
-                ),
-            );
-        }
+        ends(
+            run,
+            &format!("child {}", agent.call),
+            &after[at],
+            inbound(plan, Peer::Agent(at)),
+        );
         run.checked(Invariant::D3);
         if before[at].prompts > 0 && world.starts.contains_key(&agent.state) {
             run.fail(
@@ -1036,17 +1266,13 @@ fn judge(
                 ),
             );
         }
-        run.checked(Invariant::D3);
-        if after[at].empty > 0 {
-            run.fail(
-                Invariant::D3,
-                format!(
-                    "subagents: child {} ran {} turns with no new input",
-                    agent.call, after[at].empty
-                ),
-            );
-        }
     }
+    ends(
+        run,
+        "the root",
+        &after[plan.agents.len()],
+        inbound(plan, Peer::Root),
+    );
     run.checked(Invariant::D6);
     if !world.headed.is_empty() {
         run.fail(
@@ -1058,9 +1284,11 @@ fn judge(
         );
     }
     for ((to, call), _) in &world.deliveries {
-        let Some(at) = plan.agents.iter().position(|agent| agent.state == *to) else {
-            continue;
-        };
+        let at = plan
+            .agents
+            .iter()
+            .position(|agent| agent.state == *to)
+            .unwrap_or(plan.agents.len());
         run.checked(Invariant::D3);
         let tag = format!("message {call}");
         if before[at]
@@ -1106,7 +1334,20 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         .map(|(_, op)| *op)
         .filter(|op| *op < root_last)
         .collect();
-    let (at, after) = if !children.is_empty() && run.rng.chance(CHILD_CRASH_PPM) {
+    let absent = finished(
+        "reading the crash-free logs",
+        crate::host::entered(seed, &clock, || {
+            epoch(
+                seed,
+                &clock,
+                absent(&reference, &plan, &counted.ops.get(), &counted.claims.get()),
+            )
+        }),
+    )?;
+    let (at, after) = if !absent.is_empty() && run.rng.chance(ABSENT_PPM) {
+        run.cover("subagents_crash_child_absent");
+        (absent[run.rng.pick(absent.len())], true)
+    } else if !children.is_empty() && run.rng.chance(CHILD_CRASH_PPM) {
         run.cover("subagents_crash_after_child_gate");
         if !starts.is_empty() && run.rng.chance(START_CRASH_PPM) {
             (starts[run.rng.pick(starts.len())], true)
@@ -1177,7 +1418,20 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         run.cover("subagents_nested");
     }
     judge(run, &plan, &before, &after_all, &tree, &world);
+    for tell in &plan.tells {
+        run.cover(match tell.to {
+            Peer::Root => "subagents_message_to_root",
+            Peer::Agent(at) if plan.agents[at].parent == plan.agents[tell.from].state => {
+                "subagents_message_to_nested"
+            }
+            Peer::Agent(at) if plan.agents[tell.from].parent == plan.agents[at].state => {
+                "subagents_message_to_parent"
+            }
+            Peer::Agent(_) => "subagents_message_to_sibling",
+        });
+    }
     let mut live_plan = plan.clone();
+    live_plan.tells.clear();
     live_plan.agents.truncate(plan.roots.len());
     for agent in &mut live_plan.agents {
         agent.spawns.clear();
