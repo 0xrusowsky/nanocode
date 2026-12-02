@@ -46,8 +46,8 @@ pub use runtime::{
     parse_completion_prompt, resumable_sessions,
 };
 pub use tools::{
-    AgentStartReport, AgentTask, AgentToolResult, install_tools, start_agent, start_agent_called,
-    start_agent_with, start_agents, start_agents_observed, start_fork_agent,
+    AgentStartReport, AgentTask, AgentToolResult, install_tools, reopen_facts, start_agent,
+    start_agent_called, start_agent_with, start_agents, start_agents_observed, start_fork_agent,
 };
 
 pub const DEFAULT_MAX_SUBAGENTS: usize = usize::MAX;

@@ -60,6 +60,7 @@ pub struct Child {
     pub started: bool,
     pub turns: u64,
     pub finished: u64,
+    pub open: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -240,6 +241,8 @@ struct Session {
     child: Option<ChildOf>,
     turns: BTreeSet<String>,
     finished: u64,
+    inputs: Vec<(String, Vec<u8>)>,
+    closed: BTreeSet<String>,
 }
 
 fn read(
@@ -260,6 +263,8 @@ fn read(
         child: None,
         turns: BTreeSet::new(),
         finished: 0,
+        inputs: Vec::new(),
+        closed: BTreeSet::new(),
     };
     for (_, fact) in &replay.facts {
         read_fact(fact, &mut values, calls, state, &mut session, delivered)?;
@@ -278,6 +283,14 @@ fn read_fact<'a>(
     match fact {
         Fact::Marker(Marker::Blob { digest, .. }) => values.blobs.push(*digest),
         Fact::Input(input) => {
+            if !matches!(input.kind, InputKind::Harness)
+                && session.inputs.iter().all(|(turn, _)| *turn != input.turn)
+            {
+                session.inputs.push((
+                    input.turn.clone(),
+                    values.get(&input.value)?.get().as_bytes().to_vec(),
+                ));
+            }
             session.turns.insert(input.turn.clone());
             match &input.kind {
                 InputKind::Prompt if session.child.is_none() => {
@@ -332,9 +345,12 @@ fn read_fact<'a>(
             }
         }
         Fact::Marker(Marker::Status {
+            turn,
             status: TurnStatus::Finished { .. },
-            ..
-        }) => session.finished += 1,
+        }) => {
+            session.finished += 1;
+            session.closed.insert(turn.clone());
+        }
         _ => {}
     }
     Ok(())
@@ -385,6 +401,12 @@ pub async fn rebuild(
             if started {
                 parents.push(state.clone());
             }
+            let open = child
+                .inputs
+                .iter()
+                .rev()
+                .find(|(turn, _)| !child.closed.contains(turn))
+                .cloned();
             tree.children.push(Child {
                 state,
                 of,
@@ -393,6 +415,7 @@ pub async fn rebuild(
                 started,
                 turns: child.turns.len() as u64,
                 finished: child.finished,
+                open,
             });
         }
     }

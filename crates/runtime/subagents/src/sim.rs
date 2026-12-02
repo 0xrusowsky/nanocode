@@ -31,10 +31,12 @@ pub enum Mutation {
     FactsTreeFromResults,
     FactsTurnUnlogged,
     FactsChildUnkeyed,
+    FactsReopenRestarts,
+    FactsReopenForgetsSends,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -63,6 +65,8 @@ impl Mutation {
         Self::FactsTreeFromResults,
         Self::FactsTurnUnlogged,
         Self::FactsChildUnkeyed,
+        Self::FactsReopenRestarts,
+        Self::FactsReopenForgetsSends,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -95,6 +99,8 @@ impl Mutation {
             Self::FactsTreeFromResults => "subagents_facts_tree_from_results",
             Self::FactsTurnUnlogged => "subagents_facts_turn_unlogged",
             Self::FactsChildUnkeyed => "subagents_facts_child_unkeyed",
+            Self::FactsReopenRestarts => "subagents_facts_reopen_restarts",
+            Self::FactsReopenForgetsSends => "subagents_facts_reopen_forgets_sends",
         }
     }
 }

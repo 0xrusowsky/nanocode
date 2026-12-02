@@ -814,6 +814,8 @@ struct JournalClaims {
     facts: nanocode_sync::Map<String, ()>,
     hosts: nanocode_sync::Map<String, Arc<crate::facts::Host>>,
     sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
+    open: nanocode_sync::Map<String, (String, serde_json::Value)>,
+    delivered: nanocode_sync::Map<String, Arc<std::collections::BTreeSet<(String, String, String)>>>,
 }
 
 pub type ParentResolver = Arc<dyn Fn(&str) -> Option<Agent> + Send + Sync>;
@@ -3752,6 +3754,74 @@ impl Registry {
         });
     }
 
+    pub(crate) fn facts_reopened(&self, root_session_id: &str, tree: &crate::facts::Tree) {
+        let delivered = Arc::new(tree.delivered.clone());
+        let open: Vec<(String, (String, serde_json::Value))> = tree
+            .children
+            .iter()
+            .filter(|child| child.started)
+            .filter_map(|child| {
+                let (turn, value) = child.open.as_ref()?;
+                let value = serde_json::from_slice(value).ok()?;
+                Some((child.state.clone(), (turn.clone(), value)))
+            })
+            .collect();
+        self.claims.update(|claims| {
+            claims
+                .delivered
+                .insert(root_session_id.to_owned(), Arc::clone(&delivered));
+            for (state, turn) in &open {
+                claims.open.insert(state.clone(), turn.clone());
+            }
+        });
+    }
+
+    pub(crate) async fn facts_settled(&self, root_session_id: &str, id: AgentId) {
+        let root = root_session_id.to_owned();
+        self.state
+            .call(move |state| {
+                if let Some(session) = state
+                    .scopes
+                    .get_mut(&root)
+                    .and_then(|scope| scope.sessions.get_mut(&id))
+                    .filter(|session| matches!(session.status, AgentStatus::Pending))
+                {
+                    session.status = AgentStatus::Completed {
+                        output: serde_json::Value::Null,
+                    };
+                }
+            })
+            .await;
+        self.changed();
+    }
+
+    pub(crate) fn facts_delivered(&self, session_id: &str, to: &str, call: &str) -> bool {
+        let root = self.root_of(session_id);
+        self.claims.read(|claims| {
+            claims.delivered.get(&root).is_some_and(|delivered| {
+                delivered.contains(&(to.to_owned(), session_id.to_owned(), call.to_owned()))
+            })
+        })
+    }
+
+    pub(crate) async fn agent_for_session(
+        &self,
+        root_session_id: &str,
+        session_id: &str,
+    ) -> Option<AgentId> {
+        let root = root_session_id.to_owned();
+        let session = session_id.to_owned();
+        self.state
+            .call(move |state| {
+                state
+                    .scopes
+                    .get(&root)?
+                    .topology
+                    .agent_for_session(&session)
+            })
+            .await
+    }
+
     pub(crate) async fn facts_of(
         &self,
         root_session_id: &str,
@@ -6420,7 +6490,9 @@ impl Registry {
         }
         match self.store_for(root) {
             Some(store) => store.pending_turn(session_id).await,
-            None => Ok(None),
+            None => Ok(self
+                .claims
+                .update(|claims| claims.open.remove(session_id))),
         }
     }
 
