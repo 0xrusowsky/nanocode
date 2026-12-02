@@ -13,10 +13,13 @@ pub enum Mutation {
     ShardAcksBeforeFlush,
     ShardRowPerFrame,
     ShardIndexStale,
+    SpillDropsBeforePut,
+    PackIndexOffByOne,
+    SpillDeletesRows,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -26,6 +29,9 @@ impl Mutation {
         Self::ShardAcksBeforeFlush,
         Self::ShardRowPerFrame,
         Self::ShardIndexStale,
+        Self::SpillDropsBeforePut,
+        Self::PackIndexOffByOne,
+        Self::SpillDeletesRows,
     ];
 
     #[must_use]
@@ -41,6 +47,9 @@ impl Mutation {
             Self::ShardAcksBeforeFlush => "shard_acks_before_flush",
             Self::ShardRowPerFrame => "shard_row_per_frame",
             Self::ShardIndexStale => "shard_index_stale",
+            Self::SpillDropsBeforePut => "spill_drops_before_put",
+            Self::PackIndexOffByOne => "pack_index_off_by_one",
+            Self::SpillDeletesRows => "spill_deletes_rows",
         }
     }
 

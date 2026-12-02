@@ -25,7 +25,7 @@ pub use gate::{
 };
 pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
-pub use shard::{Flushed, ShardGates, ShardPolicy};
+pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
 pub use sql::{Retire, SqlGates};
 pub use store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Resolution, Session, Tip, check,

@@ -7,6 +7,7 @@ use nanocode_durability_core::{
     Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
     StoreFuture, migrate_format,
 };
+use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::{Atom, Notify, OrdMap, OrdSet, Vector};
 
 use crate::formats::SHARD_FAMILY;
@@ -18,21 +19,192 @@ use crate::store::{
 };
 use crate::wire::{Encoded, Hash, Kind, pack_chunks, put_var, take_var, unpack_chunks};
 
-const SCHEMA: &[&str] = &[
+macro_rules! shard_table {
+    ($create:literal, $n:literal) => {
+        concat!(
+            $create,
+            " mws_shard_",
+            $n,
+            " (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)"
+        )
+    };
+}
+
+macro_rules! spill_table {
+    ($create:literal, $n:literal) => {
+        concat!(
+            $create,
+            " mws_shard_spill_",
+            $n,
+            " (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID"
+        )
+    };
+}
+
+const SCHEMA_V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS mws_shard (id INTEGER PRIMARY KEY, body BLOB NOT NULL, dir TEXT NOT NULL, tips BLOB)",
     "CREATE TABLE IF NOT EXISTS mws_shard_session (session INTEGER PRIMARY KEY, id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS mws_shard_spill (row INTEGER NOT NULL, session INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (row, session, piece)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID",
 ];
 
-const MIGRATIONS: [Migration; 1] = [Migration {
-    statements: [SCHEMA, &[]],
-    adopt: None,
-}];
+const SCHEMA: &[&str] = &[
+    "DROP TABLE IF EXISTS mws_shard",
+    "DROP TABLE IF EXISTS mws_shard_spill",
+    "CREATE TABLE IF NOT EXISTS mws_shard_segment (seg INTEGER PRIMARY KEY, first INTEGER NOT NULL, opened INTEGER NOT NULL, state INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mws_shard_pack (first INTEGER PRIMARY KEY, last INTEGER NOT NULL, seg INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, length INTEGER NOT NULL)",
+    shard_table!("CREATE TABLE IF NOT EXISTS", "1"),
+    spill_table!("CREATE TABLE IF NOT EXISTS", "1"),
+];
+
+const MIGRATIONS: [Migration; 2] = [
+    Migration {
+        statements: [SCHEMA_V1, &[]],
+        adopt: None,
+    },
+    Migration {
+        statements: [SCHEMA, &[]],
+        adopt: None,
+    },
+];
 
 macro_rules! walk {
-    () => {
-        "WITH RECURSIVE w(id) AS (SELECT CAST(?2 AS INTEGER) UNION ALL SELECT json_extract(s.dir, ?1 || '[0]') FROM w JOIN mws_shard s ON s.id = w.id WHERE json_extract(s.dir, ?1 || '[1]') > CAST(?3 AS INTEGER)) "
+    ($n:literal) => {
+        concat!(
+            "WITH RECURSIVE w(id) AS (SELECT CAST(?2 AS INTEGER) UNION ALL SELECT json_extract(s.dir, ?1 || '[0]') FROM w JOIN mws_shard_",
+            $n,
+            " s ON s.id = w.id WHERE json_extract(s.dir, ?1 || '[1]') > CAST(?3 AS INTEGER)) "
+        )
+    };
+}
+
+macro_rules! table {
+    ($n:literal, $oo:literal, $oc:literal, $io:literal, $ic:literal) => {
+        Table {
+            chunked: concat!(
+                walk!($n),
+                "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), ",
+                $oo,
+                "substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]'))",
+                $oc,
+                " FROM mws_shard_",
+                $n,
+                " s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id"
+            ),
+            clear_shard: concat!("DELETE FROM mws_shard_", $n),
+            clear_spill: concat!("DELETE FROM mws_shard_spill_", $n),
+            create_shard: shard_table!("CREATE TABLE", $n),
+            create_spill: spill_table!("CREATE TABLE", $n),
+            drop_shard: concat!("DROP TABLE mws_shard_", $n),
+            drop_spill: concat!("DROP TABLE mws_shard_spill_", $n),
+            flush: concat!(
+                "INSERT INTO mws_shard_",
+                $n,
+                " (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ",
+                $io,
+                "?2",
+                $ic,
+                ", ?3, nullif(",
+                $io,
+                "?4",
+                $ic,
+                ", x''))"
+            ),
+            frames: concat!(
+                "SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[2]') AS TEXT), CAST(json_extract(j.value, '$[3]') AS TEXT) FROM mws_shard_",
+                $n,
+                " s, json_each(s.dir) j WHERE s.id > (SELECT coalesce(max(id), 0) FROM mws_shard_",
+                $n,
+                ") - CAST(?1 AS INTEGER) ORDER BY s.id"
+            ),
+            indexed: concat!(
+                "SELECT ",
+                $oo,
+                "substr(s.body, json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'))",
+                $oc,
+                " FROM json_each(?1) j JOIN mws_shard_",
+                $n,
+                " s ON s.id = json_extract(j.value, '$[0]') ORDER BY j.key"
+            ),
+            last: concat!("SELECT CAST(coalesce(max(id), 0) AS TEXT) FROM mws_shard_", $n),
+            live: concat!(
+                walk!($n),
+                "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), ",
+                $oo,
+                "substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]'))",
+                $oc,
+                ", CAST(s.id AS TEXT), CAST(json_extract(s.dir, ?1 || '[4]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[5]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[0]') AS TEXT) FROM mws_shard_",
+                $n,
+                " s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
+            ),
+            bound: concat!(
+                "WITH c AS (SELECT s.id AS id, sum(length(s.body) + coalesce((SELECT sum(length(p.body)) FROM mws_shard_spill_",
+                $n,
+                " p WHERE p.row = s.id), 0)) OVER (ORDER BY s.id) AS run FROM mws_shard_",
+                $n,
+                " s WHERE s.id > CAST(?1 AS INTEGER)) SELECT CAST(id AS TEXT) FROM c WHERE run >= CAST(?2 AS INTEGER) OR id = (SELECT max(id) FROM c) ORDER BY id LIMIT 1"
+            ),
+            packed: concat!(
+                "SELECT j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[0]') AS TEXT), CAST(s.id AS TEXT), ",
+                $oo,
+                "substr(s.body, json_extract(j.value, '$[4]'), json_extract(j.value, '$[5]'))",
+                $oc,
+                ", ",
+                $oo,
+                "substr(s.body, json_extract(j.value, '$[6]'), json_extract(j.value, '$[7]'))",
+                $oc,
+                ", CAST(json_extract(j.value, '$[6]') AS TEXT), CAST(json_extract(j.value, '$[7]') AS TEXT) FROM mws_shard_",
+                $n,
+                " s, json_each(s.dir) j WHERE s.id > CAST(?1 AS INTEGER) AND s.id <= CAST(?2 AS INTEGER) ORDER BY s.id"
+            ),
+            pieces: concat!(
+                "SELECT CAST(row AS TEXT), CAST(session AS TEXT), ",
+                $oo,
+                "body",
+                $oc,
+                " FROM mws_shard_spill_",
+                $n,
+                " WHERE row > CAST(?1 AS INTEGER) AND row <= CAST(?2 AS INTEGER) ORDER BY session, row, piece"
+            ),
+            spill: concat!(
+                "INSERT INTO mws_shard_spill_",
+                $n,
+                " (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ",
+                $io,
+                "?4",
+                $ic,
+                ")"
+            ),
+            spilled: concat!(
+                walk!($n),
+                "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), ",
+                $oo,
+                "p.body",
+                $oc,
+                " FROM mws_shard_",
+                $n,
+                " s JOIN mws_shard_spill_",
+                $n,
+                " p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece"
+            ),
+            steps: concat!(
+                walk!($n),
+                "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[0]') AS TEXT) FROM mws_shard_",
+                $n,
+                " s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id LIMIT 1"
+            ),
+            tips: concat!(
+                "SELECT CAST(id AS TEXT), ",
+                $oo,
+                "tips",
+                $oc,
+                " FROM mws_shard_",
+                $n,
+                " WHERE id > (SELECT coalesce(max(id), 0) FROM mws_shard_",
+                $n,
+                ") - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1"
+            ),
+        }
     };
 }
 
@@ -40,64 +212,68 @@ const ENROL: &str = "INSERT INTO mws_shard_session (session, id) VALUES (CAST(?1
 
 const SESSION: &str = "SELECT id FROM mws_shard_session WHERE session = CAST(?1 AS INTEGER)";
 
-const LAST: &str = "SELECT CAST(coalesce(max(id), 0) AS TEXT) FROM mws_shard";
+const SEGMENTS: &str = "SELECT CAST(seg AS TEXT), CAST(first AS TEXT), CAST(state AS TEXT) FROM mws_shard_segment ORDER BY seg";
 
-const FRAMES: &str = "SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.value, '$[1]') AS TEXT), CAST(json_extract(j.value, '$[2]') AS TEXT), CAST(json_extract(j.value, '$[3]') AS TEXT) FROM mws_shard s, json_each(s.dir) j WHERE s.id > (SELECT coalesce(max(id), 0) FROM mws_shard) - CAST(?1 AS INTEGER) ORDER BY s.id";
+const FIRST_SEGMENT: &str = "INSERT INTO mws_shard_segment (seg, first, opened, state) VALUES (1, 1, CAST(?1 AS INTEGER), 0) ON CONFLICT (seg) DO NOTHING";
 
-struct Statements {
+const OPEN_SEGMENT: &str = "INSERT INTO mws_shard_segment (seg, first, opened, state) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), 0)";
+
+const PACKED: &str =
+    "UPDATE mws_shard_segment SET state = 1 WHERE seg = CAST(?1 AS INTEGER) AND state = 0";
+
+const EXPIRED: &str = "UPDATE mws_shard_segment SET state = 2 WHERE seg = CAST(?1 AS INTEGER)";
+
+const PUT_PACK: &str = "INSERT INTO mws_shard_pack (first, last, seg, name, at, length) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER))";
+
+const PACK: &str = "SELECT name, CAST(at AS TEXT), CAST(length AS TEXT), CAST(last AS TEXT) FROM mws_shard_pack WHERE first <= CAST(?1 AS INTEGER) ORDER BY first DESC LIMIT 1";
+
+const PACKS: &str = "SELECT name FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER) ORDER BY first";
+
+const FORGET: &str = "DELETE FROM mws_shard_pack WHERE seg = CAST(?1 AS INTEGER)";
+
+struct Table {
+    bound: &'static str,
     chunked: &'static str,
+    clear_shard: &'static str,
+    clear_spill: &'static str,
+    create_shard: &'static str,
+    create_spill: &'static str,
+    drop_shard: &'static str,
+    drop_spill: &'static str,
     flush: &'static str,
+    frames: &'static str,
     indexed: &'static str,
+    last: &'static str,
     live: &'static str,
-    put_template: &'static str,
+    packed: &'static str,
+    pieces: &'static str,
     spill: &'static str,
     spilled: &'static str,
-    template: &'static str,
+    steps: &'static str,
     tips: &'static str,
+}
+
+struct Statements {
+    even: Table,
+    odd: Table,
+    put_template: &'static str,
+    template: &'static str,
     per_byte: u64,
 }
 
 const HEX: Statements = Statements {
-    chunked: concat!(
-        walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), hex(substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]'))) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id"
-    ),
-    flush: "INSERT INTO mws_shard (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), unhex(?2), ?3, nullif(unhex(?4), x''))",
-    indexed: "SELECT hex(substr(s.body, json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'))) FROM json_each(?1) j JOIN mws_shard s ON s.id = json_extract(j.value, '$[0]') ORDER BY j.key",
-    live: concat!(
-        walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), hex(substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]'))), CAST(s.id AS TEXT), CAST(json_extract(s.dir, ?1 || '[4]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[5]') AS TEXT) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
-    ),
+    even: table!("0", "hex(", ")", "unhex(", ")"),
+    odd: table!("1", "hex(", ")", "unhex(", ")"),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
-    spill: "INSERT INTO mws_shard_spill (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), unhex(?4))",
-    spilled: concat!(
-        walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), hex(p.body) FROM mws_shard s JOIN mws_shard_spill p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece"
-    ),
     template: "SELECT hex(body) FROM mws_template WHERE digest = unhex(?1)",
-    tips: "SELECT CAST(id AS TEXT), hex(tips) FROM mws_shard WHERE id > (SELECT coalesce(max(id), 0) FROM mws_shard) - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1",
     per_byte: HEX_DIGITS,
 };
 
 const RAW: Statements = Statements {
-    chunked: concat!(
-        walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]')) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id"
-    ),
-    flush: "INSERT INTO mws_shard (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ?2, ?3, nullif(?4, x''))",
-    indexed: "SELECT substr(s.body, json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]')) FROM json_each(?1) j JOIN mws_shard s ON s.id = json_extract(j.value, '$[0]') ORDER BY j.key",
-    live: concat!(
-        walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')), CAST(s.id AS TEXT), CAST(json_extract(s.dir, ?1 || '[4]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[5]') AS TEXT) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
-    ),
+    even: table!("0", "", "", "", ""),
+    odd: table!("1", "", "", "", ""),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
-    spill: "INSERT INTO mws_shard_spill (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)",
-    spilled: concat!(
-        walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), p.body FROM mws_shard s JOIN mws_shard_spill p ON p.row = s.id AND p.session = CAST(?5 AS INTEGER) WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') = 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id, p.piece"
-    ),
     template: "SELECT body FROM mws_template WHERE digest = ?1",
-    tips: "SELECT CAST(id AS TEXT), tips FROM mws_shard WHERE id > (SELECT coalesce(max(id), 0) FROM mws_shard) - CAST(?1 AS INTEGER) AND tips IS NOT NULL ORDER BY id DESC LIMIT 1",
     per_byte: 1,
 };
 
@@ -116,6 +292,20 @@ const DIR_ENTRY_MAX: usize =
 
 const ROW_FIXED_MAX: usize = I64_TEXT_MAX + "{}".len();
 
+pub trait PackStore: MaybeSend + MaybeSync {
+    fn put<'a>(&'a self, name: &'a str, bytes: &'a [u8])
+    -> StoreFuture<'a, Result<(), StoreError>>;
+
+    fn get<'a>(
+        &'a self,
+        name: &'a str,
+        at: u64,
+        length: u64,
+    ) -> StoreFuture<'a, Result<Vec<u8>, StoreError>>;
+
+    fn delete<'a>(&'a self, name: &'a str) -> StoreFuture<'a, Result<(), StoreError>>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardPolicy {
     pub tips_every: NonZeroU64,
@@ -125,9 +315,18 @@ pub struct ShardPolicy {
 pub struct Flushed {
     pub bytes: u64,
     pub frames: u64,
+    pub rolled: bool,
     pub rows: u64,
     pub spilled: u64,
     pub tips: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spilled {
+    pub bytes: u64,
+    pub frames: u64,
+    pub packs: u64,
+    pub slices: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,10 +348,35 @@ impl AgentTip {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Live,
+    Packed,
+    Expired,
+}
+
+impl Stage {
+    fn parse(code: i64) -> Result<Self, StoreError> {
+        match code {
+            0 => Ok(Self::Live),
+            1 => Ok(Self::Packed),
+            2 => Ok(Self::Expired),
+            other => Err(invalid(format!("a shard segment has state {other}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Segment {
+    first: u64,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Spot {
     len: u64,
     off: u64,
     row: u64,
+    seg: u64,
 }
 
 #[derive(Clone)]
@@ -172,8 +396,15 @@ struct Warm {
     index: OrdMap<u64, Vector<Spot>>,
     last_row: u64,
     pending: OrdMap<u64, Frame>,
+    segments: OrdMap<u64, Segment>,
     tips: OrdMap<u64, AgentTip>,
     tips_row: u64,
+}
+
+impl Warm {
+    fn current(&self) -> Result<(u64, Segment), StoreError> {
+        segment_current(&self.segments)
+    }
 }
 
 #[derive(Clone)]
@@ -192,15 +423,32 @@ enum Outcome {
 struct State {
     batch: u64,
     generation: u64,
+    layout: u64,
     loaded: Loaded,
+    maintaining: bool,
     outcomes: OrdMap<u64, Outcome>,
+    rolling: Option<(u64, u64)>,
     waiters: OrdMap<u64, u64>,
+}
+
+impl State {
+    fn lose(&mut self) {
+        let open = self.batch;
+        if self.waiters.contains_key(&open) {
+            self.outcomes.insert(open, Outcome::Lost);
+        }
+        self.batch += 1;
+        self.generation += 1;
+        self.layout += 1;
+        self.loaded = Loaded::Cold(self.generation);
+    }
 }
 
 struct Row {
     body: Vec<u8>,
     dir: String,
     id: u64,
+    seg: u64,
     spills: Vec<(u64, Arc<[u8]>)>,
     tips: Vec<u8>,
 }
@@ -208,18 +456,80 @@ struct Row {
 struct Built {
     flushed: Flushed,
     last_row: u64,
+    opened: Option<u64>,
     rows: Vec<Row>,
+    seg: u64,
     spots: Vec<(u64, Spot, bool)>,
     tips: OrdMap<u64, AgentTip>,
     tips_row: u64,
 }
 
+struct Pack {
+    at: u64,
+    bytes: Vec<u8>,
+    first: u64,
+    last: u64,
+    length: u64,
+    name: String,
+    slices: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    first: u64,
+    key: u64,
+    last: u64,
+    length: u64,
+    offset: u64,
+    prev: u64,
+}
+
+struct Slice {
+    entry: Entry,
+    name: String,
+}
+
+enum Hop {
+    Live { seg: u64, row: u64 },
+    Packed(Slice),
+}
+
+struct PackFrame<'b> {
+    chunks: &'b [u8],
+    gate: &'b [u8],
+    seq: u64,
+}
+
+struct SpillFrame {
+    chunks: Vec<u8>,
+    gate: Vec<u8>,
+    prev: u64,
+    seq: u64,
+}
+
 pub struct ShardGates<H: ?Sized> {
     flushed: Notify,
     host: Arc<H>,
+    packs: Arc<dyn PackStore>,
     policy: ShardPolicy,
     rows: Rows,
     state: Atom<State>,
+}
+
+fn segment_current(segments: &OrdMap<u64, Segment>) -> Result<(u64, Segment), StoreError> {
+    segments
+        .get_max()
+        .copied()
+        .ok_or_else(|| invalid("the shard holds no segment"))
+}
+
+fn segment_of(segments: &OrdMap<u64, Segment>, row: u64) -> Result<(u64, Segment), StoreError> {
+    segments
+        .iter()
+        .rev()
+        .find(|(_, segment)| segment.first <= row)
+        .map(|(seg, segment)| (*seg, *segment))
+        .ok_or_else(|| invalid(format!("no shard segment holds row {row}")))
 }
 
 fn path(key: u64) -> String {
@@ -280,9 +590,133 @@ fn decode_tips(bytes: &[u8]) -> Result<OrdMap<u64, AgentTip>, StoreError> {
     Ok(tips)
 }
 
+fn encode_index(entries: &[Entry]) -> Vec<u8> {
+    let shift = u64::from(sim::mutated(Mutation::PackIndexOffByOne));
+    let mut out = Vec::new();
+    put_var(&mut out, entries.len() as u64);
+    for entry in entries {
+        out.extend_from_slice(&entry.key.to_le_bytes());
+        put_var(&mut out, entry.offset + shift);
+        put_var(&mut out, entry.length);
+        put_var(&mut out, entry.first);
+        put_var(&mut out, entry.last);
+        put_var(&mut out, entry.prev);
+    }
+    out
+}
+
+fn decode_index(bytes: &[u8]) -> Result<Vec<Entry>, StoreError> {
+    let truncated = || invalid("a shard pack index is truncated");
+    let mut at = 0;
+    let count = take_var(bytes, &mut at).ok_or_else(truncated)?;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        entries.push(Entry {
+            key: word(bytes, &mut at).ok_or_else(truncated)?,
+            offset: take_var(bytes, &mut at).ok_or_else(truncated)?,
+            length: take_var(bytes, &mut at).ok_or_else(truncated)?,
+            first: take_var(bytes, &mut at).ok_or_else(truncated)?,
+            last: take_var(bytes, &mut at).ok_or_else(truncated)?,
+            prev: take_var(bytes, &mut at).ok_or_else(truncated)?,
+        });
+    }
+    if at != bytes.len() {
+        return Err(invalid(format!(
+            "{} bytes follow a shard pack index",
+            bytes.len() - at
+        )));
+    }
+    Ok(entries)
+}
+
+fn take_bytes<'b>(bytes: &'b [u8], at: &mut usize) -> Option<&'b [u8]> {
+    let len = usize::try_from(take_var(bytes, at)?).ok()?;
+    let end = at.checked_add(len)?;
+    let taken = bytes.get(*at..end)?;
+    *at = end;
+    Some(taken)
+}
+
+fn pack_frames<'b>(bytes: &'b [u8], entry: &Entry) -> Result<Vec<PackFrame<'b>>, StoreError> {
+    let truncated = || invalid("a shard pack slice is truncated");
+    let mut at = 0;
+    let mut frames = Vec::new();
+    let mut expected = entry.first;
+    while at < bytes.len() {
+        let seq = take_var(bytes, &mut at).ok_or_else(truncated)?;
+        if seq != expected {
+            return Err(invalid(format!(
+                "a shard pack slice skips from {expected} to {seq}"
+            )));
+        }
+        let gate = take_bytes(bytes, &mut at).ok_or_else(truncated)?;
+        let chunks = take_bytes(bytes, &mut at).ok_or_else(truncated)?;
+        frames.push(PackFrame { chunks, gate, seq });
+        expected += 1;
+    }
+    if expected != entry.last + 1 {
+        return Err(invalid(format!(
+            "a shard pack slice ends at {} below its last {}",
+            expected - 1,
+            entry.last
+        )));
+    }
+    Ok(frames)
+}
+
+fn build_pack(
+    name: String,
+    first: u64,
+    last: u64,
+    frames: &BTreeMap<i64, Vec<SpillFrame>>,
+) -> Pack {
+    let mut bytes = Vec::new();
+    let mut entries = Vec::with_capacity(frames.len());
+    for (key, frames) in frames {
+        let (Some(head), Some(tail)) = (frames.first(), frames.last()) else {
+            continue;
+        };
+        let offset = bytes.len() as u64;
+        for frame in frames {
+            put_var(&mut bytes, frame.seq);
+            put_var(&mut bytes, frame.gate.len() as u64);
+            bytes.extend_from_slice(&frame.gate);
+            put_var(&mut bytes, frame.chunks.len() as u64);
+            bytes.extend_from_slice(&frame.chunks);
+        }
+        entries.push(Entry {
+            first: head.seq,
+            key: unsigned(*key),
+            last: tail.seq,
+            length: bytes.len() as u64 - offset,
+            offset,
+            prev: head.prev,
+        });
+    }
+    let at = bytes.len() as u64;
+    let index = encode_index(&entries);
+    bytes.extend_from_slice(&index);
+    Pack {
+        at,
+        bytes,
+        first,
+        last,
+        length: index.len() as u64,
+        name,
+        slices: entries.len() as u64,
+    }
+}
+
 impl Row {
-    fn open(id: u64, tips: &OrdMap<u64, AgentTip>, tips_row: &mut u64, every: u64) -> Self {
-        let due = id - *tips_row >= every;
+    fn open(
+        id: u64,
+        seg: u64,
+        tips: &OrdMap<u64, AgentTip>,
+        tips_row: &mut u64,
+        every: u64,
+        first: bool,
+    ) -> Self {
+        let due = first || id - *tips_row >= every;
         if due {
             *tips_row = id;
         }
@@ -290,6 +724,7 @@ impl Row {
             body: Vec::new(),
             dir: String::new(),
             id,
+            seg,
             spills: Vec::new(),
             tips: if due { encode_tips(tips) } else { Vec::new() },
         }
@@ -334,6 +769,7 @@ impl Row {
             len: frame.gate.len() as u64,
             off: self.body.len() as u64 + 1,
             row: self.id,
+            seg: self.seg,
         };
         self.body.extend_from_slice(&frame.gate);
         if frame.spilled {
@@ -360,11 +796,29 @@ impl Row {
 }
 
 impl<H: Sql + ?Sized> ShardGates<H> {
-    pub async fn open(host: Arc<H>, policy: ShardPolicy) -> Result<Self, StoreError> {
+    pub async fn open(
+        host: Arc<H>,
+        packs: Arc<dyn PackStore>,
+        policy: ShardPolicy,
+        opened: u64,
+    ) -> Result<Self, StoreError> {
         if host.dialect() != SqlDialect::Sqlite {
             return Err(invalid("a gate shard runs only on SQLite"));
         }
         migrate_format(host.as_ref(), SHARD_FAMILY, &MIGRATIONS).await?;
+        let statements = [SqlQuery {
+            sql: FIRST_SEGMENT,
+            params: vec![SqlParam::Int(signed(opened))],
+        }];
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        host.stream(
+            SqlAccess::Write,
+            Settle::Durable,
+            "mws_shard_open",
+            &statements,
+            &mut sink,
+        )
+        .await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {
@@ -373,13 +827,17 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         Ok(Self {
             flushed: Notify::new(),
             host,
+            packs,
             policy,
             rows,
             state: Atom::new(State {
                 batch: 0,
                 generation: 0,
+                layout: 0,
                 loaded: Loaded::Cold(0),
+                maintaining: false,
                 outcomes: OrdMap::default(),
+                rolling: None,
                 waiters: OrdMap::default(),
             }),
         })
@@ -400,6 +858,19 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         }
     }
 
+    const fn table(&self, seg: u64) -> &'static Table {
+        let statements = self.statements();
+        if seg.is_multiple_of(2) {
+            &statements.even
+        } else {
+            &statements.odd
+        }
+    }
+
+    fn layout(&self) -> u64 {
+        self.state.read(|state| state.layout)
+    }
+
     async fn stream(
         &self,
         access: SqlAccess,
@@ -412,20 +883,49 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             .await
     }
 
+    async fn segments(&self) -> Result<OrdMap<u64, Segment>, StoreError> {
+        let mut segments = OrdMap::default();
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            segments.insert(
+                unsigned(int(columns, 0)?),
+                Segment {
+                    first: unsigned(int(columns, 1)?),
+                    stage: Stage::parse(int(columns, 2)?)?,
+                },
+            );
+            Ok(())
+        };
+        let statements = [SqlQuery {
+            sql: SEGMENTS,
+            params: Vec::new(),
+        }];
+        self.stream(SqlAccess::Read, "mws_shard_segments", &statements, &mut sink)
+            .await?;
+        Ok(segments)
+    }
+
     async fn load(&self) -> Result<Warm, StoreError> {
+        let segments = self.segments().await?;
+        let (seg, current) = segment_current(&segments)?;
+        if current.stage != Stage::Live {
+            return Err(invalid(format!(
+                "the shard's newest segment {seg} is not live"
+            )));
+        }
+        let table = self.table(seg);
         let every = self.policy.tips_every.get();
         let window = signed(every);
         let statements = [
             SqlQuery {
-                sql: LAST,
+                sql: table.last,
                 params: Vec::new(),
             },
             SqlQuery {
-                sql: self.statements().tips,
+                sql: table.tips,
                 params: vec![SqlParam::Int(window)],
             },
             SqlQuery {
-                sql: FRAMES,
+                sql: table.frames,
                 params: vec![SqlParam::Int(window)],
             },
         ];
@@ -460,13 +960,17 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         };
         self.stream(SqlAccess::Read, "mws_shard_load", &statements, &mut sink)
             .await?;
-        let last_row = last.ok_or_else(|| invalid("mws_shard_load answered no last row"))?;
+        let last_row = match last {
+            Some(0) => current.first - 1,
+            Some(row) => row,
+            None => return Err(invalid("mws_shard_load answered no last row")),
+        };
         let (tips_row, mut tips) = match tipped {
             Some(tipped) => tipped,
-            None if last_row < every => (0, OrdMap::default()),
+            None if current.first == 1 && last_row < every => (0, OrdMap::default()),
             None => {
                 return Err(invalid(format!(
-                    "the shard holds no tips within its last {every} rows of {last_row}"
+                    "segment {seg} holds no tips within its last {every} rows of {last_row}"
                 )));
             }
         };
@@ -477,6 +981,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         }
         Ok(Warm {
             last_row,
+            segments,
             tips,
             tips_row,
             ..Warm::default()
@@ -510,6 +1015,53 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             });
             if let Some(tip) = read {
                 return Ok(tip);
+            }
+        }
+    }
+
+    async fn view(
+        &self,
+        key: u64,
+    ) -> Result<(OrdMap<u64, Segment>, u64, Option<Vector<Spot>>), StoreError> {
+        loop {
+            self.warm().await?;
+            let read = self.state.read(|state| match &state.loaded {
+                Loaded::Warm(warm) => Some((
+                    warm.segments.clone(),
+                    state.layout,
+                    warm.index.get(&key).cloned(),
+                )),
+                Loaded::Cold(_) => None,
+            });
+            if let Some(view) = read {
+                return Ok(view);
+            }
+        }
+    }
+
+    async fn exclusive<T>(
+        &self,
+        check: impl Fn(&Warm) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        loop {
+            self.warm().await?;
+            let notified = self.flushed.notified();
+            let taken = self.state.modify(|state| {
+                let Loaded::Warm(warm) = &state.loaded else {
+                    return Err(None);
+                };
+                if state.maintaining {
+                    return Err(Some(None));
+                }
+                let checked = check(warm).map_err(|error| Some(Some(error)))?;
+                state.maintaining = true;
+                Ok(checked)
+            });
+            match taken {
+                Ok(taken) => return Ok(taken),
+                Err(Some(Some(error))) => return Err(error),
+                Err(Some(None)) => notified.await,
+                Err(None) => {}
             }
         }
     }
@@ -703,17 +1255,31 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         }
     }
 
-    fn build(&self, frames: &OrdMap<u64, Frame>, warm: &Warm) -> Result<Built, StoreError> {
+    fn build(
+        &self,
+        frames: &OrdMap<u64, Frame>,
+        warm: &Warm,
+        opened: Option<u64>,
+    ) -> Result<Built, StoreError> {
         let limit = self.host.row_bytes_max();
         let per_byte = self.statements().per_byte;
         let every = self.policy.tips_every.get();
+        let (current, _) = warm.current()?;
+        let seg = current + u64::from(opened.is_some());
         let fits =
             |row: &Row, extra: u64| limit.is_none_or(|limit| row.bound(per_byte) + extra <= limit);
         let mut tips = warm.tips.clone();
         let mut tips_row = warm.tips_row;
         let mut rows = Vec::new();
         let mut spots = Vec::with_capacity(frames.len());
-        let mut row = Row::open(warm.last_row + 1, &tips, &mut tips_row, every);
+        let mut row = Row::open(
+            warm.last_row + 1,
+            seg,
+            &tips,
+            &mut tips_row,
+            every,
+            opened.is_some(),
+        );
         for (key, frame) in frames.iter() {
             let entry = loop {
                 if !fits(&row, 0) {
@@ -733,7 +1299,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 }
                 let id = row.id + 1;
                 rows.push(row);
-                row = Row::open(id, &tips, &mut tips_row, every);
+                row = Row::open(id, seg, &tips, &mut tips_row, every, false);
             };
             let spot = row.place(*key, frame, &entry, &mut tips);
             spots.push((*key, spot, frame.root == frame.seq));
@@ -741,6 +1307,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         rows.push(row);
         let mut flushed = Flushed {
             frames: frames.len() as u64,
+            rolled: opened.is_some(),
             rows: rows.len() as u64,
             ..Flushed::default()
         };
@@ -751,7 +1318,9 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         Ok(Built {
             flushed,
             last_row: rows.last().map_or(warm.last_row, |row| row.id),
+            opened,
             rows,
+            seg,
             spots,
             tips,
             tips_row,
@@ -777,7 +1346,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
     }
 
     async fn write(&self, built: &mut Built) -> Result<(), StoreError> {
-        let sql = self.statements();
+        let table = self.table(built.seg);
         let dirs: Vec<String> = built.rows.iter().map(Row::dir).collect();
         let mut pieces = Vec::new();
         for row in &built.rows {
@@ -789,10 +1358,29 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             }
         }
         built.flushed.spilled = pieces.len() as u64;
-        let mut statements = Vec::with_capacity(built.rows.len() + pieces.len());
+        let mut statements = Vec::with_capacity(built.rows.len() + pieces.len() + 3);
+        let first = built.rows.first().map_or(0, |row| row.id);
+        if let Some(opened) = built.opened {
+            statements.push(SqlQuery {
+                sql: table.create_shard,
+                params: Vec::new(),
+            });
+            statements.push(SqlQuery {
+                sql: table.create_spill,
+                params: Vec::new(),
+            });
+            statements.push(SqlQuery {
+                sql: OPEN_SEGMENT,
+                params: vec![
+                    SqlParam::Int(signed(built.seg)),
+                    SqlParam::Int(signed(first)),
+                    SqlParam::Int(signed(opened)),
+                ],
+            });
+        }
         for (row, dir) in built.rows.iter().zip(&dirs) {
             statements.push(SqlQuery {
-                sql: sql.flush,
+                sql: table.flush,
                 params: vec![
                     SqlParam::Int(signed(row.id)),
                     SqlParam::Bytes(&row.body),
@@ -803,7 +1391,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         }
         for (row, key, piece, bytes) in &pieces {
             statements.push(SqlQuery {
-                sql: sql.spill,
+                sql: table.spill,
                 params: vec![
                     SqlParam::Int(signed(*row)),
                     SqlParam::Int(signed(*key)),
@@ -823,7 +1411,12 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             let Loaded::Warm(warm) = &mut state.loaded else {
                 return Err(());
             };
-            if warm.flushing || warm.pending.is_empty() {
+            let current = warm.current().map_or(0, |(seg, _)| seg);
+            let rolling = state
+                .rolling
+                .filter(|(from, _)| *from == current)
+                .map(|(_, opened)| opened);
+            if warm.flushing || (warm.pending.is_empty() && rolling.is_none()) {
                 return Err(());
             }
             let frames = std::mem::take(&mut warm.pending);
@@ -831,12 +1424,12 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             warm.flushing = true;
             let snapshot = warm.clone();
             state.batch += 1;
-            Ok((batch, frames, snapshot))
+            Ok((batch, frames, snapshot, rolling))
         });
-        let Ok((batch, frames, warm)) = taken else {
+        let Ok((batch, frames, warm, opened)) = taken else {
             return Ok(Flushed::default());
         };
-        let written = match self.build(&frames, &warm) {
+        let written = match self.build(&frames, &warm, opened) {
             Ok(mut built) => self.write(&mut built).await.map(|()| built),
             Err(error) => Err(error),
         };
@@ -863,6 +1456,18 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                             warm.index.insert(*key, spots);
                         }
                     }
+                    if let (Some(_), Some(row)) = (built.opened, built.rows.first()) {
+                        warm.segments.insert(
+                            built.seg,
+                            Segment {
+                                first: row.id,
+                                stage: Stage::Live,
+                            },
+                        );
+                    }
+                    if state.rolling.is_some_and(|(from, _)| from < built.seg) {
+                        state.rolling = None;
+                    }
                     warm.flushing = false;
                     warm.flying = OrdSet::default();
                     warm.last_row = built.last_row;
@@ -871,18 +1476,618 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 }
                 (Ok(_), Loaded::Cold(_)) => {}
                 (Err(_), _) => {
-                    let open = state.batch;
-                    if state.waiters.contains_key(&open) {
-                        state.outcomes.insert(open, Outcome::Lost);
+                    if opened.is_some() {
+                        state.rolling = None;
                     }
-                    state.batch += 1;
-                    state.generation += 1;
-                    state.loaded = Loaded::Cold(state.generation);
+                    state.lose();
                 }
             }
         });
         self.flushed.notify_waiters();
         written.map(|built| built.flushed)
+    }
+
+    pub async fn roll(&self, opened: u64) -> Result<(), StoreError> {
+        loop {
+            self.warm().await?;
+            let set = self.state.modify(|state| {
+                let Loaded::Warm(warm) = &state.loaded else {
+                    return Ok(false);
+                };
+                let (seg, _) = warm.current()?;
+                if let Some(prior) = seg.checked_sub(1).and_then(|prior| warm.segments.get(&prior))
+                    && prior.stage == Stage::Live
+                {
+                    return Err(invalid(format!(
+                        "segment {} still holds live tables: spill or expire it before rolling",
+                        seg - 1
+                    )));
+                }
+                state.rolling = Some((seg, opened));
+                Ok(true)
+            })?;
+            if set {
+                return Ok(());
+            }
+        }
+    }
+
+    fn closed(warm: &Warm, seg: u64) -> Result<Segment, StoreError> {
+        let (current, _) = warm.current()?;
+        match warm.segments.get(&seg) {
+            Some(segment) if seg < current => Ok(*segment),
+            Some(_) => Err(invalid(format!(
+                "segment {seg} is the shard's current segment"
+            ))),
+            None => Err(invalid(format!("the shard holds no segment {seg}"))),
+        }
+    }
+
+    async fn resync(&self) {
+        let segments = self.segments().await;
+        self.state.update(|state| {
+            state.layout += 1;
+            match (&segments, &mut state.loaded) {
+                (Ok(segments), Loaded::Warm(warm)) => {
+                    warm.segments = segments.clone();
+                    warm.index = OrdMap::default();
+                }
+                (Ok(_), Loaded::Cold(_)) => {}
+                (Err(_), _) => state.lose(),
+            }
+        });
+    }
+
+    async fn settle_layout(&self, seg: u64, stage: Stage, done: bool) {
+        if done {
+            self.state.update(|state| {
+                state.layout += 1;
+                state.maintaining = false;
+                if let Loaded::Warm(warm) = &mut state.loaded
+                    && let Some(segment) = warm.segments.get(&seg).copied()
+                {
+                    warm.segments.insert(seg, Segment { stage, ..segment });
+                    warm.index = OrdMap::default();
+                }
+            });
+        } else {
+            self.resync().await;
+            self.state.update(|state| state.maintaining = false);
+        }
+        self.flushed.notify_waiters();
+    }
+
+    pub async fn spill(&self, seg: u64, pack_bytes: NonZeroU64) -> Result<Spilled, StoreError> {
+        let segment = self
+            .exclusive(|warm| {
+                let segment = Self::closed(warm, seg)?;
+                match segment.stage {
+                    Stage::Live => Ok(segment),
+                    stage => Err(invalid(format!("segment {seg} is {stage:?}, not live"))),
+                }
+            })
+            .await?;
+        let spilled = self.spill_now(seg, segment.first, pack_bytes.get()).await;
+        self.settle_layout(seg, Stage::Packed, spilled.is_ok()).await;
+        spilled
+    }
+
+    async fn bound(&self, seg: u64, after: u64, pack_bytes: u64) -> Result<Option<u64>, StoreError> {
+        let statements = [SqlQuery {
+            sql: self.table(seg).bound,
+            params: vec![SqlParam::Int(signed(after)), SqlParam::Int(signed(pack_bytes))],
+        }];
+        let mut last = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            last = Some(unsigned(int(columns, 0)?));
+            Ok(())
+        };
+        self.stream(SqlAccess::Read, "mws_shard_pack_bound", &statements, &mut sink)
+            .await?;
+        Ok(last)
+    }
+
+    async fn spill_rows(
+        &self,
+        seg: u64,
+        after: u64,
+        last: u64,
+    ) -> Result<BTreeMap<i64, Vec<SpillFrame>>, StoreError> {
+        let table = self.table(seg);
+        let range = || vec![SqlParam::Int(signed(after)), SqlParam::Int(signed(last))];
+        let statements = [
+            SqlQuery {
+                sql: table.packed,
+                params: range(),
+            },
+            SqlQuery {
+                sql: table.pieces,
+                params: range(),
+            },
+        ];
+        let rows = self.rows;
+        let mut read: Vec<(i64, u64, SpillFrame, Option<u64>)> = Vec::new();
+        let mut pieces: BTreeMap<(u64, i64), Vec<u8>> = BTreeMap::new();
+        let mut sink = |statement: usize, columns: &[Option<&[u8]>]| {
+            if statement == 0 {
+                let coff = unsigned(int(columns, 6)?);
+                let clen = unsigned(int(columns, 7)?);
+                read.push((
+                    int(columns, 0)?,
+                    unsigned(int(columns, 3)?),
+                    SpillFrame {
+                        chunks: blob(rows, columns, 5)?.into_owned(),
+                        gate: blob(rows, columns, 4)?.into_owned(),
+                        prev: unsigned(int(columns, 2)?),
+                        seq: unsigned(int(columns, 1)?),
+                    },
+                    (coff == 0 && clen > 0).then_some(clen),
+                ));
+            } else {
+                pieces
+                    .entry((unsigned(int(columns, 0)?), int(columns, 1)?))
+                    .or_default()
+                    .extend_from_slice(&blob(rows, columns, 2)?);
+            }
+            Ok(())
+        };
+        self.stream(SqlAccess::Read, "mws_shard_pack_read", &statements, &mut sink)
+            .await?;
+        let mut frames: BTreeMap<i64, Vec<SpillFrame>> = BTreeMap::new();
+        for (key, row, mut frame, spilled) in read {
+            if let Some(clen) = spilled {
+                frame.chunks = pieces.remove(&(row, key)).unwrap_or_default();
+                if frame.chunks.len() as u64 != clen {
+                    return Err(invalid(format!(
+                        "row {row} spills {} of {clen} chunk bytes",
+                        frame.chunks.len()
+                    )));
+                }
+            }
+            let slice = frames.entry(key).or_default();
+            if let Some(before) = slice.last()
+                && before.seq + 1 != frame.seq
+            {
+                return Err(invalid(format!(
+                    "segment {seg} skips from {} to {} for a session",
+                    before.seq + 1,
+                    frame.seq
+                )));
+            }
+            slice.push(frame);
+        }
+        if let Some(((row, _), _)) = pieces.first_key_value() {
+            return Err(invalid(format!(
+                "row {row} holds chunk pieces no frame of segment {seg} names"
+            )));
+        }
+        Ok(frames)
+    }
+
+    async fn spill_commit(&self, seg: u64, packs: &[Pack]) -> Result<(), StoreError> {
+        let table = self.table(seg);
+        let mut statements = Vec::with_capacity(packs.len() + 3);
+        for pack in packs {
+            statements.push(SqlQuery {
+                sql: PUT_PACK,
+                params: vec![
+                    SqlParam::Int(signed(pack.first)),
+                    SqlParam::Int(signed(pack.last)),
+                    SqlParam::Int(signed(seg)),
+                    SqlParam::Text(&pack.name),
+                    SqlParam::Int(signed(pack.at)),
+                    SqlParam::Int(signed(pack.length)),
+                ],
+            });
+        }
+        statements.push(SqlQuery {
+            sql: PACKED,
+            params: vec![SqlParam::Int(signed(seg))],
+        });
+        let (shard, spill) = if sim::mutated(Mutation::SpillDeletesRows) {
+            (table.clear_shard, table.clear_spill)
+        } else {
+            (table.drop_shard, table.drop_spill)
+        };
+        for sql in [shard, spill] {
+            statements.push(SqlQuery {
+                sql,
+                params: Vec::new(),
+            });
+        }
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.stream(SqlAccess::Write, "mws_shard_spill", &statements, &mut sink)
+            .await
+    }
+
+    async fn spill_now(&self, seg: u64, first: u64, pack_bytes: u64) -> Result<Spilled, StoreError> {
+        let early = sim::mutated(Mutation::SpillDropsBeforePut);
+        let mut packs: Vec<Pack> = Vec::new();
+        let mut spilled = Spilled::default();
+        let mut after = first - 1;
+        while let Some(last) = self.bound(seg, after, pack_bytes).await? {
+            let frames = self.spill_rows(seg, after, last).await?;
+            if !frames.is_empty() {
+                let mut pack = build_pack(format!("{seg}-{}", packs.len()), after + 1, last, &frames);
+                spilled.bytes += pack.bytes.len() as u64;
+                spilled.frames += frames.values().map(|slice| slice.len() as u64).sum::<u64>();
+                spilled.packs += 1;
+                spilled.slices += pack.slices;
+                if !early {
+                    self.packs.put(&pack.name, &pack.bytes).await?;
+                    pack.bytes = Vec::new();
+                }
+                packs.push(pack);
+            }
+            after = last;
+        }
+        self.spill_commit(seg, &packs).await?;
+        if early {
+            for pack in &packs {
+                self.packs.put(&pack.name, &pack.bytes).await?;
+            }
+        }
+        Ok(spilled)
+    }
+
+    pub async fn expire(&self, seg: u64) -> Result<u64, StoreError> {
+        let segment = self.exclusive(|warm| Self::closed(warm, seg)).await?;
+        let expired = self.expire_now(seg, segment.stage).await;
+        self.settle_layout(seg, Stage::Expired, expired.is_ok())
+            .await;
+        expired
+    }
+
+    async fn expire_now(&self, seg: u64, stage: Stage) -> Result<u64, StoreError> {
+        let table = self.table(seg);
+        let id = signed(seg);
+        let statements: Vec<SqlQuery<'_>> = match stage {
+            Stage::Live => vec![
+                SqlQuery {
+                    sql: table.drop_shard,
+                    params: Vec::new(),
+                },
+                SqlQuery {
+                    sql: table.drop_spill,
+                    params: Vec::new(),
+                },
+                SqlQuery {
+                    sql: EXPIRED,
+                    params: vec![SqlParam::Int(id)],
+                },
+            ],
+            Stage::Packed => vec![
+                SqlQuery {
+                    sql: EXPIRED,
+                    params: vec![SqlParam::Int(id)],
+                },
+                SqlQuery {
+                    sql: PACKS,
+                    params: vec![SqlParam::Int(id)],
+                },
+            ],
+            Stage::Expired => vec![SqlQuery {
+                sql: PACKS,
+                params: vec![SqlParam::Int(id)],
+            }],
+        };
+        let access = if stage == Stage::Expired {
+            SqlAccess::Read
+        } else {
+            SqlAccess::Write
+        };
+        let mut names = Vec::new();
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if let Some(Some(name)) = columns.first() {
+                names.push(
+                    std::str::from_utf8(name)
+                        .map_err(|_| invalid("a pack name is not UTF-8"))?
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        };
+        self.stream(access, "mws_shard_expire", &statements, &mut sink)
+            .await?;
+        if stage == Stage::Live {
+            return Ok(0);
+        }
+        for name in &names {
+            self.packs.delete(name).await?;
+        }
+        let statements = [SqlQuery {
+            sql: FORGET,
+            params: vec![SqlParam::Int(id)],
+        }];
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.stream(SqlAccess::Write, "mws_shard_forget", &statements, &mut sink)
+            .await?;
+        Ok(names.len() as u64)
+    }
+
+    async fn slice(
+        &self,
+        row: u64,
+        key: u64,
+        indexes: &mut BTreeMap<String, Vec<Entry>>,
+    ) -> Result<Slice, StoreError> {
+        let mut found = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            found = Some((
+                std::str::from_utf8(present(columns, 0)?)
+                    .map_err(|_| invalid("a pack name is not UTF-8"))?
+                    .to_owned(),
+                unsigned(int(columns, 1)?),
+                unsigned(int(columns, 2)?),
+                unsigned(int(columns, 3)?),
+            ));
+            Ok(())
+        };
+        let statements = [SqlQuery {
+            sql: PACK,
+            params: vec![SqlParam::Int(signed(row))],
+        }];
+        self.stream(SqlAccess::Read, "mws_shard_pack", &statements, &mut sink)
+            .await?;
+        let missing = || invalid(format!("no pack holds row {row} for session key {key}"));
+        let (name, at, length, last) = found.ok_or_else(missing)?;
+        if row > last {
+            return Err(missing());
+        }
+        if !indexes.contains_key(&name) {
+            let index = decode_index(&self.packs.get(&name, at, length).await?)?;
+            indexes.insert(name.clone(), index);
+        }
+        let entry = indexes
+            .get(&name)
+            .and_then(|index| index.iter().find(|entry| entry.key == key))
+            .copied()
+            .ok_or_else(missing)?;
+        Ok(Slice { entry, name })
+    }
+
+    async fn step(&self, seg: u64, key: u64, row: u64, first: u64) -> Result<(u64, u64), StoreError> {
+        let path = path(key);
+        let statements = [SqlQuery {
+            sql: self.table(seg).steps,
+            params: vec![
+                SqlParam::Text(&path),
+                SqlParam::Int(signed(row)),
+                SqlParam::Int(signed(first)),
+            ],
+        }];
+        let mut stepped = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            stepped = Some((unsigned(int(columns, 0)?), unsigned(int(columns, 1)?)));
+            Ok(())
+        };
+        self.stream(SqlAccess::Read, "mws_shard_steps", &statements, &mut sink)
+            .await?;
+        stepped.ok_or_else(|| invalid(format!("segment {seg} holds no row {row} for a session")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_live(
+        &self,
+        seg: u64,
+        key: u64,
+        row: u64,
+        first: u64,
+        crossing: bool,
+        expected: &mut u64,
+        sink: &mut dyn LiveSink,
+        spots: &mut Vector<Spot>,
+        emitted: &mut u64,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        let path = path(key);
+        let statements = [SqlQuery {
+            sql: self.table(seg).live,
+            params: vec![
+                SqlParam::Text(&path),
+                SqlParam::Int(signed(row)),
+                SqlParam::Int(signed(first)),
+            ],
+        }];
+        let rows = self.rows;
+        let mut started = false;
+        let mut crossed = None;
+        let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
+            let seq = unsigned(int(columns, 0)?);
+            if !started {
+                started = true;
+                if crossing && seq > *expected {
+                    crossed = Some((seq, unsigned(int(columns, 5)?)));
+                }
+            }
+            if crossed.is_some() {
+                return Ok(());
+            }
+            if seq != *expected {
+                return Err(invalid(format!(
+                    "the live gates skip from {expected} to {seq}"
+                )));
+            }
+            sink.gate(seq, &blob(rows, columns, 1)?)?;
+            spots.push_back(Spot {
+                len: unsigned(int(columns, 4)?),
+                off: unsigned(int(columns, 3)?),
+                row: unsigned(int(columns, 2)?),
+                seg,
+            });
+            *expected += 1;
+            *emitted += 1;
+            Ok(())
+        };
+        self.stream(SqlAccess::Read, "mws_shard_live", &statements, &mut gates)
+            .await?;
+        if !started {
+            return Err(invalid(format!(
+                "segment {seg} holds no row {row} for a session"
+            )));
+        }
+        Ok(crossed)
+    }
+
+    async fn live_indexed(
+        &self,
+        head: Head,
+        spots: &Vector<Spot>,
+        segments: &OrdMap<u64, Segment>,
+        sink: &mut dyn LiveSink,
+        emitted: &mut u64,
+    ) -> Result<(), StoreError> {
+        let mut groups: Vec<(u64, String)> = Vec::new();
+        for spot in spots {
+            match groups.last_mut() {
+                Some((seg, list)) if *seg == spot.seg => {
+                    let _ = write!(list, ",[{},{},{}]", spot.row, spot.off, spot.len);
+                }
+                _ => groups.push((
+                    spot.seg,
+                    format!("[[{},{},{}]", spot.row, spot.off, spot.len),
+                )),
+            }
+        }
+        let mut statements = Vec::with_capacity(groups.len());
+        for (seg, list) in &mut groups {
+            if segments.get(seg).map(|segment| segment.stage) != Some(Stage::Live) {
+                return Err(invalid(format!(
+                    "the gate index names segment {seg}, which is not live"
+                )));
+            }
+            list.push(']');
+        }
+        for (seg, list) in &groups {
+            statements.push(SqlQuery {
+                sql: self.table(*seg).indexed,
+                params: vec![SqlParam::Text(list)],
+            });
+        }
+        let rows = self.rows;
+        let mut seq = head.last + 1 - spots.len() as u64;
+        let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
+            sink.gate(seq, &blob(rows, columns, 0)?)?;
+            seq += 1;
+            *emitted += 1;
+            Ok(())
+        };
+        self.stream(SqlAccess::Read, "mws_shard_live", &statements, &mut gates)
+            .await?;
+        if seq != head.last + 1 {
+            return Err(invalid(format!(
+                "the indexed live gates end at {} below the head's {}",
+                seq - 1,
+                head.last
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn live_walk(
+        &self,
+        key: u64,
+        tip: AgentTip,
+        head: Head,
+        segments: &OrdMap<u64, Segment>,
+        sink: &mut dyn LiveSink,
+        emitted: &mut u64,
+    ) -> Result<Option<Vector<Spot>>, StoreError> {
+        let first = head.first();
+        let mut indexes = BTreeMap::new();
+        let mut hops = Vec::new();
+        let mut row = tip.row;
+        let mut earliest = head.last + 1;
+        let mut spots = Vector::new();
+        let mut expected = first;
+        loop {
+            if row == 0 {
+                return Err(invalid(format!(
+                    "the live gates end at {earliest} above the session's first {first}"
+                )));
+            }
+            let (seg, segment) = segment_of(segments, row)?;
+            match segment.stage {
+                Stage::Expired => {
+                    return Err(StoreError::Compacted {
+                        after: first - 1,
+                        floor: earliest - 1,
+                    });
+                }
+                Stage::Packed => {
+                    let slice = self.slice(row, key, &mut indexes).await?;
+                    let (start, prev) = (slice.entry.first, slice.entry.prev);
+                    hops.push(Hop::Packed(slice));
+                    if start <= first {
+                        break;
+                    }
+                    earliest = start;
+                    row = prev;
+                }
+                Stage::Live if hops.is_empty() => {
+                    let crossed = self
+                        .walk_live(
+                            seg, key, row, first, true, &mut expected, sink, &mut spots, emitted,
+                        )
+                        .await?;
+                    let Some((seq, prev)) = crossed else {
+                        return Ok(Some(spots));
+                    };
+                    hops.push(Hop::Live { seg, row });
+                    earliest = seq;
+                    row = prev;
+                }
+                Stage::Live => {
+                    let (seq, prev) = self.step(seg, key, row, first).await?;
+                    hops.push(Hop::Live { seg, row });
+                    if seq <= first {
+                        break;
+                    }
+                    earliest = seq;
+                    row = prev;
+                }
+            }
+        }
+        let mut indexable = true;
+        for hop in hops.iter().rev() {
+            match hop {
+                Hop::Packed(slice) => {
+                    indexable = false;
+                    let bytes = self
+                        .packs
+                        .get(&slice.name, slice.entry.offset, slice.entry.length)
+                        .await?;
+                    for frame in pack_frames(&bytes, &slice.entry)? {
+                        if frame.seq < first {
+                            continue;
+                        }
+                        if frame.seq != expected {
+                            return Err(invalid(format!(
+                                "the live gates skip from {expected} to {}",
+                                frame.seq
+                            )));
+                        }
+                        sink.gate(frame.seq, frame.gate)?;
+                        expected += 1;
+                        *emitted += 1;
+                    }
+                }
+                Hop::Live { seg, row } => {
+                    self.walk_live(
+                        *seg, key, *row, first, false, &mut expected, sink, &mut spots, emitted,
+                    )
+                    .await?;
+                }
+            }
+        }
+        if expected != head.last + 1 {
+            return Err(invalid(format!(
+                "the live gates end at {} below the head's {}",
+                expected - 1,
+                head.last
+            )));
+        }
+        Ok(indexable.then_some(spots))
     }
 
     async fn live_now(
@@ -905,140 +2110,74 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         };
         let head = tip.head();
         sink.head(head)?;
-        let first = head.first();
-        let live = head.last + 1 - first;
-        let indexed = self.state.read(|state| match &state.loaded {
-            Loaded::Warm(warm) => warm.index.get(&session.key()).cloned(),
-            Loaded::Cold(_) => None,
-        });
-        let rows = self.rows;
-        if let Some(spots) = indexed
-            .filter(|spots| spots.len() as u64 == live || sim::mutated(Mutation::ShardIndexStale))
-        {
-            let mut list = String::from("[");
-            for (at, spot) in spots.iter().enumerate() {
-                if at > 0 {
-                    list.push(',');
-                }
-                let _ = write!(list, "[{},{},{}]", spot.row, spot.off, spot.len);
-            }
-            list.push(']');
-            let statements = [SqlQuery {
-                sql: self.statements().indexed,
-                params: vec![SqlParam::Text(&list)],
-            }];
-            let mut seq = head.last + 1 - spots.len() as u64;
-            let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
-                sink.gate(seq, &blob(rows, columns, 0)?)?;
-                seq += 1;
-                Ok(())
-            };
-            self.stream(SqlAccess::Read, "mws_shard_live", &statements, &mut gates)
-                .await?;
-            if seq != head.last + 1 {
-                return Err(invalid(format!(
-                    "the indexed live gates end at {} below the head's {}",
-                    seq - 1,
-                    head.last
-                )));
-            }
-            return Ok(head);
-        }
-        let key = path(session.key());
-        let statements = [SqlQuery {
-            sql: self.statements().live,
-            params: vec![
-                SqlParam::Text(&key),
-                SqlParam::Int(signed(tip.row)),
-                SqlParam::Int(signed(first)),
-            ],
-        }];
-        let mut expected = first;
-        let mut spots = Vector::new();
-        let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
-            let seq = unsigned(int(columns, 0)?);
-            if seq != expected {
-                return Err(invalid(format!(
-                    "the live gates skip from {expected} to {seq}"
-                )));
-            }
-            sink.gate(seq, &blob(rows, columns, 1)?)?;
-            spots.push_back(Spot {
-                len: unsigned(int(columns, 4)?),
-                off: unsigned(int(columns, 3)?),
-                row: unsigned(int(columns, 2)?),
-            });
-            expected += 1;
-            Ok(())
-        };
-        self.stream(SqlAccess::Read, "mws_shard_live", &statements, &mut gates)
-            .await?;
-        if expected != head.last + 1 {
-            return Err(invalid(format!(
-                "the live gates end at {} below the head's {}",
-                expected - 1,
-                head.last
-            )));
-        }
         let key = session.key();
-        self.state.update(|state| {
-            if let Loaded::Warm(warm) = &mut state.loaded
-                && warm.tips.get(&key).is_some_and(|now| now.last == head.last)
-            {
-                warm.index.insert(key, spots.clone());
+        let live = head.last + 1 - head.first();
+        loop {
+            let (segments, layout, indexed) = self.view(key).await?;
+            let mut emitted = 0;
+            let read = match indexed.filter(|spots| {
+                spots.len() as u64 == live || sim::mutated(Mutation::ShardIndexStale)
+            }) {
+                Some(spots) => self
+                    .live_indexed(head, &spots, &segments, sink, &mut emitted)
+                    .await
+                    .map(|()| None),
+                None => {
+                    self.live_walk(key, tip, head, &segments, sink, &mut emitted)
+                        .await
+                }
+            };
+            match read {
+                Err(_) if emitted == 0 && self.layout() != layout => {}
+                Err(error) => return Err(error),
+                Ok(spots) => {
+                    if let Some(spots) = spots {
+                        self.state.update(|state| {
+                            if let Loaded::Warm(warm) = &mut state.loaded
+                                && warm.tips.get(&key).is_some_and(|now| now.last == head.last)
+                            {
+                                warm.index.insert(key, spots.clone());
+                            }
+                        });
+                    }
+                    return Ok(head);
+                }
             }
-        });
-        Ok(head)
+        }
     }
 
-    async fn chunks_now(
+    async fn chunks_in(
         &self,
-        session: &Session,
-        keys: &[ChunkKey],
-        sink: &mut dyn ChunkSink,
+        seg: u64,
+        key: u64,
+        row: u64,
+        first: u64,
+        list: &str,
+        packed: &mut BTreeMap<u64, Vec<u8>>,
     ) -> Result<(), StoreError> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let tip = self
-            .durable(session.key())
-            .await?
-            .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
-        let mut seqs: Vec<u64> = keys.iter().map(|chunk| chunk.seq).collect();
-        seqs.sort_unstable();
-        seqs.dedup();
-        let mut list = String::from("[");
-        for (at, seq) in seqs.iter().enumerate() {
-            if at > 0 {
-                list.push(',');
-            }
-            let _ = write!(list, "{seq}");
-        }
-        list.push(']');
-        let key = path(session.key());
-        let sql = self.statements();
+        let path = path(key);
+        let table = self.table(seg);
         let params = || {
             vec![
-                SqlParam::Text(&key),
-                SqlParam::Int(signed(tip.row)),
-                SqlParam::Int(signed(tip.head().first())),
-                SqlParam::Text(&list),
+                SqlParam::Text(&path),
+                SqlParam::Int(signed(row)),
+                SqlParam::Int(signed(first)),
+                SqlParam::Text(list),
             ]
         };
         let mut spilled = params();
-        spilled.push(SqlParam::Int(signed(session.key())));
+        spilled.push(SqlParam::Int(signed(key)));
         let statements = [
             SqlQuery {
-                sql: sql.chunked,
+                sql: table.chunked,
                 params: params(),
             },
             SqlQuery {
-                sql: sql.spilled,
+                sql: table.spilled,
                 params: spilled,
             },
         ];
         let rows = self.rows;
-        let mut packed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut collect = |_: usize, columns: &[Option<&[u8]>]| {
             let seq = unsigned(int(columns, 0)?);
             packed
@@ -1053,7 +2192,107 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             &statements,
             &mut collect,
         )
-        .await?;
+        .await
+    }
+
+    async fn chunks_read(
+        &self,
+        key: u64,
+        tip: AgentTip,
+        seqs: &[u64],
+        list: &str,
+        segments: &OrdMap<u64, Segment>,
+    ) -> Result<BTreeMap<u64, Vec<u8>>, StoreError> {
+        let first = tip.head().first();
+        let mut packed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut indexes = BTreeMap::new();
+        let mut row = tip.row;
+        let mut earliest = tip.last + 1;
+        loop {
+            let missing = |packed: &BTreeMap<u64, Vec<u8>>, below: u64| {
+                seqs.iter()
+                    .any(|seq| *seq >= first && *seq < below && !packed.contains_key(seq))
+            };
+            if row == 0 || !missing(&packed, earliest) {
+                return Ok(packed);
+            }
+            let (seg, segment) = segment_of(segments, row)?;
+            match segment.stage {
+                Stage::Expired => {
+                    return Err(StoreError::Compacted {
+                        after: first - 1,
+                        floor: earliest - 1,
+                    });
+                }
+                Stage::Packed => {
+                    let slice = self.slice(row, key, &mut indexes).await?;
+                    let bytes = self
+                        .packs
+                        .get(&slice.name, slice.entry.offset, slice.entry.length)
+                        .await?;
+                    for frame in pack_frames(&bytes, &slice.entry)? {
+                        if frame.seq >= first
+                            && !frame.chunks.is_empty()
+                            && seqs.binary_search(&frame.seq).is_ok()
+                        {
+                            packed.insert(frame.seq, frame.chunks.to_vec());
+                        }
+                    }
+                    if slice.entry.first <= first {
+                        return Ok(packed);
+                    }
+                    earliest = slice.entry.first;
+                    row = slice.entry.prev;
+                }
+                Stage::Live => {
+                    self.chunks_in(seg, key, row, first, list, &mut packed)
+                        .await?;
+                    if !missing(&packed, earliest) {
+                        return Ok(packed);
+                    }
+                    let (seq, prev) = self.step(seg, key, row, first).await?;
+                    if seq <= first {
+                        return Ok(packed);
+                    }
+                    earliest = seq;
+                    row = prev;
+                }
+            }
+        }
+    }
+
+    async fn chunks_now(
+        &self,
+        session: &Session,
+        keys: &[ChunkKey],
+        sink: &mut dyn ChunkSink,
+    ) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let key = session.key();
+        let tip = self
+            .durable(key)
+            .await?
+            .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
+        let mut seqs: Vec<u64> = keys.iter().map(|chunk| chunk.seq).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        let mut list = String::from("[");
+        for (at, seq) in seqs.iter().enumerate() {
+            if at > 0 {
+                list.push(',');
+            }
+            let _ = write!(list, "{seq}");
+        }
+        list.push(']');
+        let packed = loop {
+            let (segments, layout, _) = self.view(key).await?;
+            match self.chunks_read(key, tip, &seqs, &list, &segments).await {
+                Err(_) if self.layout() != layout => {}
+                read => break read?,
+            }
+        };
         let mut framed: BTreeMap<u64, Vec<(Hash, &[u8])>> = BTreeMap::new();
         for (seq, bytes) in &packed {
             framed.insert(

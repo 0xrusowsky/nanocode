@@ -4,7 +4,7 @@ pub const VERSION: u8 = 1;
 
 pub const SHARD_FAMILY: &str = "gatelog_shard";
 
-pub const SHARD_VERSION: u8 = 1;
+pub const SHARD_VERSION: u8 = 2;
 
 const SHARD_RELEASES: [(u8, Option<&str>); 1] = [(SHARD_VERSION, None)];
 
