@@ -36,6 +36,9 @@ const SET_THINKING: Thinking = Thinking::High;
 const SET_EFFORT: &str = "\"effort\":\"high\"";
 const SIDE_QUESTION: &str = "SIDEQUESTION which ledger";
 const CUSTOM_MODEL: &str = "sim-custom";
+const LONG_RESULT: &str = "held ledger line ";
+const LONG_RESULT_REPEATS: usize =
+    nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
 const CONTINUED: &str = "\"previous_response_id\"";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
@@ -72,10 +75,11 @@ pub enum CarryMutation {
     CodexCompactionTurnUncounted,
     CodexSettingsUnrestored,
     CodexContinuationUnrestored,
+    CodexResultUntruncated,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -94,6 +98,7 @@ impl CarryMutation {
         Self::CodexCompactionTurnUncounted,
         Self::CodexSettingsUnrestored,
         Self::CodexContinuationUnrestored,
+        Self::CodexResultUntruncated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -122,6 +127,7 @@ impl CarryMutation {
             Self::CodexCompactionTurnUncounted => "codex_compaction_turn_uncounted",
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
+            Self::CodexResultUntruncated => "codex_result_untruncated",
         }
     }
 
@@ -146,7 +152,8 @@ impl CarryMutation {
             | Self::CodexCompactionUnclassified
             | Self::CodexCompactionTurnUncounted
             | Self::CodexSettingsUnrestored
-            | Self::CodexContinuationUnrestored => nanocode_durability::sim::Mutation::None,
+            | Self::CodexContinuationUnrestored
+            | Self::CodexResultUntruncated => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -181,6 +188,9 @@ impl CarryMutation {
             }
             Self::CodexContinuationUnrestored => {
                 nanocode_backend_codex::sim::Mutation::ContinuationUnrestored
+            }
+            Self::CodexResultUntruncated => {
+                nanocode_backend_codex::sim::Mutation::ResultUntruncated
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -265,6 +275,7 @@ struct Wire {
     entered: AtomicBool,
     released: AtomicBool,
     calls: AtomicU64,
+    long: AtomicBool,
 }
 
 impl Wire {
@@ -301,6 +312,9 @@ impl nanocode::FunctionHandler for Hold {
             self.0.entered.store(true, Ordering::Release);
             while !self.0.released.load(Ordering::Acquire) {
                 nanocode_platform::sleep(POLL).await;
+            }
+            if self.0.long.load(Ordering::Acquire) {
+                return Ok(Value::String(LONG_RESULT.repeat(LONG_RESULT_REPEATS)));
             }
             Ok(Value::String("held".to_owned()))
         })
@@ -626,7 +640,8 @@ async fn carry_turn(
         | CarryMutation::CodexCompactionUnclassified
         | CarryMutation::CodexCompactionTurnUncounted
         | CarryMutation::CodexSettingsUnrestored
-        | CarryMutation::CodexContinuationUnrestored => {
+        | CarryMutation::CodexContinuationUnrestored
+        | CarryMutation::CodexResultUntruncated => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -936,6 +951,7 @@ async fn epoch_work(
     )?;
     let at = *seen.stage.get();
     let receipts = !case.store.facts_only();
+    wire.long.store(case.store.facts_only(), Ordering::Release);
     let agent = open(
         &runtime,
         case.backend,

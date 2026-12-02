@@ -55,6 +55,47 @@ fn owned(
     .map(Some)
 }
 
+fn bounded(
+    facts: &[(u64, StoredFact)],
+    digests: &[Digest],
+    blobs: &std::collections::BTreeMap<Digest, Box<RawValue>>,
+) -> Result<(), String> {
+    let mut tokens = None;
+    for (seq, fact) in facts {
+        match fact {
+            Fact::Decision(Decision::Backend(decision)) => {
+                if let Ok(Value::Object(tagged)) = serde_json::from_str::<Value>(decision.get())
+                    && let Some(limit) = tagged
+                        .get("template")
+                        .and_then(|template| template.get("tool_output_tokens"))
+                        .and_then(Value::as_u64)
+                {
+                    tokens = usize::try_from(limit).ok();
+                }
+            }
+            Fact::EffectResult(result) => {
+                let output = crate::claudefacts::json(&result.output, digests, blobs)
+                    .ok_or("codex_result_blob_missing: a tool result names a blob the log lacks")?;
+                let wire: Value = serde_json::from_str(output.get())
+                    .map_err(|error| format!("codex_result_unreadable: {error}"))?;
+                let (Some(text), Some(tokens)) = (wire["output"].as_str(), tokens) else {
+                    continue;
+                };
+                let body = nanocode_backend_codex::client::FunctionOutputBody::Text(text.into());
+                if nanocode_backend_codex::client::session::truncated_output(&body, tokens).is_some()
+                {
+                    return Err(format!(
+                        "codex_result_untruncated: fact {seq} writes a {} byte tool result that its {tokens} token limit truncates before it enters the context",
+                        text.len()
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub struct Gated {
     pub compactions: u64,
     pub gates: u64,
@@ -436,6 +477,7 @@ pub async fn check(
         checked.matched += 1;
     }
     if exact {
+        bounded(&facts, &digests, blobs)?;
         let tools = facts
             .iter()
             .filter_map(|(_, fact)| match fact {

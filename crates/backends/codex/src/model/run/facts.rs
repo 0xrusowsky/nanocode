@@ -333,17 +333,38 @@ pub(super) async fn fact_result(
     };
     let id = completed.call_id.clone();
     let only = facts.keeps_only_facts();
-    let open = facts
+    let (open, tokens) = facts
         .read(move |fold| {
-            fold.open_call(&id)
-                .is_some_and(|call| (call.intended || only) && !call.output)
+            (
+                fold.open_call(&id)
+                    .is_some_and(|call| (call.intended || only) && !call.output),
+                fold.tool_output_tokens(),
+            )
         })
         .await?;
     if !open {
         return Ok(());
     }
+    let output = match &completed.output {
+        nanocode_code_mode::contract::ToolOutputBody::Text(text)
+            if only && !crate::sim::mutated(crate::sim::Mutation::ResultUntruncated) =>
+        {
+            crate::client::session::truncated_output(
+                &crate::client::FunctionOutputBody::Text(text.as_str().into()),
+                tokens,
+            )
+            .and_then(|truncated| match truncated {
+                crate::client::FunctionOutputBody::Text(text) => {
+                    Some(nanocode_code_mode::contract::ToolOutputBody::Text(text.into()))
+                }
+                crate::client::FunctionOutputBody::Content(_) => None,
+            })
+            .unwrap_or_else(|| completed.output.clone())
+        }
+        _ => completed.output.clone(),
+    };
     let wire = ToolOutputWire {
-        output: completed.output.clone(),
+        output,
         success: completed.success,
         structured_result: None,
         metadata: completed.metadata.clone(),

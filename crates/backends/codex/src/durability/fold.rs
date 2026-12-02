@@ -396,6 +396,10 @@ impl CodexFold {
         self.history.iter().rev().find(answers)
     }
 
+    pub(crate) fn tool_output_tokens(&self) -> usize {
+        self.tokens()
+    }
+
     fn tokens(&self) -> usize {
         self.template
             .as_ref()
