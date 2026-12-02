@@ -989,6 +989,10 @@ default_table='
 1 canary_backend_facts_images_kept_as_blobs canary:20 --scenario backend_facts --mutation images_kept_as_blobs
 1 canary_backend_facts_receipts_below_window canary:20 --scenario backend_facts --mutation receipts_below_window
 1 canary_backend_facts_compaction_forgets_lasting canary:20 --scenario backend_facts --mutation compaction_forgets_lasting
+1 canary_backend_facts_escalation_replay_skipped canary:20 --scenario backend_facts --mutation escalation_replay_skipped
+1 canary_backend_facts_summary_refusal_forgotten canary:20 --scenario backend_facts --mutation summary_refusal_forgotten
+1 canary_backend_facts_compaction_pace_unrestored canary:20 --scenario backend_facts --mutation compaction_pace_unrestored
+1 canary_backend_facts_compaction_before_replay canary:20 --scenario backend_facts --mutation compaction_before_replay
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored

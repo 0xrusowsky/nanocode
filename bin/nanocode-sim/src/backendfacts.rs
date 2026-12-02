@@ -74,10 +74,14 @@ pub enum BackendFactsMutation {
     ImagesKeptAsBlobs,
     ReceiptsBelowWindow,
     CompactionForgetsLasting,
+    EscalationReplaySkipped,
+    SummaryRefusalForgotten,
+    CompactionPaceUnrestored,
+    CompactionBeforeReplay,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 23] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -97,6 +101,10 @@ impl BackendFactsMutation {
         Self::ImagesKeptAsBlobs,
         Self::ReceiptsBelowWindow,
         Self::CompactionForgetsLasting,
+        Self::EscalationReplaySkipped,
+        Self::SummaryRefusalForgotten,
+        Self::CompactionPaceUnrestored,
+        Self::CompactionBeforeReplay,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -121,6 +129,10 @@ impl BackendFactsMutation {
             Self::ImagesKeptAsBlobs => "images_kept_as_blobs",
             Self::ReceiptsBelowWindow => "receipts_below_window",
             Self::CompactionForgetsLasting => "compaction_forgets_lasting",
+            Self::EscalationReplaySkipped => "escalation_replay_skipped",
+            Self::SummaryRefusalForgotten => "summary_refusal_forgotten",
+            Self::CompactionPaceUnrestored => "compaction_pace_unrestored",
+            Self::CompactionBeforeReplay => "compaction_before_replay",
         }
     }
 
@@ -930,6 +942,22 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::CompactionForgetsLasting => (
             nanocode::claude::sim::Mutation::CompactionForgetsLasting,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::EscalationReplaySkipped => (
+            nanocode::claude::sim::Mutation::EscalationReplaySkipped,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SummaryRefusalForgotten => (
+            nanocode::claude::sim::Mutation::SummaryRefusalForgotten,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionPaceUnrestored => (
+            nanocode::claude::sim::Mutation::CompactionPaceUnrestored,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionBeforeReplay => (
+            nanocode::claude::sim::Mutation::CompactionBeforeReplay,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (

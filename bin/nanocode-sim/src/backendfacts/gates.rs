@@ -60,6 +60,7 @@ const MAX_ROUNDS: u64 = 4;
 const COMPACT_ODDS: u64 = 4;
 const COMPACTED_GATE: usize = 2;
 const COMPACTED_ROUNDS: u64 = 2;
+const COMPACTED_MAX_ROUNDS: u64 = 8;
 const THOUGHT: &str = "weighing the next gated round";
 const SIGNATURE: &str = "sig-gated-round";
 const SEEN_TURNS: u64 = 1;
@@ -642,8 +643,24 @@ fn reference(seed: u64, clock: &Arc<Clock>, shared: &Arc<Shared>) -> Result<Vec<
     }
 }
 
-fn resumed_matches(shape: &str, live: &[String], resumed: &[String]) -> Result<(), String> {
-    if let Some((index, (live, resumed))) = live
+fn resumed_matches(
+    shape: &str,
+    live: &[String],
+    resumed: &[String],
+    (crash, compact): (usize, bool),
+) -> Result<(), String> {
+    let Some(from) = live
+        .len()
+        .checked_sub(resumed.len())
+        .filter(|from| *from == crash || (compact && *from < crash))
+    else {
+        return Err(format!(
+            "claude_gates_resumed_requests: the resumed turn ({shape}) sent {} requests where the uncrashed turn sent {} from the crash on",
+            resumed.len(),
+            live.len() - crash
+        ));
+    };
+    if let Some((index, (live, resumed))) = live[from..]
         .iter()
         .zip(resumed)
         .enumerate()
@@ -651,19 +668,22 @@ fn resumed_matches(shape: &str, live: &[String], resumed: &[String]) -> Result<(
     {
         let at = first_difference(live.as_bytes(), resumed.as_bytes());
         return Err(format!(
-            "claude_gates_resumed_requests: resumed request {index} ({shape}) differs from the uncrashed turn's at byte {at}: live {:?} resumed {:?}",
+            "claude_gates_resumed_requests: resumed request {index} ({shape}) differs from the uncrashed turn's request {} at byte {at}: live {:?} resumed {:?}",
+            from + index,
             &live[at.saturating_sub(120)..(at + 120).min(live.len())],
             &resumed[at.saturating_sub(120)..(at + 120).min(resumed.len())]
         ));
     }
-    if live.len() != resumed.len() {
-        return Err(format!(
-            "claude_gates_resumed_requests: the resumed turn ({shape}) sent {} requests where the uncrashed turn sent {}",
-            resumed.len(),
-            live.len()
-        ));
-    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Draws {
+    rounds: u64,
+    reads: bool,
+    compact: bool,
+    receipts: bool,
+    escalate: bool,
 }
 
 pub(super) fn run(seed: u64) -> Result<u64, String> {
@@ -671,110 +691,153 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
     let clock = Clock::new();
     let mut rng = Rng::derive(seed, SCOPE);
     let compact = rng.below(COMPACT_ODDS) != 0;
-    let fewest = if compact { COMPACTED_ROUNDS } else { 1 };
-    let rounds = fewest + rng.below(MAX_ROUNDS + 1 - fewest);
-    let reads = rng.below(2) == 1;
-    let receipts = !compact || rng.below(2) == 1;
-    let escalate = compact && rng.below(2) == 1;
+    let (fewest, most) = if compact {
+        (COMPACTED_ROUNDS, COMPACTED_MAX_ROUNDS)
+    } else {
+        (1, MAX_ROUNDS)
+    };
+    let draws = Draws {
+        rounds: fewest + rng.below(most + 1 - fewest),
+        reads: rng.below(2) == 1,
+        compact,
+        receipts: !compact || rng.below(COMPACT_ODDS) != 0,
+        escalate: rng.below(COMPACT_ODDS) != 0,
+    };
     crate::host::entered(seed, &clock, || {
         let live = reference(
             seed,
             &clock,
-            &Shared::new(rounds, reads, compact, receipts, escalate),
+            &Shared::new(
+                draws.rounds,
+                draws.reads,
+                draws.compact,
+                draws.receipts,
+                draws.escalate,
+            ),
         )?;
         let settled = live
             .iter()
-            .rposition(|body| compacting(body))
+            .position(|body| compacting(body))
             .map_or(0, |at| at + COMPACTED_GATE);
-        let late = rng.below(2) == 1;
-        let (from, span) = match live.len().checked_sub(settled) {
-            Some(after) if after > 0 && late => (settled, after),
-            _ => (0, live.len()),
-        };
-        let crash =
-            from + usize::try_from(rng.below(span as u64)).expect("a request index fits usize");
-        let shape = format!(
-            "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}",
+        let mut crashes = vec![
+            usize::try_from(rng.below(live.len() as u64)).expect("a request index fits usize"),
+        ];
+        crashes.extend(
             live.len()
+                .checked_sub(settled)
+                .filter(|after| *after > 0 && settled > 0)
+                .map(|after| {
+                    settled
+                        + usize::try_from(rng.below(after as u64))
+                            .expect("a request index fits usize")
+                }),
         );
-        let shared = Shared::new(rounds, reads, compact, receipts, escalate);
-        let gates = Arc::new(MemoryGates::new());
-        let held = Wire {
-            shared: Arc::clone(&shared),
-            epoch: 0,
-            hold: Some(crash),
-        };
-        let first = epoch(seed, &clock, &gates, held, CRASH_AFTER);
-        if first != (Ended::Crashed, None) {
-            return Err(format!(
-                "the gated Claude turn never crashed ({shape}): {first:?}"
-            ));
-        }
-        let sent = shared.bodies.read(Vec::len);
-        let expected = refold(seed, &clock, &gates, &shared)?.request;
-        let resumed = Wire {
-            shared: Arc::clone(&shared),
-            epoch: 1,
-            hold: None,
-        };
-        match epoch(seed, &clock, &gates, resumed, RESPONSE_TIMEOUT) {
-            (Ended::Finished, Some(Ok(text))) if text == DONE => {}
-            outcome => {
-                return Err(format!(
-                    "the resumed gated Claude turn ({shape}): {outcome:?}"
-                ));
-            }
-        }
-        let bodies = shared.bodies.read(Clone::clone);
-        let resent = bodies
-            .get(sent)
-            .ok_or("the resumed turn sent no model request")?;
-        if let Some(expected) = expected.as_ref().filter(|expected| !open_round(expected))
-            && expected.as_slice() != resent.as_bytes()
-        {
-            let at = first_difference(expected, resent.as_bytes());
-            return Err(format!(
-                "claude_gates_resume_render: the first request after a crash ({shape}) differs from the refolded gate log at byte {at}: refolded {:?} sent {:?}",
-                String::from_utf8_lossy(
-                    &expected[at.saturating_sub(120)..(at + 120).min(expected.len())]
-                ),
-                &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
-            ));
-        }
-        if !compact {
-            resumed_matches(&shape, &live[crash..], &bodies[sent..])?;
-        }
-        let resent: Value = serde_json::from_str(resent).map_err(|error| error.to_string())?;
-        let crashed = crashed_looks(&resent);
-        if crashed > 0 {
-            return Err(format!(
-                "claude_gates_read_rerun: the first request after a crash ({shape}) reports {crashed} read-only calls as interrupted instead of running them again"
-            ));
-        }
-        let last = bodies.last().ok_or("no model request")?;
-        let prompts = last.matches(PROMPT).count();
-        if prompts != 1 && !last.contains(CONTINUED) {
-            return Err(format!(
-                "claude_gates_prompt_once: the last request ({shape}) holds the prompt {prompts} times"
-            ));
-        }
-        let runs = shared.runs.load(Ordering::Acquire);
-        if runs > rounds {
-            return Err(format!(
-                "claude_gates_effect_once: {runs} tool runs for {rounds} tool calls ({shape})"
-            ));
-        }
-        let ended = refold(seed, &clock, &gates, &shared)?;
-        if ended.request.as_deref().is_some_and(compacted)
-            && ended.reads.gates >= ended.meter.appends
-        {
-            return Err(format!(
-                "claude_gates_compaction_root: a compacted session ({shape}) reopens by reading {} of its {} gates",
-                ended.reads.gates, ended.meter.appends
-            ));
-        }
-        Ok(bodies
-            .iter()
-            .fold(FNV_OFFSET, |digest, body| fnv(digest, body.as_bytes())))
+        crashes.extend(live.iter().position(|body| body.contains(ESCALATED)));
+        crashes.sort_unstable();
+        crashes.dedup();
+        crashes.into_iter().try_fold(FNV_OFFSET, |digest, crash| {
+            crash_and_resume(seed, &clock, &live, crash, draws)
+                .map(|sent| fnv(digest, &sent.to_le_bytes()))
+        })
     })
+}
+
+fn crash_and_resume(
+    seed: u64,
+    clock: &Arc<Clock>,
+    live: &[String],
+    crash: usize,
+    draws: Draws,
+) -> Result<u64, String> {
+    let Draws {
+        rounds,
+        reads,
+        compact,
+        receipts,
+        escalate,
+    } = draws;
+    let shape = format!(
+        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}",
+        live.len()
+    );
+    let shared = Shared::new(rounds, reads, compact, receipts, escalate);
+    let gates = Arc::new(MemoryGates::new());
+    let held = Wire {
+        shared: Arc::clone(&shared),
+        epoch: 0,
+        hold: Some(crash),
+    };
+    let first = epoch(seed, clock, &gates, held, CRASH_AFTER);
+    if first != (Ended::Crashed, None) {
+        return Err(format!(
+            "the gated Claude turn never crashed ({shape}): {first:?}"
+        ));
+    }
+    let sent = shared.bodies.read(Vec::len);
+    let expected = refold(seed, clock, &gates, &shared)?.request;
+    let resumed = Wire {
+        shared: Arc::clone(&shared),
+        epoch: 1,
+        hold: None,
+    };
+    match epoch(seed, clock, &gates, resumed, RESPONSE_TIMEOUT) {
+        (Ended::Finished, Some(Ok(text))) if text == DONE => {}
+        outcome => {
+            return Err(format!(
+                "the resumed gated Claude turn ({shape}): {outcome:?}"
+            ));
+        }
+    }
+    let bodies = shared.bodies.read(Clone::clone);
+    let resent = bodies
+        .get(sent)
+        .ok_or("the resumed turn sent no model request")?;
+    if let Some(expected) = expected.as_ref().filter(|expected| !open_round(expected))
+        && expected.as_slice() != resent.as_bytes()
+    {
+        let at = first_difference(expected, resent.as_bytes());
+        return Err(format!(
+            "claude_gates_resume_render: the first request after a crash ({shape}) differs from the refolded gate log at byte {at}: refolded {:?} sent {:?}",
+            String::from_utf8_lossy(
+                &expected[at.saturating_sub(120)..(at + 120).min(expected.len())]
+            ),
+            &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
+        ));
+    }
+    if !bodies[sent..]
+        .iter()
+        .any(|body| body.contains(HOST_CRASHED))
+    {
+        resumed_matches(&shape, live, &bodies[sent..], (crash, compact))?;
+    }
+    let resent: Value = serde_json::from_str(resent).map_err(|error| error.to_string())?;
+    let crashed = crashed_looks(&resent);
+    if crashed > 0 {
+        return Err(format!(
+            "claude_gates_read_rerun: the first request after a crash ({shape}) reports {crashed} read-only calls as interrupted instead of running them again"
+        ));
+    }
+    let last = bodies.last().ok_or("no model request")?;
+    let prompts = last.matches(PROMPT).count();
+    if prompts != 1 && !last.contains(CONTINUED) {
+        return Err(format!(
+            "claude_gates_prompt_once: the last request ({shape}) holds the prompt {prompts} times"
+        ));
+    }
+    let runs = shared.runs.load(Ordering::Acquire);
+    if runs > rounds {
+        return Err(format!(
+            "claude_gates_effect_once: {runs} tool runs for {rounds} tool calls ({shape})"
+        ));
+    }
+    let ended = refold(seed, clock, &gates, &shared)?;
+    if ended.request.as_deref().is_some_and(compacted) && ended.reads.gates >= ended.meter.appends {
+        return Err(format!(
+            "claude_gates_compaction_root: a compacted session ({shape}) reopens by reading {} of its {} gates",
+            ended.reads.gates, ended.meter.appends
+        ));
+    }
+    Ok(bodies
+        .iter()
+        .fold(FNV_OFFSET, |digest, body| fnv(digest, body.as_bytes())))
 }

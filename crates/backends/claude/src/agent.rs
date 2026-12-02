@@ -3129,6 +3129,8 @@ struct Conversation {
     deferred: Option<durable::Deferred>,
     #[serde(skip)]
     unresolved: Option<Box<crate::MessageResponse>>,
+    #[serde(skip)]
+    summary_refused: bool,
 }
 impl Conversation {
     const CODE_CALL_ROUNDS: usize = 256;

@@ -3572,12 +3572,16 @@ impl ClaudeBuilder {
         conversation.effort_pin = effort_pin;
         conversation.fallback_latch = course.fallback_latch;
         conversation.escalated = course.escalated;
+        conversation.summary_refused = course.summary_refused
+            && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
         if let Some(tokens) = active_context_tokens {
             conversation.active_context_tokens = tokens;
         }
         conversation.auto_compaction_suppressed |= suppressed;
-        conversation.rapid_compactions = rapid_compactions;
-        conversation.rounds_since_compaction = rounds_since_compaction;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionPaceUnrestored) {
+            conversation.rapid_compactions = rapid_compactions;
+            conversation.rounds_since_compaction = rounds_since_compaction;
+        }
         if !crate::sim::mutated(crate::sim::Mutation::TokensAnchorUnrestored) {
             conversation.tokens_anchor = tokens_anchor;
         }
@@ -3621,6 +3625,7 @@ impl State {
             fallback_latch: conversation.fallback_latch.clone(),
             escalated: conversation.escalated,
             tool_error_streak: conversation.tool_error_streak,
+            summary_refused: self.summary_refused.load(Ordering::SeqCst),
         };
         let tasks = self
             .task_snapshot()?

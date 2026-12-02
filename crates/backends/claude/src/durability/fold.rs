@@ -143,6 +143,8 @@ struct Answered {
     at: usize,
     tools: bool,
     tokens: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    coursed: bool,
 }
 
 pub(crate) enum SteerReceipt<'a> {
@@ -574,11 +576,21 @@ impl ClaudeFold {
                 .map(|template| template.request.model.clone()),
             summary: self.summary(),
             tokens: self.answered.map_or(0, |answered| answered.tokens),
-            settled: matches!(self.phase, Phase::Ready)
-                && self.answered.is_some_and(|answered| {
-                    answered.tools && self.messages.len() == answered.at + SETTLED_ROUND
-                }),
+            settled: self.settled(),
         }
+    }
+
+    fn settled(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+            && self.answered.is_some_and(|answered| {
+                answered.tools
+                    && !answered.coursed
+                    && self.messages.len() == answered.at + SETTLED_ROUND
+            })
+    }
+
+    fn replays(&self) -> bool {
+        self.open.is_some() && (matches!(self.phase, Phase::Tools { .. }) || self.settled())
     }
 
     fn summary(&self) -> Option<String> {
@@ -883,6 +895,7 @@ impl ClaudeFold {
                         .saturating_add(usage.cache_read_input_tokens)
                         .saturating_add(usage.cache_creation_input_tokens)
                         .saturating_add(usage.output_tokens),
+                    coursed: false,
                 });
                 if let Some(open) = &mut self.open
                     && open.turn == out.turn
@@ -1335,6 +1348,9 @@ impl ClaudeFold {
                 "a rendered Claude tool result arrived outside a tool round",
             )),
             (ClaudeDecision::Course(course), _) => {
+                if let Some(answered) = &mut self.answered {
+                    answered.coursed = true;
+                }
                 self.course = course.clone();
                 Ok(())
             }
@@ -1479,6 +1495,8 @@ pub struct ClaudeCourse {
     pub(crate) escalated: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) tool_error_streak: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) summary_refused: bool,
 }
 
 impl ClaudeCourse {
@@ -1569,13 +1587,12 @@ impl ClaudeFold {
                 &self.open,
             ) {
                 (true, _) => Some(self.context_tokens(&self.messages)),
-                (false, None) => Some(self.context()),
-                (false, Some(_)) => None,
+                (false, _) => Some(self.context()),
             },
             tokens_anchor: self.open.as_ref().map_or(0, |open| open.anchor),
             suppressed: self.continuing,
             rapid_compactions: self.rapid,
-            rounds_since_compaction: self.rounds,
+            rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),
             tasks: self.tasks.clone(),
             code_rounds: self.code_calls.rounds.iter().cloned().collect(),
             code_omitted: self.code_calls.omitted,

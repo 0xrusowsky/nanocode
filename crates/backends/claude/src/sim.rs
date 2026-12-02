@@ -53,6 +53,10 @@ pub enum Mutation {
     FactsSteerFoldIgnored,
     FactsPlacedSteerCarried,
     FactsSteersUnconsumed,
+    EscalationReplaySkipped,
+    SummaryRefusalForgotten,
+    CompactionPaceUnrestored,
+    CompactionBeforeReplay,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -439,6 +439,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
     let restore_span =
         nanocode_trace::info_span!(target: "nanocode", "claude.build.restore").entered();
     let mut restored = builder.restored.unwrap_or_default();
+    let summary_refused = restored.conversation.summary_refused;
     restored
         .developer_notices
         .extend(std::mem::take(&mut builder.initial_developer_notices));
@@ -697,7 +698,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         sent_prefix: Atom::default(),
         offered: std::sync::OnceLock::new(),
         boundary_stale: AtomicBool::new(false),
-        summary_refused: AtomicBool::new(false),
+        summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,
         session: crate::session::Session::spawn()?,
         idle: Notify::new(),

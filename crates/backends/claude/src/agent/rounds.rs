@@ -344,6 +344,11 @@ pub(super) fn run_rounds<'a>(
             }
             if !replaying_boundary
                 && index > 0
+                && (cursor
+                    .unresolved
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at != index)
+                    || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
                 && conversation.allows_auto_compaction()
                 && !conversation.messages.is_empty()
                 && conversation.active_context_tokens >= cursor.threshold
@@ -684,7 +689,8 @@ pub(super) fn run_rounds<'a>(
                 conversation.recovery_notices.push(upgrade.notice);
             }
             let record = response.record;
-            let replayed = response.replayed;
+            let skips = response.replayed
+                && crate::sim::mutated(crate::sim::Mutation::EscalationReplaySkipped);
             let mut response = response.message;
             let assistant = Message {
                 role: Role::Assistant,
@@ -1199,7 +1205,7 @@ pub(super) fn run_rounds<'a>(
             pending.push(assistant.clone());
             if has_tool_calls {
                 let results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
-                if state.escalation.is_some() && !conversation.escalated && !replayed {
+                if state.escalation.is_some() && !conversation.escalated && !skips {
                     for result in &results {
                         conversation.tool_error_streak = match result {
                             ContentBlock::ToolResult {
@@ -1293,7 +1299,7 @@ pub(super) fn run_rounds<'a>(
 
                 if let Some(escalation) = &state.escalation
                     && !conversation.escalated
-                    && !replayed
+                    && !skips
                     && state.lineage.root_session_id == state.session_id
                     && escalation.trigger.due(
                         conversation.tool_error_streak,
