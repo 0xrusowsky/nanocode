@@ -194,7 +194,9 @@ impl<F> CodexBuilder<F> {
         notice: String,
     ) -> AgentResult<(Self, Arc<AtomicBool>, JournalSeed)> {
         let state_id = state.state_id().to_owned();
-        let folded = match state.facts_only() {
+        let folded = match state.facts_only()
+            && !crate::sim::mutated(crate::sim::Mutation::DeferredJournalOnStore)
+        {
             true => Some(Folded::open(state).await?),
             false => None,
         };

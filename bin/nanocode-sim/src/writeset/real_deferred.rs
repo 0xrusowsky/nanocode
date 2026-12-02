@@ -25,6 +25,7 @@ use nanocode_agent::configuration::{
     HostServices, NativeDefaults, RuntimeBackend, RuntimeDefaults,
 };
 use nanocode_agent_core::{Agent, AgentHandle, BackendId, backend::BackendFuture};
+use nanocode_backend_codex::durability::{CodexExtract, CodexFold};
 use nanocode_durability_core::{DurableFold, StoreError, StoreFuture, fold_facts};
 use nanocode_gatelog::{
     AtRisk, ChunkKey, ChunkSink, Codec, Content, ENTRY_HEADER_MAX, Encoded, Entry,
@@ -57,7 +58,61 @@ pub const COVERAGE: &[&str] = &[
     "deferred_receipt_recovered",
     "deferred_not_dispatched",
     "deferred_crash_after_run",
+    "deferred_codex_crash_before_gate",
+    "deferred_codex_crash_after_gate",
+    "deferred_codex_crash_before_facts",
+    "deferred_codex_reopened_from_fold",
+    "deferred_codex_unknown_outcome",
+    "deferred_codex_read_rerun",
+    "deferred_codex_reply_kept",
+    "deferred_codex_receipt_recovered",
+    "deferred_codex_not_dispatched",
+    "deferred_codex_crash_after_run",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Claude,
+    Codex,
+}
+
+const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Codex];
+
+impl Backend {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    const fn keeps_one_prompt(self) -> bool {
+        matches!(self, Self::Claude)
+    }
+
+    const fn reruns_undispatched(self) -> bool {
+        matches!(self, Self::Claude)
+    }
+
+    fn point(self, point: &'static str) -> &'static str {
+        if self == Self::Claude {
+            return point;
+        }
+        match point {
+            "deferred_crash_before_gate" => "deferred_codex_crash_before_gate",
+            "deferred_crash_after_gate" => "deferred_codex_crash_after_gate",
+            "deferred_crash_before_facts" => "deferred_codex_crash_before_facts",
+            "deferred_reopened_from_fold" => "deferred_codex_reopened_from_fold",
+            "deferred_unknown_outcome" => "deferred_codex_unknown_outcome",
+            "deferred_read_rerun" => "deferred_codex_read_rerun",
+            "deferred_reply_kept" => "deferred_codex_reply_kept",
+            "deferred_receipt_recovered" => "deferred_codex_receipt_recovered",
+            "deferred_not_dispatched" => "deferred_codex_not_dispatched",
+            "deferred_crash_after_run" => "deferred_codex_crash_after_run",
+            other => other,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
@@ -65,13 +120,15 @@ pub enum Mutation {
     JournalOnStore,
     RoundNoticeDropped,
     AnchorUnrestored,
+    CodexJournalOnStore,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::NoticeReopened,
     Mutation::JournalOnStore,
     Mutation::RoundNoticeDropped,
     Mutation::AnchorUnrestored,
+    Mutation::CodexJournalOnStore,
 ];
 
 impl Mutation {
@@ -81,13 +138,14 @@ impl Mutation {
             Self::JournalOnStore => "deferred_journal_on_store",
             Self::RoundNoticeDropped => "deferred_round_notice_dropped",
             Self::AnchorUnrestored => "deferred_anchor_unrestored",
+            Self::CodexJournalOnStore => "deferred_codex_journal_on_store",
         }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
             Self::NoticeReopened => Invariant::D2,
-            Self::JournalOnStore => Invariant::D6,
+            Self::JournalOnStore | Self::CodexJournalOnStore => Invariant::D6,
             Self::RoundNoticeDropped | Self::AnchorUnrestored => Invariant::D5,
         }
     }
@@ -98,6 +156,19 @@ impl Mutation {
             Self::JournalOnStore => nanocode::claude::sim::Mutation::DeferredJournalOnStore,
             Self::RoundNoticeDropped => nanocode::claude::sim::Mutation::SettledRoundUnreplayed,
             Self::AnchorUnrestored => nanocode::claude::sim::Mutation::TokensAnchorUnrestored,
+            Self::CodexJournalOnStore => nanocode::claude::sim::Mutation::None,
+        }
+    }
+
+    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
+        match self {
+            Self::CodexJournalOnStore => {
+                nanocode_backend_codex::sim::Mutation::DeferredJournalOnStore
+            }
+            Self::NoticeReopened
+            | Self::JournalOnStore
+            | Self::RoundNoticeDropped
+            | Self::AnchorUnrestored => nanocode_backend_codex::sim::Mutation::None,
         }
     }
 }
@@ -105,6 +176,11 @@ impl Mutation {
 const SCOPE: &str = "write-set-deferred";
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e54";
 const MODEL: &str = "claude-haiku-5-5";
+const BASE_URL: &str = "http://model.sim/v1";
+const CODEX_STORED: bool = false;
+const MINTED: &str = "msg_";
+const UUID: usize = 36;
+const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
 const TOOL: &str = "act";
 const DONE: &str = "done";
 const NOTICE: &str = "Runner mounts currently available: /sim-runner (mode: Alongside, tools: 1).";
@@ -159,14 +235,32 @@ fn request_id(turn: u64) -> String {
 }
 
 fn results(body: &Value) -> u64 {
-    body["messages"]
+    let claude = body["messages"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|message| message["content"].as_array())
         .flatten()
         .filter(|block| block["type"] == "tool_result")
-        .count() as u64
+        .count();
+    let codex = body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "function_call_output")
+        .count();
+    (claude + codex) as u64
+}
+
+impl Shared {
+    fn answered(&self, text: String) -> (u64, u64) {
+        let body: Value = serde_json::from_str(&text).expect("the model gets a JSON request");
+        let turn = self.turn.load(Ordering::Acquire);
+        let answered = results(&body).saturating_sub(self.before(turn));
+        self.bodies
+            .update(|bodies| bodies.push((turn, answered, text.clone())));
+        (turn, answered)
+    }
 }
 
 struct Wire(Arc<Shared>);
@@ -175,13 +269,8 @@ impl HttpTransport for Wire {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
             let text = String::from_utf8_lossy(request.body.as_bytes()).into_owned();
-            let body: Value = serde_json::from_str(&text).expect("Claude sends a JSON request");
             let shared = &self.0;
-            let turn = shared.turn.load(Ordering::Acquire);
-            let answered = results(&body).saturating_sub(shared.before(turn));
-            shared
-                .bodies
-                .update(|bodies| bodies.push((turn, answered, text.clone())));
+            let (turn, answered) = shared.answered(text);
             let message = format!("msg_{turn}_{answered}");
             let sse = if answered < shared.rounds_of(turn) {
                 let input = json!({"turn": turn, "round": answered}).to_string();
@@ -205,6 +294,65 @@ impl HttpTransport for Wire {
                 nanocode_http::types::StatusCode::OK,
                 crate::memory::event_stream(),
                 Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+            ))
+        })
+    }
+}
+
+struct CodexWire(Arc<Shared>);
+
+impl nanocode::http::Layer for CodexWire {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let body = request.body.collect().await?;
+            drop(request);
+            let shared = &self.0;
+            let (turn, answered) = shared.answered(String::from_utf8_lossy(&body).into_owned());
+            let id = format!("resp_{turn}_{answered}");
+            let item = if answered < shared.rounds_of(turn) {
+                json!({
+                    "type": "function_call",
+                    "id": format!("fc_{turn}_{answered}"),
+                    "call_id": format!("call_{turn}_{answered}"),
+                    "name": TOOL,
+                    "arguments": json!({"turn": turn, "round": answered}).to_string(),
+                })
+            } else {
+                json!({
+                    "type": "message",
+                    "id": format!("msg_{turn}_{answered}"),
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": DONE}],
+                })
+            };
+            let events = [
+                json!({"type": "response.created", "response": {"id": id}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                json!({"type": "response.completed", "response": {"id": id, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+            ];
+            let sse: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::memory::event_stream(),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
             ))
         })
     }
@@ -586,10 +734,15 @@ impl HostServices for Announced {
 }
 
 fn config(
+    backend: Backend,
     store: Arc<dyn GateStore + Send + Sync>,
     effect: EffectClass,
     receipts: Option<Arc<Shared>>,
 ) -> GateConfig {
+    let extract: Arc<dyn nanocode_gates::Extract> = match backend {
+        Backend::Claude => Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
+        Backend::Codex => Arc::new(CodexExtract::new(CODEX_STORED, vec![TOOL.to_owned()])),
+    };
     GateConfig {
         store,
         policy: Policy {
@@ -598,7 +751,7 @@ fn config(
             seen: Window::Turns(TURNS.1),
             thinking: ThinkingRetention::Session,
         },
-        extract: Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
+        extract,
         tools: Arc::new(Effects { effect, receipts }),
         workspace: None,
     }
@@ -614,28 +767,41 @@ fn submission(turn: u64) -> Submission {
 }
 
 fn runtime(
+    backend: Backend,
     shared: &Arc<Shared>,
     store: SessionStore,
     tools: Tools,
 ) -> Result<nanocode_agent::Runtime<Announcing>, String> {
-    let client = ClaudeClient::messages_api(
-        "http://model.sim/v1",
-        "sk-sim",
-        RESPONSE_TIMEOUT,
-        RESPONSE_TIMEOUT,
-    )
-    .map_err(|error| error.to_string())?
-    .with_transport(Wire(Arc::clone(shared)));
-    let runtime = nanocode_agent::Runtime::<Announcing>::builder()
+    let builder = nanocode_agent::Runtime::<Announcing>::builder()
         .tools(tools)
         .thinking(Thinking::Low)
         .workspace(std::env::temp_dir())
-        .durability(store)
-        .claude(
-            nanocode::ClaudeHarness::new(client)
-                .direct_tools_for(|_| true)
-                .codesign(true),
-        )
+        .durability(store);
+    let builder = match backend {
+        Backend::Claude => {
+            let client =
+                ClaudeClient::messages_api(BASE_URL, "sk-sim", RESPONSE_TIMEOUT, RESPONSE_TIMEOUT)
+                    .map_err(|error| error.to_string())?
+                    .with_transport(Wire(Arc::clone(shared)));
+            builder.claude(
+                nanocode::ClaudeHarness::new(client)
+                    .direct_tools_for(|_| true)
+                    .codesign(true),
+            )
+        }
+        Backend::Codex => {
+            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+                .api_base_url(BASE_URL)
+                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                .http_layer(CodexWire(Arc::clone(shared)))
+                .model(nanocode::codex::Model::Luna)
+                .store(CODEX_STORED)
+                .build()
+                .map_err(|error| format!("openai client: {error}"))?;
+            builder.openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+        }
+    };
+    let runtime = builder
         .build()
         .map_err(|error| format!("runtime build: {error}"))?;
     runtime
@@ -652,6 +818,7 @@ async fn session(
     meter: Option<&RefCell<Vec<u64>>>,
 ) -> Result<BTreeMap<u64, TurnState>, String> {
     let facts = Arc::new(GateFacts::new(config(
+        plan.backend,
         Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
         plan.gated,
         plan.receipts.then(|| Arc::clone(&shared)),
@@ -662,15 +829,28 @@ async fn session(
         shared: Arc::clone(&shared),
     })
     .map_err(|error| format!("session store: {error}"))?;
-    let runtime = runtime(&shared, sessions, catalog(&shared, gate)?)?;
-    let (agent, events) = runtime
-        .spawn()
-        .session_id(SESSION)
-        .backend::<nanocode::Claude>()
-        .model(nanocode::ClaudeModel::Haiku55)
-        .build()
-        .await
-        .map_err(|error| format!("spawn: {error}"))?;
+    let runtime = runtime(plan.backend, &shared, sessions, catalog(&shared, gate)?)?;
+    let spawned = match plan.backend {
+        Backend::Claude => {
+            runtime
+                .spawn()
+                .session_id(SESSION)
+                .backend::<nanocode::Claude>()
+                .model(nanocode::ClaudeModel::Haiku55)
+                .build()
+                .await
+        }
+        Backend::Codex => {
+            runtime
+                .spawn()
+                .session_id(SESSION)
+                .backend::<nanocode::Codex>()
+                .model(nanocode::codex::Model::Luna)
+                .build()
+                .await
+        }
+    };
+    let (agent, events) = spawned.map_err(|error| format!("spawn: {error}"))?;
     drop(events);
     let log = nanocode_agent::GateLog::open(facts.log(SESSION), SESSION)
         .await
@@ -740,12 +920,23 @@ fn epoch<T>(
 }
 
 async fn refolded(
+    backend: Backend,
     gates: &MemoryGates,
     effect: EffectClass,
     receipts: Option<Arc<Shared>>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let facts = GateFacts::new(config(Arc::new(gates.copied()), effect, receipts));
-    let folded = fold_facts::<ClaudeFold>(&*facts.log(SESSION))
+    let facts = GateFacts::new(config(backend, Arc::new(gates.copied()), effect, receipts));
+    let log = facts.log(SESSION);
+    match backend {
+        Backend::Claude => refold::<ClaudeFold>(&*log).await,
+        Backend::Codex => refold::<CodexFold>(&*log).await,
+    }
+}
+
+async fn refold<F: DurableFold>(
+    log: &dyn nanocode_durability_core::FactLog,
+) -> Result<Option<Vec<u8>>, String> {
+    let folded = fold_facts::<F>(log)
         .await
         .map_err(|error| format!("refold the gate log: {error}"))?;
     if folded.seq() == 0 {
@@ -861,14 +1052,16 @@ fn notices(gates: &[nanocode_gatelog::Decoded]) -> Result<Vec<u64>, String> {
     Ok(turns)
 }
 
-fn judge_notice(run: &mut Run, what: &str, gates: &[Vec<u8>], last: &str) {
+fn judge_notice(run: &mut Run, backend: Backend, what: &str, gates: &[Vec<u8>], last: &str) {
     run.checked(Invariant::D2);
     let held = decoded(gates).and_then(|gates| {
         let first = gates.iter().map(|gate| gate.header.turn).min();
         notices(&gates).map(|turns| (turns, first))
     });
     match held {
-        Ok((turns, first)) if turns.len() == 1 && turns.first() == first.as_ref() => {}
+        Ok((turns, first))
+            if turns.first() == first.as_ref()
+                && (turns.len() == 1 || !backend.keeps_one_prompt()) => {}
         Ok((turns, first)) => run.fail(
             Invariant::D2,
             format!(
@@ -909,6 +1102,7 @@ fn finished<T>(what: &str, outcome: (Ended, Option<Result<T, String>>)) -> Resul
 }
 
 struct Plan {
+    backend: Backend,
     turns: u64,
     rounds: Vec<u64>,
     external: bool,
@@ -975,7 +1169,7 @@ fn reference(
     d6(run, &gates);
     let bodies = shared.bodies.read(Clone::clone);
     let last = &bodies.last().ok_or("no model request")?.2;
-    judge_notice(run, "the crash-free run", &gates, last);
+    judge_notice(run, plan.backend, "the crash-free run", &gates, last);
     run.checked(Invariant::D2);
     if bodies
         .first()
@@ -1014,13 +1208,14 @@ fn reference(
 
 fn judge_replies(
     run: &mut Run,
+    backend: Backend,
     published: &BTreeSet<u64>,
     existing: &BTreeMap<u64, TurnState>,
     resumed: &[(u64, u64, String)],
 ) {
     for turn in published {
         run.checked(Invariant::D1);
-        run.cover("deferred_reply_kept");
+        run.cover(backend.point("deferred_reply_kept"));
         if existing.get(turn) != Some(&TurnState::Completed) {
             run.fail(
                 Invariant::D1,
@@ -1041,12 +1236,18 @@ fn judge_replies(
     }
 }
 
-fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, last: &str) -> bool {
+fn judge_effects(
+    run: &mut Run,
+    plan: &Plan,
+    runs: &BTreeMap<(u64, u64), u64>,
+    last: &str,
+    undispatched: bool,
+) -> bool {
     let mut unknown = false;
     for (&(turn, round), &count) in runs {
         if !plan.external {
             if count > 1 {
-                run.cover("deferred_read_rerun");
+                run.cover(plan.backend.point("deferred_read_rerun"));
             }
             continue;
         }
@@ -1063,9 +1264,9 @@ fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, l
     }
     if last.contains(UNKNOWN_OUTCOME) {
         unknown = true;
-        run.cover("deferred_unknown_outcome");
+        run.cover(plan.backend.point("deferred_unknown_outcome"));
         run.checked(Invariant::D3);
-        if plan.receipts {
+        if plan.receipts && (plan.backend.reruns_undispatched() || !undispatched) {
             run.fail(
                 Invariant::D3,
                 "deferred: every external call keeps a receipt, yet the model saw an unknown outcome"
@@ -1097,21 +1298,61 @@ fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, l
 
 fn ends_in_round(request: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(request).is_ok_and(|body| {
-        body["messages"]
+        let codex = body["input"]
             .as_array()
-            .and_then(|messages| messages.last())
-            .is_some_and(|last| {
-                last["role"] == "user"
-                    && last["content"].as_array().is_some_and(|blocks| {
-                        !blocks.is_empty()
-                            && blocks.iter().all(|block| block["type"] == "tool_result")
-                    })
-            })
+            .and_then(|items| items.last())
+            .is_some_and(|last| last["type"] == "function_call_output");
+        codex
+            || body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .is_some_and(|last| {
+                    last["role"] == "user"
+                        && last["content"].as_array().is_some_and(|blocks| {
+                            !blocks.is_empty()
+                                && blocks.iter().all(|block| block["type"] == "tool_result")
+                        })
+                })
     })
+}
+
+fn minted(id: &str) -> bool {
+    id.len() == UUID
+        && id.char_indices().all(|(at, character)| {
+            if UUID_DASHES.contains(&at) {
+                character == '-'
+            } else {
+                character.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn unminted(body: &str) -> String {
+    let mut ids: Vec<&str> = Vec::new();
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(MINTED) {
+        let start = at + MINTED.len();
+        out.push_str(&rest[..start]);
+        match rest.get(start..start + UUID).filter(|id| minted(id)) {
+            Some(id) => {
+                let index = ids.iter().position(|seen| *seen == id).unwrap_or_else(|| {
+                    ids.push(id);
+                    ids.len() - 1
+                });
+                out.push_str(&format!("{index:0>width$}", width = UUID));
+                rest = &rest[start + UUID..];
+            }
+            None => rest = &rest[start..],
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn judge_render(
     run: &mut Run,
+    backend: Backend,
     expected: Option<&[u8]>,
     resumed: &[(u64, u64, String)],
     live: &Bodies,
@@ -1136,7 +1377,7 @@ fn judge_render(
             );
         }
     }
-    if unknown {
+    if unknown || !backend.keeps_one_prompt() {
         return;
     }
     let live: BTreeMap<(u64, u64), &String> = live
@@ -1148,7 +1389,11 @@ fn judge_render(
             continue;
         };
         run.checked(Invariant::D5);
-        if *live != body {
+        let (live, body) = match backend {
+            Backend::Claude => (live.to_string(), body.clone()),
+            Backend::Codex => (unminted(live), unminted(body)),
+        };
+        if live != body {
             let at = first_difference(live.as_bytes(), body.as_bytes());
             run.fail(
                 Invariant::D5,
@@ -1201,12 +1446,13 @@ fn stale_fenced(gates: &MemoryGates) -> Result<(), String> {
     Ok(())
 }
 
-fn scenario(run: &mut Run) -> Result<(), String> {
+fn scenario(run: &mut Run, backend: Backend) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
     let receipts = external && run.rng.below(LEANS) != 0;
     let plan = Plan {
+        backend,
         turns,
         rounds,
         external,
@@ -1222,7 +1468,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let (total, live, carried) = reference(run, &plan, &clock)?;
     let aimed = !carried.is_empty() && run.rng.below(LEANS) != 0;
     let (at, after) = if aimed {
-        run.cover("deferred_crash_after_run");
+        run.cover(backend.point("deferred_crash_after_run"));
         (carried[run.rng.below(carried.len() as u64) as usize], false)
     } else {
         (run.rng.below(total), run.rng.below(2) == 0)
@@ -1246,13 +1492,14 @@ fn reopen(
     (total, live): (u64, &Bodies),
     (at, after): (u64, bool),
 ) -> Result<(), String> {
+    let backend = plan.backend;
     let turns = plan.turns;
     let external = plan.external;
-    run.cover(if after {
+    run.cover(backend.point(if after {
         "deferred_crash_after_gate"
     } else {
         "deferred_crash_before_gate"
-    });
+    }));
     let memory = Arc::new(MemoryGates::new());
     let shared = plan.resumed();
     let crashing = CrashGates::new(
@@ -1281,11 +1528,11 @@ fn reopen(
     let sent = shared.bodies.read(Vec::len);
     let committed = shared.committed.load(Ordering::Acquire);
     let landed = memory.meter().appends;
-    run.cover(if landed == 0 {
+    run.cover(backend.point(if landed == 0 {
         "deferred_crash_before_facts"
     } else {
         "deferred_reopened_from_fold"
-    });
+    }));
     let expected = finished(
         "the refold",
         crate::host::entered(seed, clock, || {
@@ -1293,6 +1540,7 @@ fn reopen(
                 seed,
                 clock,
                 refolded(
+                    backend,
                     &memory,
                     plan.gated,
                     plan.receipts.then(|| Arc::clone(&shared)),
@@ -1324,9 +1572,9 @@ fn reopen(
     }
     let bodies = shared.bodies.read(Clone::clone);
     let resumed = &bodies[sent..];
-    judge_replies(run, &published, &existing, resumed);
+    judge_replies(run, backend, &published, &existing, resumed);
     let last = &bodies.last().ok_or("no model request")?.2;
-    for turn in 0..=turns {
+    for turn in (0..=turns).filter(|_| backend.keeps_one_prompt()) {
         run.checked(Invariant::D2);
         let held = last.matches(&prompt(turn)).count();
         if held != 1 {
@@ -1342,7 +1590,7 @@ fn reopen(
             epoch(seed, clock, collected(&memory.copied()))
         }),
     )?;
-    judge_notice(run, "the reopened run", &gates, last);
+    judge_notice(run, backend, "the reopened run", &gates, last);
     run.checked(Invariant::D2);
     let recommitted = shared.committed.load(Ordering::Acquire) - committed;
     if landed > 0 && recommitted > 0 {
@@ -1356,14 +1604,15 @@ fn reopen(
     let runs = shared.runs.read(Clone::clone);
     let undispatched = shared.undispatched.load(Ordering::Acquire) > 0;
     if undispatched {
-        run.cover("deferred_not_dispatched");
+        run.cover(backend.point("deferred_not_dispatched"));
     }
-    let unknown = judge_effects(run, plan, &runs, last) || undispatched;
+    let unknown = judge_effects(run, plan, &runs, last, undispatched) || undispatched;
     if shared.recovered.load(Ordering::Acquire) > 0 {
-        run.cover("deferred_receipt_recovered");
+        run.cover(backend.point("deferred_receipt_recovered"));
     }
     judge_render(
         run,
+        backend,
         expected.as_deref(),
         resumed,
         live,
@@ -1397,9 +1646,18 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode::claude::sim::mutate(
         mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
     );
-    let scenario = scenario(run);
-    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
-    if let Err(error) = scenario {
-        run.fail(Invariant::D1, format!("deferred: {error}"));
+    nanocode_backend_codex::sim::mutate(
+        mutation.map_or(nanocode_backend_codex::sim::Mutation::None, Mutation::codex),
+    );
+    for backend in BACKENDS {
+        let before = run.wrong.len();
+        if let Err(error) = scenario(run, backend) {
+            run.fail(Invariant::D1, format!("deferred: {error}"));
+        }
+        for (_, message) in &mut run.wrong[before..] {
+            message.insert_str(0, &format!("{}: ", backend.name()));
+        }
     }
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
 }
