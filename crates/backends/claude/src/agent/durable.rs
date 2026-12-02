@@ -320,6 +320,7 @@ impl Cursor {
             policy: state.policy.as_deref()?,
             operation: self.operation.as_deref()?,
             step: step.to_owned(),
+            held: (!state.journals_continuation()).then_some(&state.held_response),
             model_call: step
                 .strip_prefix("model-")
                 .and_then(|index| index.parse::<u32>().ok())
@@ -332,7 +333,13 @@ pub(super) struct Effect<'a> {
     policy: &'a dyn ClaudeExecutionPolicy,
     operation: &'a str,
     step: String,
+    held: Option<&'a Slot<HeldResponse>>,
     model_call: bool,
+}
+pub(super) struct HeldResponse {
+    operation: String,
+    step: String,
+    response: MessageResponse,
 }
 impl Effect<'_> {
     pub(super) fn key(&self) -> (&str, &str) {
@@ -344,6 +351,7 @@ impl Effect<'_> {
             policy: self.policy,
             operation: self.operation,
             step: format!("{scope}-{}", self.step),
+            held: self.held,
             model_call: self.model_call,
         }
     }
@@ -353,6 +361,16 @@ impl Effect<'_> {
         wire: &crate::PreparedWire,
         writes: Vec<JournalWrite>,
     ) -> Result<Step> {
+        if let Some(response) = self.held.and_then(|held| self.held_response(held)) {
+            if !writes.is_empty() {
+                self.policy
+                    .commit_writes(self.operation.to_owned(), writes, None)
+                    .await?;
+            }
+            return serde_json::to_value(&response)
+                .map(Step::Replay)
+                .map_err(provider_error);
+        }
         let request = BeginRequest {
             step_id: self.step.clone(),
             kind: if self.model_call {
@@ -361,11 +379,32 @@ impl Effect<'_> {
                 "model"
             }
             .to_owned(),
-            input: wire.durable_input().map_err(provider_error)?,
-            wire: Some(wire),
+            input: match self.held {
+                Some(_) => serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?,
+                None => wire.durable_input().map_err(provider_error)?,
+            },
+            wire: self.held.is_none().then_some(wire),
             recovery: nanocode_durability::StepRecovery::Rerun,
         };
         self.admit(writes, request).await
+    }
+    fn held_response(&self, held: &Slot<HeldResponse>) -> Option<MessageResponse> {
+        let kept = held.take()?;
+        let response = (kept.operation == self.operation && kept.step == self.step)
+            .then(|| kept.response.clone());
+        held.put(kept);
+        response
+    }
+    pub(super) fn hold(&self, response: &MessageResponse) -> bool {
+        let Some(held) = self.held else {
+            return false;
+        };
+        drop(held.put(HeldResponse {
+            operation: self.operation.to_owned(),
+            step: self.step.clone(),
+            response: response.clone(),
+        }));
+        true
     }
     pub(super) async fn begin_tool(
         &self,
@@ -1182,6 +1221,7 @@ impl State {
             let settlement = settlement_of(result, None)?;
             if !matches!(settlement, Settlement::FailAttempt(_)) {
                 drop(self.held.take());
+                drop(self.held_response.take());
             }
             let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
             return Ok((

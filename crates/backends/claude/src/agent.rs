@@ -3779,6 +3779,7 @@ struct State {
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
     held: Slot<durable::Cursor>,
+    held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,

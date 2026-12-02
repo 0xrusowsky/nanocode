@@ -274,6 +274,7 @@ impl DurableAgentExt for ClaudeBuilder {
             deferred: stored,
             pages: true,
             resumes: nanocode_sync::Slot::default(),
+            kept: nanocode_sync::AtomMap::default(),
         });
         let builder = builder.child_journal(journal);
         match (checkpoint, messages) {
@@ -352,6 +353,7 @@ impl ClaudeBuilder {
             deferred: None,
             pages: false,
             resumes: nanocode_sync::Slot::new(restored.open.clone()),
+            kept: nanocode_sync::AtomMap::default(),
         });
         self.child_journal(journal)
             .folded_execution_policy(policy, restored)
@@ -435,6 +437,14 @@ struct ClaudeExecution {
     deferred: Option<Value>,
     pages: bool,
     resumes: nanocode_sync::Slot<(String, u32)>,
+    kept: nanocode_sync::AtomMap<(String, String), KeptStep>,
+}
+
+#[derive(Clone)]
+enum KeptStep {
+    Begun(Arc<str>),
+    Notice(Arc<Value>),
+    Completed(Arc<RawValue>),
 }
 
 struct Deferred {
@@ -627,6 +637,7 @@ impl LazyClaudeExecution {
                         deferred: None,
                         pages: true,
                         resumes: nanocode_sync::Slot::default(),
+                        kept: nanocode_sync::AtomMap::default(),
                     },
                     reopened,
                 })
@@ -688,6 +699,7 @@ impl LazyClaudeExecution {
                 deferred: None,
                 pages: false,
                 resumes: nanocode_sync::Slot::new(restored.open),
+                kept: nanocode_sync::AtomMap::default(),
             },
             reopened,
         })
@@ -1494,6 +1506,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         input: Box<RawValue>,
     ) -> PolicyFuture<'_, Step> {
         Box::pin(async move {
+            if !self.pages {
+                return self.begin_kept(&id, step_id, &kind, None);
+            }
             let begun = self
                 .owner
                 .begin_step(id, step_id, kind.clone(), &*input)
@@ -1509,6 +1524,14 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         begin: Option<BeginRequest<'a>>,
     ) -> PolicyFuture<'a, Option<Step>> {
         Box::pin(async move {
+            if !self.pages {
+                for write in writes {
+                    self.keep_write(&id, write)?;
+                }
+                return begin
+                    .map(|begin| self.begin_kept(&id, begin.step_id, &begin.kind, None))
+                    .transpose();
+            }
             let fused = writes.iter().map(owner_write).collect::<Vec<_>>();
             let Some(begin) = begin else {
                 if !fused.is_empty() {
@@ -1572,6 +1595,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn defer_writes(&self, id: String, writes: Vec<JournalWrite>) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            if !self.pages {
+                for write in writes {
+                    self.keep_write(&id, write)?;
+                }
+                return Ok(());
+            }
             for write in &writes {
                 match owner_write(write) {
                     OwnerWrite::Advance { continuation } => {
@@ -1609,6 +1638,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         input: Value,
     ) -> PolicyFuture<'_, Step> {
         Box::pin(async move {
+            if !self.pages {
+                return self.begin_kept(&id, step_id, &kind, Some(input));
+            }
             let begun = self
                 .owner
                 .begin_step(id, step_id, kind.clone(), &input)
@@ -1619,6 +1651,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn complete_step(&self, id: String, step_id: String, output: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            if !self.pages {
+                let output = serde_json::value::to_raw_value(&output).map_err(|error| {
+                    agent_error(nanocode_durability::Error::InvalidPayload(error))
+                })?;
+                self.complete_kept(&id, step_id, Arc::from(output));
+                return Ok(());
+            }
             self.owner
                 .complete_step(id, step_id, &output)
                 .await
@@ -1628,6 +1667,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn complete(&self, id: String, checkpoint: Value, output: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            self.forget_kept(&id);
             self.owner
                 .complete(id, payload(&checkpoint)?, &output)
                 .await
@@ -1637,6 +1677,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn fail(&self, id: String, checkpoint: Value, error: String) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            self.forget_kept(&id);
             self.owner
                 .fail(id, payload(&checkpoint)?, error)
                 .await
@@ -1655,6 +1696,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn cancel(&self, id: String, checkpoint: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            self.forget_kept(&id);
             self.owner
                 .cancel(id, Some(payload(&checkpoint)?))
                 .await
@@ -1793,6 +1835,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         Box::pin(async move {
             let checkpoint = EncodedPayload::from_json(Arc::from(checkpoint.json.get()))
                 .with_payloads(checkpoint.records);
+            if !matches!(settlement, Settlement::FailAttempt(_)) {
+                self.forget_kept(&id);
+            }
             match settlement {
                 Settlement::Complete(output) => self.owner.complete(id, checkpoint, &*output).await,
                 Settlement::Fail(error) => self.owner.fail(id, checkpoint, error).await,
@@ -1805,6 +1850,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn cancel_unstarted(&self, id: String) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
+            if self.kept_any(&id) {
+                return Ok(false);
+            }
             match self.owner.cancel(id, None).await {
                 Ok(()) => Ok(true),
                 Err(nanocode_durability::Error::CancellationCheckpointRequired { .. }) => Ok(false),
@@ -1823,6 +1871,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn developer_notices(&self, id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
         Box::pin(async move {
+            if !self.pages {
+                return self.kept_notices(&id);
+            }
             let operation = if crate::sim::mutated(crate::sim::Mutation::FirstTurnRestoresHistory) {
                 let state = self.session.state().await.map_err(agent_error)?;
                 state.operation(&id).cloned()
@@ -1900,6 +1951,99 @@ fn owner_write(write: &JournalWrite) -> OwnerWrite {
 }
 
 impl ClaudeExecution {
+    fn begin_kept(
+        &self,
+        id: &str,
+        step_id: String,
+        kind: &str,
+        input: Option<Value>,
+    ) -> AgentResult<Step> {
+        let key = (id.to_owned(), step_id);
+        let notice = input.filter(|_| kind == "developer_notice").map(Arc::new);
+        let kept = self.kept.update(|kept| {
+            let found = kept.get(&key).cloned();
+            if found.is_none() {
+                match &notice {
+                    Some(notice) => {
+                        kept.insert(key.clone(), KeptStep::Notice(Arc::clone(notice)));
+                    }
+                    None if kind == "tool" => {
+                        kept.insert(key.clone(), KeptStep::Begun(Arc::from(kind)));
+                    }
+                    None => {}
+                }
+            }
+            found
+        });
+        match kept {
+            None | Some(KeptStep::Notice(_)) => Ok(Step::Execute),
+            Some(KeptStep::Begun(begun)) if *begun == *kind => Ok(Step::Interrupted),
+            Some(KeptStep::Begun(begun)) => {
+                Err(agent_error(nanocode_durability::Error::InvalidState(
+                    format!("step `{}` began as {begun} and again as {kind}", key.1),
+                )))
+            }
+            Some(KeptStep::Completed(output)) => serde_json::from_str(output.get())
+                .map(Step::Replay)
+                .map_err(|error| agent_error(nanocode_durability::Error::InvalidPayload(error))),
+        }
+    }
+
+    fn complete_kept(&self, id: &str, step_id: String, output: Arc<RawValue>) {
+        let key = (id.to_owned(), step_id);
+        self.kept.update(|kept| {
+            if !matches!(kept.get(&key), Some(KeptStep::Notice(_))) {
+                kept.insert(key.clone(), KeptStep::Completed(Arc::clone(&output)));
+            }
+        });
+    }
+
+    fn keep_write(&self, id: &str, write: JournalWrite) -> AgentResult<()> {
+        match write {
+            JournalWrite::Complete {
+                step_id, output, ..
+            } => {
+                self.complete_kept(id, step_id, Arc::from(output));
+                Ok(())
+            }
+            JournalWrite::Advance(_) => Err(agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only Claude execution holds its continuation in memory".to_owned(),
+            ))),
+        }
+    }
+
+    fn kept_any(&self, id: &str) -> bool {
+        self.kept
+            .update(|kept| kept.iter().any(|((operation, _), _)| operation == id))
+    }
+
+    fn forget_kept(&self, id: &str) {
+        if self.kept_any(id) {
+            self.kept
+                .update(|kept| kept.retain(|(operation, _), _| operation != id));
+        }
+    }
+
+    fn kept_notices(&self, id: &str) -> AgentResult<Vec<(String, String)>> {
+        let mut notices = self.kept.update(|kept| {
+            kept.iter()
+                .filter(|((operation, _), _)| operation == id)
+                .filter_map(|((_, step), kept)| match kept {
+                    KeptStep::Notice(notice) => Some((step.clone(), Arc::clone(notice))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        notices.sort_by(|(left, _), (right, _)| left.cmp(right));
+        notices
+            .into_iter()
+            .map(|(_, notice)| {
+                serde_json::from_value((*notice).clone())
+                    .map_err(|error| agent_error(nanocode_durability::Error::InvalidPayload(error)))
+            })
+            .collect()
+    }
+
     async fn earlier_input(
         &self,
         wire: &PreparedWire,

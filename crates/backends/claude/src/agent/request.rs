@@ -663,7 +663,9 @@ pub(super) fn request_response<'a>(
                         .for_session(&state.session_id)
                         .clear_root_region();
                     let mut record = None;
-                    if let Some(effect) = active_effect {
+                    if let Some(effect) = active_effect
+                        && !effect.hold(&response)
+                    {
                         let (completion, owner) =
                             effect.model_completion(&mut response, state.pages_messages())?;
                         record = owner;

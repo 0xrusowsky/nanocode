@@ -103,9 +103,10 @@ async fn persist_notice(
                 )
                 .await?;
             policy.complete_step(operation, step, Value::Null).await?;
-        } else if let Err(error) = policy
-            .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
-            .await
+        } else if policy.journals_continuation()
+            && let Err(error) = policy
+                .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
+                .await
         {
             if error.execution_policy_disposition()
                 == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
