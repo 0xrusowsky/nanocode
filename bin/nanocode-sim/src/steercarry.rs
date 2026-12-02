@@ -39,6 +39,7 @@ const CUSTOM_MODEL: &str = "sim-custom";
 const LONG_RESULT: &str = "held ledger line ";
 const LONG_RESULT_REPEATS: usize = nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
 const CONTINUED: &str = "\"previous_response_id\"";
+const HELD_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const STEER_ID: &str = "steer-carried";
@@ -296,6 +297,7 @@ struct Wire {
     released: AtomicBool,
     calls: AtomicU64,
     long: AtomicBool,
+    image: AtomicBool,
 }
 
 impl Wire {
@@ -333,6 +335,12 @@ impl nanocode::FunctionHandler for Hold {
             while !self.0.released.load(Ordering::Acquire) {
                 nanocode_platform::sleep(POLL).await;
             }
+            if self.0.image.load(Ordering::Acquire) {
+                return Ok(json!({"content": [
+                    {"type": "input_text", "text": "held"},
+                    {"type": "input_image", "image_url": HELD_IMAGE, "detail": "auto"},
+                ]}));
+            }
             if self.0.long.load(Ordering::Acquire) {
                 return Ok(Value::String(LONG_RESULT.repeat(LONG_RESULT_REPEATS)));
             }
@@ -341,15 +349,20 @@ impl nanocode::FunctionHandler for Hold {
     }
 }
 
-fn tools(wire: &Arc<Wire>, gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>) -> Tools {
-    let builder = Tools::builder()
-        .without_defaults()
-        .tool(nanocode::FunctionTool::new(
+fn tools(
+    wire: &Arc<Wire>,
+    gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>,
+    content: bool,
+) -> Tools {
+    let builder = Tools::builder().without_defaults().tool(
+        nanocode::FunctionTool::new(
             TOOL,
             "Wait until the operator releases the hold",
             json!({"type": "object", "properties": {}}),
             Arc::new(Hold(Arc::clone(wire))),
-        ));
+        )
+        .content_results(content),
+    );
     match gate {
         Some(gate) => builder.effect_gate(gate),
         None => builder,
@@ -508,10 +521,15 @@ fn runtime(
     gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>,
     explicit: bool,
     stored: bool,
+    images: Option<nanocode::SharedBlobStore>,
 ) -> Result<Nanocode, String> {
     let builder = Nanocode::builder()
-        .tools(tools(wire, gate))
+        .tools(tools(wire, gate, images.is_some()))
         .runner_management(false);
+    let builder = match images {
+        Some(store) => builder.images(nanocode::ImageHistory::default().with_blob_store(store)),
+        None => builder,
+    };
     let builder = if explicit {
         builder.thinking(Thinking::Low)
     } else {
@@ -725,11 +743,12 @@ enum Store {
     PrunedKv,
     FactsLog,
     FactsStored,
+    FactsImaged,
 }
 
 impl Store {
     const fn facts_only(self) -> bool {
-        matches!(self, Self::FactsLog | Self::FactsStored)
+        matches!(self, Self::FactsLog | Self::FactsStored | Self::FactsImaged)
     }
 }
 
@@ -888,6 +907,7 @@ struct Case {
 struct Media {
     kv: SimKv,
     disk: Arc<Disk>,
+    blobs: nanocode::SharedBlobStore,
 }
 
 impl Media {
@@ -908,7 +928,7 @@ impl Media {
                     None,
                 ))
             }
-            Store::Log | Store::FactsLog | Store::FactsStored => {
+            Store::Log | Store::FactsLog | Store::FactsStored | Store::FactsImaged => {
                 let host: Arc<dyn nanocode::turnlog::LogHost> =
                     Arc::new(SimHost::new(Arc::clone(&self.disk)));
                 let policy = nanocode::turnlog::Policy {
@@ -975,10 +995,14 @@ async fn epoch_work(
         gate,
         !case.store.facts_only(),
         case.store == Store::FactsStored,
+        (case.store == Store::FactsImaged).then(|| Arc::clone(&media.blobs)),
     )?;
     let at = *seen.stage.get();
     let receipts = !case.store.facts_only();
-    wire.long.store(case.store.facts_only(), Ordering::Release);
+    let imaged = case.store == Store::FactsImaged;
+    wire.long
+        .store(case.store.facts_only() && !imaged, Ordering::Release);
+    wire.image.store(imaged, Ordering::Release);
     let agent = open(
         &runtime,
         case.backend,
@@ -1093,6 +1117,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             Arc::clone(&clock),
         ),
         disk: Disk::new(),
+        blobs: Arc::new(nanocode_durability::MemoryBlobStore::new()),
     };
     let wire = Arc::new(Wire::default());
     let seen = Seen {
@@ -1392,7 +1417,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             store: Store::PrunedKv,
         });
     }
-    for store in [Store::FactsLog, Store::FactsStored] {
+    for store in [Store::FactsLog, Store::FactsStored, Store::FactsImaged] {
         for first in FIRSTS {
             for crash in FACTS_CRASHES {
                 cases.push(Case {
