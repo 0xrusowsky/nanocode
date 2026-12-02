@@ -172,6 +172,7 @@ impl State {
                             let body = result_body(&self.turns[index], state, &Map::new())?;
                             let seq = self.next();
                             close(&mut self.turns[index], state, body, seq);
+                            self.retire();
                         }
                         TurnStatus::Interrupted { note } => {
                             self.turns[index].note = Some(note);
@@ -196,6 +197,23 @@ impl State {
     const fn next(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    fn retire(&mut self) {
+        let Some(window) = self.facts.resend_turns() else {
+            return;
+        };
+        let closed = self
+            .turns
+            .iter()
+            .filter(|record| record.state.is_terminal())
+            .count() as u64;
+        let mut retired = closed.saturating_sub(window);
+        self.turns.retain(|record| {
+            let retire = retired > 0 && record.state.is_terminal();
+            retired -= u64::from(retire);
+            !retire
+        });
     }
 
     fn position(&self, request_id: &str) -> Option<usize> {
@@ -307,7 +325,9 @@ impl State {
         }
         let record = &mut self.turns[index];
         let event = close(record, state, body, seq);
-        Ok((record.clone(), event))
+        let closed = record.clone();
+        self.retire();
+        Ok((closed, event))
     }
 
     async fn finished(
