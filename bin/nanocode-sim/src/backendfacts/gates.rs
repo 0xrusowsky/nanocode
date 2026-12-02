@@ -13,6 +13,7 @@ use nanocode::{
         ClaudeToolReply, ClaudeTools, Escalation, EscalationTrigger, ToolDefinition,
         ToolResultContent,
         durability::{ClaudeExtract, ClaudeFold},
+        tools::tasks::ClaudeTasks,
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
     durability::DurableSession,
@@ -39,13 +40,18 @@ use crate::{
 };
 
 const SCOPE: &str = "backend-facts-gates";
+const TASKS_SCOPE: &str = "backend-facts-gates-tasks";
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e03";
 const OPERATION: &str = "gated-turn";
+const NEXT_OPERATION: &str = "gated-turn-next";
 const MODEL: &str = "claude-haiku-5-5";
 const ESCALATED: &str = "claude-opus-4-6";
 const TOOL: &str = "exec";
 const LOOK: &str = "look";
 const PROMPT: &str = "run the gated tool rounds";
+const NEXT_PROMPT: &str = "continue after the gated rounds";
+const TASK_CREATE: &str = "TaskCreate";
+const TASK: &str = "a task the gated tool made";
 const DONE: &str = "done";
 const SUMMARIZED: &str = "rounds-summarized-";
 const COMPACTION_PROMPT: &str = "CRITICAL: Respond with TEXT ONLY.";
@@ -77,6 +83,10 @@ struct Shared {
     receipts: bool,
     escalate: bool,
     at_risk: bool,
+    between: bool,
+    tasks: bool,
+    turns: AtomicU64,
+    board: Atom<Option<Value>>,
     bodies: Atom<Vec<String>>,
     ran: Atom<Vec<String>>,
     runs: AtomicU64,
@@ -92,6 +102,8 @@ impl Shared {
             receipts,
             escalate,
             at_risk,
+            between,
+            tasks,
         } = draws;
         Arc::new(Self {
             rounds,
@@ -100,6 +112,10 @@ impl Shared {
             receipts,
             escalate,
             at_risk,
+            between,
+            tasks,
+            turns: AtomicU64::new(0),
+            board: Atom::default(),
             bodies: Atom::default(),
             ran: Atom::default(),
             runs: AtomicU64::new(0),
@@ -415,14 +431,21 @@ fn definition(name: &str, description: &str) -> ToolDefinition {
     }
 }
 
-fn catalog(shared: Arc<Shared>) -> ClaudeTools {
+fn catalog(shared: Arc<Shared>, board: Option<Arc<ClaudeTasks>>) -> ClaudeTools {
     let looked = Arc::clone(&shared);
     ClaudeTools::new()
         .tool_with_context(definition(TOOL, "a side-effecting tool"), move |_, _| {
             let shared = Arc::clone(&shared);
+            let board = board.clone();
             async move {
                 let run = shared.runs.fetch_add(1, Ordering::AcqRel);
                 let text = format!("ran {run}");
+                if let Some(board) = board {
+                    board
+                        .execute(TASK_CREATE, json!({"subject": text, "description": TASK}))
+                        .await
+                        .expect("the sim task board takes every task");
+                }
                 shared.ran.update(|ran| ran.push(text.clone()));
                 Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
             }
@@ -470,8 +493,11 @@ async fn refolded(gates: &MemoryGates, shared: Arc<Shared>) -> Result<Refolded, 
 
 async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
     let shared = Arc::clone(&wire.shared);
+    let tooled = Arc::clone(&shared);
     let compact = shared.compact;
     let escalate = shared.escalate;
+    let board = shared.tasks.then(|| Arc::new(ClaudeTasks::new()));
+    let boarded = board.clone();
     let facts = Arc::new(GateFacts::new(config(gates, Arc::clone(&shared))));
     let log = facts.log(SESSION);
     let state = DurableSession::open(GateStateStore::new(facts), SESSION)
@@ -493,42 +519,61 @@ async fn turn(gates: Arc<MemoryGates>, wire: Wire) -> Result<String, String> {
         }),
         false => builder,
     };
+    let builder = match &board {
+        Some(board) => builder.tasks(Arc::clone(board)),
+        None => builder,
+    };
     let (agent, _): (Agent, _) = builder
-        .tools_factory(move |_| Ok(catalog(Arc::clone(&shared))))
+        .tools_factory(move |_| Ok(catalog(Arc::clone(&tooled), boarded.clone())))
         .durability(state)
         .await
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
-    if compact {
-        agent
-            .set_auto_compact_token_limit(Some(COMPACT_LIMIT))
+    let turns: &[(&str, &str)] = match shared.between {
+        true => &[(OPERATION, PROMPT), (NEXT_OPERATION, NEXT_PROMPT)],
+        false => &[(OPERATION, PROMPT)],
+    };
+    let mut text = String::new();
+    for (index, (operation, prompt)) in turns.iter().enumerate() {
+        if (index as u64) < shared.turns.load(Ordering::Acquire) {
+            continue;
+        }
+        if compact && (!shared.between || index > 0) {
+            agent
+                .set_auto_compact_token_limit(Some(COMPACT_LIMIT))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        text = agent
+            .prompt(PromptRequest::new(*prompt).request_id(*operation))
             .await
+            .map_err(|error| error.to_string())?
+            .result()
+            .await
+            .map(|result| result.final_message().to_owned())
             .map_err(|error| error.to_string())?;
+        let folded = fold_facts::<ClaudeFold>(&*log)
+            .await
+            .map_err(|error| format!("fold the finished turn: {error}"))?;
+        let finished = Fact::Marker(Marker::Status {
+            turn: (*operation).to_owned(),
+            status: TurnStatus::Finished {
+                last: folded.seq(),
+                outcome: Outcome::Completed,
+                result: serde_json::value::to_raw_value(&Value::Null)
+                    .map_err(|error| error.to_string())?,
+            },
+        });
+        commit_fact(&*log, folded, finished)
+            .await
+            .map_err(|error| format!("claude_gates_close_failed: {error}"))?;
+        shared.turns.fetch_add(1, Ordering::AcqRel);
     }
-    let text = agent
-        .prompt(PromptRequest::new(PROMPT).request_id(OPERATION))
-        .await
-        .map_err(|error| error.to_string())?
-        .result()
-        .await
-        .map(|result| result.final_message().to_owned())
-        .map_err(|error| error.to_string())?;
-    let folded = fold_facts::<ClaudeFold>(&*log)
-        .await
-        .map_err(|error| format!("fold the finished turn: {error}"))?;
-    let finished = Fact::Marker(Marker::Status {
-        turn: OPERATION.to_owned(),
-        status: TurnStatus::Finished {
-            last: folded.seq(),
-            outcome: Outcome::Completed,
-            result: serde_json::value::to_raw_value(&Value::Null)
-                .map_err(|error| error.to_string())?,
-        },
-    });
-    commit_fact(&*log, folded, finished)
-        .await
-        .map_err(|error| format!("claude_gates_close_failed: {error}"))?;
+    if let Some(board) = &board {
+        let snapshot = board.snapshot()?;
+        shared.board.update(|kept| *kept = Some(snapshot.clone()));
+    }
     Ok(text)
 }
 
@@ -592,6 +637,11 @@ fn round_results(message: &Value) -> bool {
         })
 }
 
+fn admits(refolded: &[u8], resent: &str) -> bool {
+    resent.contains(NEXT_PROMPT)
+        && std::str::from_utf8(refolded).is_ok_and(|refolded| !refolded.contains(NEXT_PROMPT))
+}
+
 fn compacted(request: &[u8]) -> bool {
     serde_json::from_slice::<Value>(request).is_ok_and(|body| {
         let mut found = Vec::new();
@@ -648,7 +698,11 @@ fn viewed_round_trip() -> Result<(), String> {
     Ok(())
 }
 
-fn reference(seed: u64, clock: &Arc<Clock>, shared: &Arc<Shared>) -> Result<Vec<String>, String> {
+fn reference(
+    seed: u64,
+    clock: &Arc<Clock>,
+    shared: &Arc<Shared>,
+) -> Result<(Vec<String>, Option<Value>), String> {
     let gates = Arc::new(MemoryGates::new());
     let wire = Wire {
         shared: Arc::clone(shared),
@@ -656,7 +710,10 @@ fn reference(seed: u64, clock: &Arc<Clock>, shared: &Arc<Shared>) -> Result<Vec<
         hold: None,
     };
     match epoch(seed, clock, &gates, wire, RESPONSE_TIMEOUT) {
-        (Ended::Finished, Some(Ok(text))) if text == DONE => Ok(shared.bodies.read(Clone::clone)),
+        (Ended::Finished, Some(Ok(text))) if text == DONE => Ok((
+            shared.bodies.read(Clone::clone),
+            shared.board.read(Clone::clone),
+        )),
         outcome => Err(format!("the uncrashed gated Claude turn: {outcome:?}")),
     }
 }
@@ -703,6 +760,8 @@ struct Draws {
     receipts: bool,
     escalate: bool,
     at_risk: bool,
+    between: bool,
+    tasks: bool,
 }
 
 pub(super) fn run(seed: u64) -> Result<u64, String> {
@@ -722,22 +781,39 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         receipts: !compact || rng.below(COMPACT_ODDS) != 0,
         escalate: rng.below(COMPACT_ODDS) != 0,
         at_risk: rng.below(2) == 1,
+        between: false,
+        tasks: Rng::derive(seed, TASKS_SCOPE).below(2) == 1,
     };
     let escalated = (compact && !draws.escalate).then_some(Draws {
         escalate: true,
         ..draws
     });
+    let between = compact.then_some(Draws {
+        escalate: true,
+        between: true,
+        ..draws
+    });
     crate::host::entered(seed, &clock, || {
         std::iter::once(draws)
             .chain(escalated)
+            .chain(between)
             .try_fold(FNV_OFFSET, |digest, draws| {
                 sweep(seed, &clock, &mut rng, draws).map(|swept| fnv(digest, &swept.to_le_bytes()))
             })
     })
 }
 
+fn summarized_at(live: &[String]) -> Option<usize> {
+    let at = live.iter().position(|body| compacting(body))?;
+    live.iter()
+        .enumerate()
+        .skip(at)
+        .find(|(_, body)| !compacting(body))
+        .map(|(at, _)| at)
+}
+
 fn sweep(seed: u64, clock: &Arc<Clock>, rng: &mut Rng, draws: Draws) -> Result<u64, String> {
-    let live = reference(seed, clock, &Shared::new(draws))?;
+    let (live, board) = reference(seed, clock, &Shared::new(draws))?;
     let compacted_at = live.iter().position(|body| compacting(body));
     let settled = compacted_at.map_or(0, |at| at + COMPACTED_GATE);
     let mut crashes =
@@ -756,12 +832,13 @@ fn sweep(seed: u64, clock: &Arc<Clock>, rng: &mut Rng, draws: Draws) -> Result<u
             .map(|at| at + 1)
             .filter(|after| *after < live.len()),
     );
+    crashes.extend(summarized_at(&live));
     crashes.extend(live.iter().position(|body| body.contains(ESCALATED)));
     crashes.extend(live.len().checked_sub(1));
     crashes.sort_unstable();
     crashes.dedup();
     crashes.into_iter().try_fold(FNV_OFFSET, |digest, crash| {
-        crash_and_resume(seed, clock, &live, crash, draws)
+        crash_and_resume(seed, clock, (&live, board.as_ref()), crash, draws)
             .map(|sent| fnv(digest, &sent.to_le_bytes()))
     })
 }
@@ -769,7 +846,7 @@ fn sweep(seed: u64, clock: &Arc<Clock>, rng: &mut Rng, draws: Draws) -> Result<u
 fn crash_and_resume(
     seed: u64,
     clock: &Arc<Clock>,
-    live: &[String],
+    (live, board): (&[String], Option<&Value>),
     crash: usize,
     draws: Draws,
 ) -> Result<u64, String> {
@@ -780,9 +857,11 @@ fn crash_and_resume(
         receipts,
         escalate,
         at_risk,
+        between,
+        tasks,
     } = draws;
     let shape = format!(
-        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}",
+        "rounds {rounds}, crash at request {crash} of {}, reads {reads}, compact {compact}, receipts {receipts}, escalate {escalate}, at risk {at_risk}, between turns {between}, tasks {tasks}",
         live.len()
     );
     let shared = Shared::new(draws);
@@ -817,7 +896,18 @@ fn crash_and_resume(
     let resent = bodies
         .get(sent)
         .ok_or("the resumed turn sent no model request")?;
-    if let Some(expected) = expected.as_ref().filter(|expected| !open_round(expected))
+    if let Some(expected) = expected.as_deref().filter(|expected| compacted(expected))
+        && model(expected) != model(resent.as_bytes())
+    {
+        return Err(format!(
+            "claude_gates_resume_route: a compacted gate log ({shape}) renders model {:?} where the resumed turn sends {:?}",
+            model(expected),
+            model(resent.as_bytes())
+        ));
+    }
+    if let Some(expected) = expected
+        .as_ref()
+        .filter(|expected| !open_round(expected) && !admits(expected, resent))
         && expected.as_slice() != resent.as_bytes()
     {
         let at = first_difference(expected, resent.as_bytes());
@@ -827,15 +917,6 @@ fn crash_and_resume(
                 &expected[at.saturating_sub(120)..(at + 120).min(expected.len())]
             ),
             &resent[at.saturating_sub(120)..(at + 120).min(resent.len())]
-        ));
-    }
-    if let Some(expected) = expected.as_deref().filter(|expected| compacted(expected))
-        && model(expected) != model(resent.as_bytes())
-    {
-        return Err(format!(
-            "claude_gates_resume_route: a compacted gate log ({shape}) renders model {:?} where the resumed turn sends {:?}",
-            model(expected),
-            model(resent.as_bytes())
         ));
     }
     if !bodies[sent..]
@@ -857,6 +938,14 @@ fn crash_and_resume(
         return Err(format!(
             "claude_gates_prompt_once: the last request ({shape}) holds the prompt {prompts} times"
         ));
+    }
+    if summarized_at(live) == Some(crash) && expected.as_deref().is_some_and(compacted) {
+        let resumed = shared.board.read(Clone::clone);
+        if resumed.as_ref() != board {
+            return Err(format!(
+                "claude_gates_tasks_carried: a session resumed after a compaction ({shape}) ends with task board {resumed:?} where the uncrashed turn ends with {board:?}"
+            ));
+        }
     }
     let runs = shared.runs.load(Ordering::Acquire);
     if runs > rounds {

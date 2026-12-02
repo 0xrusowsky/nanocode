@@ -1,4 +1,4 @@
-use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, InputClass, Turn};
+use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, InputClass, Turn, ValueKind};
 use serde_json::value::RawValue;
 
 use crate::extract::Extract;
@@ -86,6 +86,38 @@ impl GateSession {
         Ok(retained)
     }
 
+    fn route(&self) -> Result<Option<Entry>, GatesError> {
+        let writer = self.writer()?;
+        let turn = writer.ordinal();
+        let carried = writer
+            .live()
+            .entries()
+            .iter()
+            .filter(|live| live.turn == turn)
+            .map(|live| &live.entry)
+            .chain(writer.pending())
+            .any(|entry| {
+                matches!(
+                    entry,
+                    Entry::Value {
+                        what: ValueKind::Route,
+                        ..
+                    }
+                )
+            });
+        Ok(self
+            .facts
+            .route
+            .clone()
+            .filter(|_| {
+                !carried && !crate::sim::mutated(crate::sim::Mutation::CompactionRouteDropped)
+            })
+            .map(|bytes| Entry::Value {
+                what: ValueKind::Route,
+                bytes,
+            }))
+    }
+
     pub(crate) async fn compacted(
         &mut self,
         decision: &RawValue,
@@ -116,7 +148,8 @@ impl GateSession {
             self.writing()?.at_risk()?;
             self.flush().await?;
         }
-        let retained = self.retained().await?;
+        let mut retained = self.retained().await?;
+        retained.extend(self.route()?);
         self.compact(template, &summary, retained).await
     }
 }

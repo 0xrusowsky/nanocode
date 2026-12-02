@@ -3634,6 +3634,12 @@ impl State {
         }
     }
 
+    pub(super) fn standing_tasks(&self) -> Result<Option<(bool, Value)>> {
+        Ok(self
+            .task_snapshot()?
+            .map(|tasks| (fresh_tasks(&tasks), tasks)))
+    }
+
     pub(super) async fn sync_standing(
         &self,
         turn: &str,
@@ -3648,9 +3654,7 @@ impl State {
             ));
         }
         let course = self.course(conversation);
-        let tasks = self
-            .task_snapshot()?
-            .map(|tasks| (fresh_tasks(&tasks), tasks));
+        let tasks = self.standing_tasks()?;
         let (course, tasks, written) = facts
             .read(move |fold| {
                 let tasks = tasks.and_then(|(fresh, tasks)| {

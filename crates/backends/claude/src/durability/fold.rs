@@ -636,10 +636,23 @@ impl ClaudeFold {
             .map(str::to_owned)
     }
 
-    pub(crate) fn lasting(&self, rapid: u8, course: ClaudeCourse) -> Lasting {
+    pub(crate) fn lasting(
+        &self,
+        rapid: u8,
+        course: ClaudeCourse,
+        tasks: Option<(bool, Value)>,
+    ) -> Lasting {
         if crate::sim::mutated(crate::sim::Mutation::CompactionForgetsLasting) {
             return Lasting::default();
         }
+        let tasks = match tasks {
+            _ if crate::sim::mutated(crate::sim::Mutation::CompactionTasksStale) => {
+                self.tasks.clone()
+            }
+            Some((true, _)) if self.tasks.is_none() => None,
+            Some((_, tasks)) => Some(tasks),
+            None => self.tasks.clone(),
+        };
         Lasting {
             rapid,
             inputs: self.inputs.clone(),
@@ -647,7 +660,7 @@ impl ClaudeFold {
             abandoned: self.abandoned.clone(),
             open: self.open.clone(),
             course,
-            tasks: self.tasks.clone(),
+            tasks,
             code_calls: self.code_calls.clone(),
         }
     }

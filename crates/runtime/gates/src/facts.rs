@@ -53,6 +53,7 @@ pub(crate) struct FactState {
     pub(crate) outputs: HashMap<u64, Vec<Block>>,
     pub(crate) resulted: HashSet<(u64, u64)>,
     pub(crate) template: Option<Hash>,
+    pub(crate) route: Option<Vec<u8>>,
     pub(crate) compacting: Option<Box<RawValue>>,
     pub(crate) compacted: Option<u64>,
 }
@@ -61,9 +62,11 @@ impl FactState {
     pub(crate) fn closed(&mut self) {
         let blobs = std::mem::take(&mut self.blobs);
         let template = self.template.take();
+        let route = self.route.take();
         *self = Self {
             blobs,
             template,
+            route,
             ..Self::default()
         };
     }
@@ -353,7 +356,10 @@ impl GateSession {
                     self.value(ValueKind::Time, unix_millis.to_le_bytes().to_vec())?;
                 }
                 Decision::Id { id } => self.value(ValueKind::Id, id.into_bytes())?,
-                Decision::Route { model } => self.value(ValueKind::Route, model.into_bytes())?,
+                Decision::Route { model } => {
+                    self.facts.route = Some(model.clone().into_bytes());
+                    self.value(ValueKind::Route, model.into_bytes())?;
+                }
                 Decision::Host { .. } => {}
                 Decision::Backend(body) => {
                     let digest = hash(body.get().as_bytes());
@@ -361,6 +367,7 @@ impl GateSession {
                         Decided::Compaction => self.facts.compacting = Some(body),
                         Decided::Template => {
                             self.facts.template = Some(digest);
+                            self.facts.route = None;
                             self.template(digest, body.get().as_bytes()).await?;
                         }
                         Decided::Turn => self.decision(digest, body.get().as_bytes()).await?,

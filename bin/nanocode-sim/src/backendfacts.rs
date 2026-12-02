@@ -79,10 +79,12 @@ pub enum BackendFactsMutation {
     CompactionPaceUnrestored,
     CompactionBeforeReplay,
     CompactionValuesDropped,
+    CompactionRouteDropped,
+    CompactionTasksStale,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -107,6 +109,8 @@ impl BackendFactsMutation {
         Self::CompactionPaceUnrestored,
         Self::CompactionBeforeReplay,
         Self::CompactionValuesDropped,
+        Self::CompactionRouteDropped,
+        Self::CompactionTasksStale,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -136,6 +140,8 @@ impl BackendFactsMutation {
             Self::CompactionPaceUnrestored => "compaction_pace_unrestored",
             Self::CompactionBeforeReplay => "compaction_before_replay",
             Self::CompactionValuesDropped => "compaction_values_dropped",
+            Self::CompactionRouteDropped => "compaction_route_dropped",
+            Self::CompactionTasksStale => "compaction_tasks_stale",
         }
     }
 
@@ -963,6 +969,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::CompactionBeforeReplay,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::CompactionTasksStale => (
+            nanocode::claude::sim::Mutation::CompactionTasksStale,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -975,6 +985,12 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode_gatelog::sim::Mutation::CompactionValuesDropped
         }
         _ => nanocode_gatelog::sim::Mutation::None,
+    });
+    nanocode_gates::sim::mutate(match mutation {
+        BackendFactsMutation::CompactionRouteDropped => {
+            nanocode_gates::sim::Mutation::CompactionRouteDropped
+        }
+        _ => nanocode_gates::sim::Mutation::None,
     });
 }
 

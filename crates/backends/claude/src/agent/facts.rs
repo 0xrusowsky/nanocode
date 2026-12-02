@@ -511,7 +511,10 @@ impl State {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
         };
-        let lasting = facts.read(move |fold| fold.lasting(rapid, course)).await?;
+        let tasks = self.standing_tasks()?;
+        let lasting = facts
+            .read(move |fold| fold.lasting(rapid, course, tasks))
+            .await?;
         let decision = ClaudeDecision::Compacted {
             messages: self.typed_messages(replacement).await?,
             container: container.map(str::to_owned),

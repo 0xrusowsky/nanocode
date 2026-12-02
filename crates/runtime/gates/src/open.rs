@@ -401,6 +401,7 @@ impl GateSession {
                     let decision = json(&body)?;
                     if extract.decided(&decision) == Decided::Template {
                         state.template = Some(digest);
+                        state.route = None;
                     }
                     facts.push(Fact::Decision(Decision::Backend(decision)));
                 }
@@ -419,10 +420,13 @@ impl GateSession {
                             id: String::from_utf8(bytes)
                                 .map_err(|error| GatesError::Facts(error.to_string()))?,
                         },
-                        ValueKind::Route => Decision::Route {
-                            model: String::from_utf8(bytes)
-                                .map_err(|error| GatesError::Facts(error.to_string()))?,
-                        },
+                        ValueKind::Route => {
+                            state.route = Some(bytes.clone());
+                            Decision::Route {
+                                model: String::from_utf8(bytes)
+                                    .map_err(|error| GatesError::Facts(error.to_string()))?,
+                            }
+                        }
                     };
                     facts.push(Fact::Decision(decision));
                 }
