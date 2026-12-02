@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
 use nanocode_durability_core::{
-    BlockRef, Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact, StoreError,
+    BlockRef, Decision, EffectResult, Fact, InputKind, Intent, IntentTarget, Marker, ModelOut,
+    Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus,
 };
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, Key, Kind, LiveContext, Status, Turn,
-    ValueKind, chunk_body,
+    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, Key, Kind, LiveContext, Outcome, Status,
+    Turn, ValueKind, chunk_body,
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
@@ -18,6 +19,8 @@ use crate::input::unframed;
 use crate::writer::{GateSession, GatesError};
 
 const MILLIS_BYTES: usize = std::mem::size_of::<u64>();
+
+const INTERRUPTED: &str = "the turn was interrupted";
 
 pub const UNKNOWN_OUTCOME: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
 
@@ -95,6 +98,31 @@ fn gated(live: &LiveContext) -> HashSet<(u64, u64)> {
         }
     }
     gated
+}
+
+fn closed(
+    turn: String,
+    outcome: Outcome,
+    last: u64,
+) -> Result<OwnedFact<Box<RawValue>>, GatesError> {
+    let finished = |outcome| {
+        serde_json::value::to_raw_value(&serde_json::Value::Null)
+            .map(|result| TurnStatus::Finished {
+                last,
+                outcome,
+                result,
+            })
+            .map_err(|error| GatesError::Facts(error.to_string()))
+    };
+    let status = match outcome {
+        Outcome::Completed => finished(FactOutcome::Completed)?,
+        Outcome::Failed => finished(FactOutcome::Failed)?,
+        Outcome::Cancelled => finished(FactOutcome::Cancelled)?,
+        Outcome::Interrupted => TurnStatus::Interrupted {
+            note: INTERRUPTED.to_owned(),
+        },
+    };
+    Ok(Fact::Marker(Marker::Status { turn, status }))
 }
 
 fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
@@ -225,6 +253,7 @@ impl GateSession {
             .chain(writer.pending().iter().map(|entry| (None, entry.clone())))
             .collect();
         let mut state = FactState::default();
+        let mut started: Option<String> = None;
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
         for (at, entry) in entries {
             match entry {
@@ -234,6 +263,9 @@ impl GateSession {
                     state.turn.clone_from(&input.turn);
                     if !keyed {
                         state.unkeyed += 1;
+                    }
+                    if input.kind == InputKind::Prompt {
+                        started = Some(input.turn.clone());
                     }
                     facts.push(Fact::Input(input));
                 }
@@ -324,7 +356,11 @@ impl GateSession {
                         }));
                     }
                 }
-                Entry::Close(_) => state.closed(),
+                Entry::Close(outcome) => {
+                    let turn = started.take().unwrap_or_else(|| state.turn.clone());
+                    facts.push(closed(turn, outcome, facts.len() as u64)?);
+                    state.closed();
+                }
                 Entry::Seen(_) => {}
             }
         }

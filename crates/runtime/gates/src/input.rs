@@ -40,6 +40,11 @@ fn client_id(class: InputClass, parts: &[&[u8]]) -> ClientId {
     id
 }
 
+#[must_use]
+pub fn prompt_id(turn: &str) -> ClientId {
+    client_id(InputClass::Prompt, &[turn.as_bytes()])
+}
+
 pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
     let mut bytes = Vec::new();
     put_text(&mut bytes, &input.turn);
@@ -48,11 +53,7 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
     let turn = input.turn.as_bytes();
     let ordinal = unkeyed.to_le_bytes();
     let (class, id, keyed) = match &input.kind {
-        InputKind::Prompt => (
-            InputClass::Prompt,
-            client_id(InputClass::Prompt, &[turn]),
-            true,
-        ),
+        InputKind::Prompt => (InputClass::Prompt, prompt_id(&input.turn), true),
         InputKind::Steer { message_id } => {
             put_maybe(&mut bytes, message_id.as_deref());
             match message_id {

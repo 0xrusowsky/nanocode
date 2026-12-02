@@ -85,6 +85,7 @@ pub struct GateSession {
     policy: Policy,
     lane: Lane,
     pub(crate) facts: crate::facts::FactState,
+    pub(crate) log: crate::facts::FactSeq,
 }
 
 impl GateSession {
@@ -120,6 +121,7 @@ impl GateSession {
             policy,
             lane: Lane::Writing(writer),
             facts: crate::facts::FactState::default(),
+            log: crate::facts::FactSeq::default(),
         })
     }
 

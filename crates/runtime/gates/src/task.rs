@@ -1,16 +1,14 @@
 use std::sync::Arc;
 
-use nanocode_durability_core::OwnedFact;
+use nanocode_durability_core::{Append, Replay};
 use nanocode_gatelog::{
     Accepted, Block, Call, ClientId, Committed, Entry, GateStore, Hash, Head, InputClass, Key,
     Outcome, Session, Status, ValueKind,
 };
 use nanocode_sync::{Actor, AtomMap};
-use serde_json::value::RawValue;
 
 use crate::effects::Tools;
 use crate::extract::Extract;
-use crate::facts::Appended;
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 
@@ -126,15 +124,24 @@ impl GateTask {
             .await)
     }
 
-    pub(crate) async fn facts(
+    pub async fn seen(&self, id: ClientId) -> Result<bool, GatesError> {
+        owned!(self, |session| session.writer().map(|writer| {
+            writer.live().seen(&id)
+                || writer
+                    .pending()
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Input { id: known, .. } if *known == id))
+        }))
+    }
+
+    pub(crate) async fn apply(
         &self,
-        appended: Vec<Arc<Appended>>,
         extract: Arc<dyn Extract>,
         keys: Arc<AtomMap<String, Key>>,
         call: Option<String>,
     ) -> Result<(), GatesError> {
         owned!(self, |session| {
-            session.facts(appended, &*extract, &keys).await?;
+            session.drain(&*extract, &keys).await?;
             match call {
                 Some(call) => session.gate_call(&call, &keys).await,
                 None => Ok(()),
@@ -142,16 +149,27 @@ impl GateTask {
         })
     }
 
-    pub(crate) async fn rebuild(
+    pub(crate) async fn replay(
         &self,
-        appended: Vec<Arc<Appended>>,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
-    ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
-        owned!(self, |session| {
-            session.facts(appended, &*extract, &keys).await?;
-            session.rebuild(&*extract, &*tools, &keys).await
-        })
+    ) -> Result<(Replay, u64), GatesError> {
+        owned!(self, |session| session
+            .replayed(&*extract, &*tools, &keys)
+            .await)
+    }
+
+    pub(crate) async fn append(
+        &self,
+        after: u64,
+        write: Append,
+        extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
+        keys: Arc<AtomMap<String, Key>>,
+    ) -> Result<(u64, u64), GatesError> {
+        owned!(self, |session| session
+            .appended(after, write, &*extract, &*tools, &keys)
+            .await)
     }
 }

@@ -8,7 +8,7 @@ use nanocode_durability_core::{
     StoreError, StoreFuture, StoreRecord, StoredFact, StoredState, TurnStatus, Value,
 };
 use nanocode_gatelog::{Block, Call, Effect, GateStore, Key, Outcome, Session, ValueKind, hash};
-use nanocode_sync::{AtomMap, Inbox, OnceCell};
+use nanocode_sync::{AtomMap, OnceCell};
 use serde_json::value::RawValue;
 
 use crate::effects::Tools;
@@ -64,10 +64,61 @@ impl FactState {
     }
 }
 
-#[derive(Clone)]
 pub(crate) struct Appended {
     facts: Vec<StoredFact>,
     blobs: Vec<(Digest, Box<RawValue>)>,
+}
+
+#[derive(Debug, Default)]
+enum Retained {
+    #[default]
+    Unread,
+    Held,
+}
+
+#[derive(Default)]
+pub(crate) struct FactSeq {
+    last: u64,
+    floor: u64,
+    retained: Retained,
+    prefix: Vec<(u64, StoredFact)>,
+    tail: Vec<(u64, StoredFact)>,
+    digests: Vec<Digest>,
+    blobs: BTreeMap<Digest, Box<RawValue>>,
+    buffered: Vec<Appended>,
+}
+
+impl FactSeq {
+    fn named(&self, fact: &StoredFact, named: &mut HashSet<Digest>) {
+        if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
+            named.insert(*digest);
+        }
+        let visited: Result<Fact<(), ()>, std::convert::Infallible> = fact.try_map(
+            |value| {
+                if let Value::Blob(blob) = value
+                    && let Some(digest) = self.digests.get(blob.index() as usize)
+                {
+                    named.insert(*digest);
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        if let Err(never) = visited {
+            match never {}
+        }
+    }
+}
+
+fn inlined(fact: &OwnedFact<Box<RawValue>>) -> StoredFact {
+    let stored: Result<StoredFact, std::convert::Infallible> = fact.try_map(
+        |json| Ok(Value::Inline(json.clone())),
+        |decision| Ok(decision.clone()),
+    );
+    match stored {
+        Ok(stored) => stored,
+        Err(never) => match never {},
+    }
 }
 
 const fn kept(fact: &StoredFact) -> bool {
@@ -104,7 +155,7 @@ const fn closing(outcome: &FactOutcome) -> Outcome {
 impl GateSession {
     pub(crate) async fn facts(
         &mut self,
-        appended: Vec<Arc<Appended>>,
+        appended: Vec<Appended>,
         extract: &dyn Extract,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
@@ -224,6 +275,127 @@ impl GateSession {
         Ok(())
     }
 
+    pub(crate) async fn drain(
+        &mut self,
+        extract: &dyn Extract,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(), GatesError> {
+        let buffered = std::mem::take(&mut self.log.buffered);
+        self.facts(buffered, extract, keys).await
+    }
+
+    async fn reopened(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(), GatesError> {
+        self.drain(extract, keys).await?;
+        let rebuilt = self.rebuild(extract, tools, keys).await?;
+        let base = self.log.last;
+        self.log.prefix = (base + 1..).zip(rebuilt.iter().map(inlined)).collect();
+        self.log.last = base + rebuilt.len() as u64;
+        self.log.floor = self.log.last;
+        self.log.tail.clear();
+        self.log.digests.clear();
+        self.log.blobs.clear();
+        self.log.retained = Retained::Held;
+        Ok(())
+    }
+
+    pub(crate) async fn replayed(
+        &mut self,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(Replay, u64), GatesError> {
+        if matches!(self.log.retained, Retained::Unread) {
+            self.reopened(extract, tools, keys).await?;
+        }
+        let facts = self
+            .log
+            .prefix
+            .iter()
+            .chain(&self.log.tail)
+            .cloned()
+            .collect();
+        let replay = Replay {
+            snapshot: None,
+            facts,
+            blobs: self.log.blobs.clone(),
+        };
+        Ok((replay, self.log.last))
+    }
+
+    pub(crate) async fn appended(
+        &mut self,
+        after: u64,
+        write: Append,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+        keys: &AtomMap<String, Key>,
+    ) -> Result<(u64, u64), GatesError> {
+        if matches!(self.log.retained, Retained::Unread) {
+            self.reopened(extract, tools, keys).await?;
+        }
+        if after < self.log.floor || after > self.log.last {
+            return Err(GatesError::Store(StoreError::NotCommitted(format!(
+                "a fold at fact {after} appends to a gate log holding facts {} through {}; replay it",
+                self.log.floor, self.log.last
+            ))));
+        }
+        let unseen: Vec<(u64, StoredFact)> = self
+            .log
+            .tail
+            .iter()
+            .filter(|(seq, _)| *seq > after)
+            .cloned()
+            .collect();
+        let mut named = HashSet::new();
+        for (_, fact) in &unseen {
+            self.log.named(fact, &mut named);
+        }
+        let blobs = self
+            .log
+            .blobs
+            .iter()
+            .filter(|(digest, _)| named.contains(*digest))
+            .map(|(digest, json)| (*digest, json.clone()))
+            .collect();
+        let first = self.log.last + 1;
+        let mut sink = Collect {
+            next: first,
+            facts: Vec::new(),
+            blobs: Vec::new(),
+        };
+        let seq = write(
+            Replay {
+                snapshot: None,
+                facts: unseen,
+                blobs,
+            },
+            &mut sink,
+        )
+        .map_err(StoreError::from)?;
+        let Collect { next, facts, blobs } = sink;
+        self.log.tail.extend((first..).zip(facts.iter().cloned()));
+        self.log
+            .digests
+            .extend(facts.iter().filter_map(|fact| match fact {
+                Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
+                _ => None,
+            }));
+        self.log.blobs.extend(blobs.iter().cloned());
+        self.log.last = next - 1;
+        let at_risk = self.policy().at_risk.max.is_some();
+        let gate = facts.iter().any(|fact| gates(fact, at_risk));
+        self.log.buffered.push(Appended { facts, blobs });
+        if gate {
+            self.drain(extract, keys).await?;
+        }
+        Ok((seq, self.log.last))
+    }
+
     pub(crate) async fn gate_call(
         &mut self,
         id: &str,
@@ -305,8 +477,7 @@ pub struct GateFactLog {
     pub(crate) config: Arc<GateConfig>,
     session: Session,
     task: OnceCell<GateTask>,
-    next: AtomicU64,
-    buffered: Inbox<Arc<Appended>>,
+    last: AtomicU64,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
 }
 
@@ -317,10 +488,14 @@ impl GateFactLog {
             config,
             session,
             task: OnceCell::new(),
-            next: AtomicU64::new(1),
-            buffered: Inbox::default(),
+            last: AtomicU64::new(0),
             keys: Arc::new(AtomMap::new()),
         }
+    }
+
+    #[must_use]
+    pub fn last(&self) -> u64 {
+        self.last.load(Ordering::Acquire)
     }
 
     pub async fn task(&self) -> Result<&GateTask, GatesError> {
@@ -337,92 +512,56 @@ impl GateFactLog {
 
     pub(crate) async fn apply(&self, call: Option<String>) -> Result<(), GatesError> {
         let task = self.task().await?;
-        let drained = self.buffered.drain();
-        task.facts(
-            drained,
+        task.apply(
             Arc::clone(&self.config.extract),
             Arc::clone(&self.keys),
             call,
         )
         .await
     }
+
+    async fn replayed(&self) -> Result<(Replay, u64), StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (replay, last) = task
+            .replay(
+                Arc::clone(&self.config.extract),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok((replay, last))
+    }
 }
 
 impl FactLog for GateFactLog {
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
+        Box::pin(async move { self.replayed().await.map(|(replay, _)| replay) })
+    }
+
+    fn replay_head<'a>(
+        &'a self,
+        _family: &'a str,
+        _format: u32,
+    ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
+        Box::pin(self.replayed())
+    }
+
+    fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
         Box::pin(async move {
             let task = self.task().await.map_err(stored)?;
-            let drained = self.buffered.drain();
-            let facts = task
-                .rebuild(
-                    drained,
+            let (seq, last) = task
+                .append(
+                    after,
+                    write,
                     Arc::clone(&self.config.extract),
                     Arc::clone(&self.config.tools),
                     Arc::clone(&self.keys),
                 )
                 .await
                 .map_err(stored)?;
-            let facts: Vec<(u64, StoredFact)> = facts
-                .iter()
-                .zip(1_u64..)
-                .map(|(fact, seq)| {
-                    let stored: Result<StoredFact, std::convert::Infallible> = fact.try_map(
-                        |json| Ok(Value::Inline(json.clone())),
-                        |decision| Ok(decision.clone()),
-                    );
-                    match stored {
-                        Ok(stored) => (seq, stored),
-                        Err(never) => match never {},
-                    }
-                })
-                .collect();
-            self.next.store(facts.len() as u64 + 1, Ordering::Release);
-            Ok(Replay {
-                snapshot: None,
-                facts,
-                blobs: BTreeMap::new(),
-            })
-        })
-    }
-
-    fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
-        Box::pin(async move {
-            let next = self.next.load(Ordering::Acquire);
-            if after + 1 != next {
-                return Err(StoreError::NotCommitted(format!(
-                    "a fold at fact {after} appends to a gate log at fact {}",
-                    next - 1
-                )));
-            }
-            let mut sink = Collect {
-                next,
-                facts: Vec::new(),
-                blobs: Vec::new(),
-            };
-            let unseen = Replay {
-                snapshot: None,
-                facts: Vec::new(),
-                blobs: BTreeMap::new(),
-            };
-            let seq = write(unseen, &mut sink).map_err(StoreError::from)?;
-            if self
-                .next
-                .compare_exchange(next, sink.next, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err(StoreError::NotCommitted(
-                    "another append moved the gate log".to_owned(),
-                ));
-            }
-            let at_risk = self.config.policy.at_risk.max.is_some();
-            let gate = sink.facts.iter().any(|fact| gates(fact, at_risk));
-            self.buffered.push(Arc::new(Appended {
-                facts: sink.facts,
-                blobs: sink.blobs,
-            }));
-            if gate {
-                self.apply(None).await.map_err(stored)?;
-            }
+            self.last.store(last, Ordering::Release);
             Ok(seq)
         })
     }

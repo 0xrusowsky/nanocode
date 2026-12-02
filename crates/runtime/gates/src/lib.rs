@@ -11,6 +11,7 @@ pub use compact::Window;
 pub use effects::{GateEffects, Tools};
 pub use extract::{Extract, Extracted, Intended, Messages};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
+pub use input::prompt_id;
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
 pub use task::GateTask;
 pub use writer::{Batch, GateSession, GatesError, Policy};
