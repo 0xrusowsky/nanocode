@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use nanocode_agent_core::{NanocodeError, Result as AgentResult};
@@ -9,7 +12,10 @@ use nanocode_sync::SwapOption;
 
 use crate::{
     CodexBuilder,
-    client::responses::{ResponseHistory, ResponseItem},
+    client::{
+        responses::{ResponseHistory, ResponseItem},
+        tower::{CodeCall, qualified_tool_name},
+    },
     execution::{
         ExecutionAdmission, ExecutionContinuation, ExecutionFuture, ExecutionOutput,
         ExecutionPolicy, ExecutionStepAdmission,
@@ -17,13 +23,49 @@ use crate::{
     session::{SessionId, SessionSnapshot},
 };
 
-use super::{CodexFacts, CodexFold};
+use super::{
+    CodexFacts, CodexFold,
+    fold::{OpenRound, RoundStep},
+};
 
 struct Resumed {
     snapshot: SessionSnapshot,
     settings: Option<super::Settings>,
     open: Option<String>,
     logical_turn: (u64, Option<String>),
+    round: Option<Round>,
+}
+
+struct Round {
+    model: String,
+    steps: BTreeMap<String, RoundStep>,
+}
+
+fn replayed(round: OpenRound) -> (Vec<ResponseItem>, Option<(String, usize)>, Round) {
+    let model = serde_json::json!({
+        "response": {
+            "id": round.id,
+            "status": "completed",
+            "end_turn": null,
+            "output_items": round.output,
+            "usage": null,
+            "time_to_first_event_ns": 0,
+            "time_to_first_output_ns": null,
+        },
+        "attempt": 0,
+        "connection_generation": 0,
+        "server_reasoning_included": false,
+        "duration_ns": 0,
+    })
+    .to_string();
+    (
+        round.history,
+        round.continuation,
+        Round {
+            model,
+            steps: round.steps.into_iter().collect(),
+        },
+    )
 }
 
 fn invalid(reason: &str) -> NanocodeError {
@@ -35,6 +77,16 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
     if history.is_empty() {
         return Ok(None);
     }
+    let open = fold.open_turn().map(str::to_owned);
+    let (history, continuation, round) = match fold.open_round().filter(|_| {
+        open.is_some() && !crate::sim::mutated(crate::sim::Mutation::FactsRoundUnreplayed)
+    }) {
+        Some(round) => {
+            let (history, continuation, round) = replayed(round);
+            (history, continuation, Some(round))
+        }
+        None => (history, fold.continuation(), None),
+    };
     let model = fold
         .template()
         .and_then(|(template, _)| template.get("model"))
@@ -45,7 +97,6 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
         .ok_or_else(|| invalid("holds history without its canonical context"))?;
     let rendered = fold.rendered_template();
     let prompt_cache_key = rendered.map_or(state_id, |(template, _)| template.prompt_cache_key());
-    let open = fold.open_turn().map(str::to_owned);
     let logical_turn = fold
         .logical_turn()
         .map_or((0, None), |(turn, owner)| (turn, owner.map(str::to_owned)));
@@ -64,7 +115,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             fold.reasoning().cloned().unwrap_or_default(),
         )
         .continuing(
-            fold.continuation()
+            continuation
                 .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ContinuationUnrestored)),
         ),
         settings: fold
@@ -72,6 +123,7 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SettingsUnrestored)),
         open,
         logical_turn,
+        round,
     }))
 }
 
@@ -95,7 +147,7 @@ pub(super) async fn keep_only_facts<F>(
             move |fold| resumed(fold, &state_id)
         })
         .await??;
-    let (open, logical_turn) = match resumed {
+    let (open, logical_turn, round) = match resumed {
         Some(resumed) => {
             builder = builder.resume_native_snapshot(resumed.snapshot);
             if let Some(settings) = resumed.settings {
@@ -104,16 +156,21 @@ pub(super) async fn keep_only_facts<F>(
                     .service_tier(settings.service_tier)
                     .reasoning_mode(settings.reasoning_mode);
             }
-            (resumed.open, resumed.logical_turn)
+            (resumed.open, resumed.logical_turn, resumed.round)
         }
-        None => (None, (0, None)),
+        None => (None, (0, None), None),
     };
+    let steps = round.map(|round| {
+        facts.replay_model(round.model);
+        round.steps
+    });
     let policy = FactsExecution {
         state_id,
         facts,
         open: SwapOption::empty(),
         logical_turn,
         steers: AtomicU32::new(0),
+        round: SwapOption::from_pointee(steps),
     };
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
@@ -127,9 +184,49 @@ struct FactsExecution {
     open: SwapOption<String>,
     logical_turn: (u64, Option<String>),
     steers: AtomicU32,
+    round: SwapOption<BTreeMap<String, RoundStep>>,
 }
 
 impl FactsExecution {
+    fn model_step(&self) -> ExecutionStepAdmission {
+        if let Some(model) = self.facts.take_replay() {
+            return ExecutionStepAdmission::Replay(model);
+        }
+        self.round.store(None);
+        ExecutionStepAdmission::Execute
+    }
+
+    fn tool_step(&self, input_json: &str) -> AgentResult<ExecutionStepAdmission> {
+        let Some(round) = self.round.load_full() else {
+            return Ok(ExecutionStepAdmission::Execute);
+        };
+        let call: CodeCall = serde_json::from_str(input_json)
+            .map_err(|error| invalid(&format!("began a tool step it cannot read: {error}")))?;
+        Ok(match round.get(&call.call_id) {
+            Some(RoundStep::Settled { items, success }) => ExecutionStepAdmission::Replay(
+                serde_json::json!({
+                    "cell": null,
+                    "call_id": call.call_id,
+                    "tool": qualified_tool_name(&call.name, call.namespace.as_deref()),
+                    "success": success,
+                    "duration_ns": 0,
+                    "work_duration_ns": 0,
+                    "metadata": null,
+                    "response_items": items,
+                })
+                .to_string(),
+            ),
+            Some(RoundStep::Intended)
+                if !crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) =>
+            {
+                ExecutionStepAdmission::Interrupted
+            }
+            Some(RoundStep::Intended | RoundStep::Undispatched) | None => {
+                ExecutionStepAdmission::Execute
+            }
+        })
+    }
+
     fn resumes(&self, operation_id: &str) -> bool {
         !crate::sim::mutated(crate::sim::Mutation::FactsResumeExecutes)
             && self
@@ -270,10 +367,16 @@ impl ExecutionPolicy for FactsExecution {
         &'a self,
         _operation_id: String,
         _step_id: String,
-        _kind: String,
-        _input_json: String,
+        kind: String,
+        input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<ExecutionStepAdmission>> {
-        Box::pin(async { Ok(ExecutionStepAdmission::Execute) })
+        Box::pin(async move {
+            match kind.as_str() {
+                "model_call" => Ok(self.model_step()),
+                "tool_call" => self.tool_step(&input_json),
+                _ => Ok(ExecutionStepAdmission::Execute),
+            }
+        })
     }
 
     fn complete_step<'a>(

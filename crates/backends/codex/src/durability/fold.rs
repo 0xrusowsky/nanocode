@@ -150,7 +150,22 @@ enum Phase {
     Tools {
         model_out: u64,
         calls: Vec<Call>,
+        #[serde(default)]
+        round: Box<Round>,
     },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Round {
+    start: usize,
+    id: String,
+    output: Vec<ResponseItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settled: Vec<Call>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -169,6 +184,8 @@ struct Call {
     intended: bool,
     output: bool,
     items: Option<Vec<ResponseItem>>,
+    #[serde(default)]
+    success: bool,
 }
 
 #[derive(Deserialize)]
@@ -268,6 +285,23 @@ pub(crate) struct OpenCall {
     pub(crate) output: bool,
 }
 
+pub(crate) enum RoundStep {
+    Settled {
+        items: Vec<ResponseItem>,
+        success: bool,
+    },
+    Intended,
+    Undispatched,
+}
+
+pub(crate) struct OpenRound {
+    pub(crate) history: Vec<ResponseItem>,
+    pub(crate) id: String,
+    pub(crate) output: Vec<ResponseItem>,
+    pub(crate) continuation: Option<(String, usize)>,
+    pub(crate) steps: Vec<(String, RoundStep)>,
+}
+
 impl CodexFold {
     fn render_request(&self, rendered: &Rendered) -> Result<Vec<u8>, FoldError> {
         let history = ResponseHistory::new(self.history.clone());
@@ -365,8 +399,48 @@ impl CodexFold {
         matches!(self.phase, Phase::Ready)
     }
 
+    pub(crate) fn open_round(&self) -> Option<OpenRound> {
+        let Phase::Tools { calls, round, .. } = &self.phase else {
+            return None;
+        };
+        if round.id.is_empty() || !self.queued.is_empty() || round.start > self.history.len() {
+            return None;
+        }
+        let continuation = self
+            .render
+            .as_ref()
+            .filter(|rendered| rendered.template.stores())
+            .and_then(|_| {
+                let sent = round.sent?.checked_sub(self.prefix.len())?;
+                Some((round.previous_response_id.clone()?, sent))
+            });
+        let steps = round
+            .settled
+            .iter()
+            .chain(calls)
+            .map(|call| {
+                let step = match &call.items {
+                    Some(items) => RoundStep::Settled {
+                        items: items.clone(),
+                        success: call.success,
+                    },
+                    None if call.intended || call.output => RoundStep::Intended,
+                    None => RoundStep::Undispatched,
+                };
+                (call.id.clone(), step)
+            })
+            .collect();
+        Some(OpenRound {
+            history: self.history[..round.start].to_vec(),
+            id: round.id.clone(),
+            output: round.output.clone(),
+            continuation,
+            steps,
+        })
+    }
+
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall> {
-        let Phase::Tools { model_out, calls } = &self.phase else {
+        let Phase::Tools { model_out, calls, .. } = &self.phase else {
             return None;
         };
         calls
@@ -496,16 +570,25 @@ impl CodexFold {
             .enumerate()
             .filter_map(|(block, item)| call(block, item))
             .collect::<Vec<_>>();
+        let round = (!calls.is_empty()).then(|| Round {
+            start: self.history.len(),
+            id: response.id.clone(),
+            output: response.output.clone(),
+            previous_response_id: self.previous_response_id.clone(),
+            sent: self.render.as_ref().and_then(|rendered| rendered.sent),
+            settled: Vec::new(),
+        });
         self.previous_response_id = Some(response.id);
         self.record(response.output, &format!("{seq}"));
         let held = self.prefix.len() + self.history.len();
         if let Some(rendered) = &mut self.render {
             rendered.sent = Some(held);
         }
-        if !calls.is_empty() {
+        if let Some(round) = round {
             self.phase = Phase::Tools {
                 model_out: seq,
                 calls,
+                round: Box::new(round),
             };
         }
         Ok(())
@@ -540,7 +623,7 @@ impl CodexFold {
     }
 
     fn call(&mut self, seq: u64, id: &str) -> Result<(u64, &mut Call), FoldError> {
-        let Phase::Tools { model_out, calls } = &mut self.phase else {
+        let Phase::Tools { model_out, calls, .. } = &mut self.phase else {
             return Err(rejected(
                 seq,
                 "a Codex tool call arrived outside a tool round",
@@ -574,6 +657,7 @@ impl CodexFold {
             return Err(rejected(seq, "a Codex tool result arrived twice"));
         }
         call.output = true;
+        call.success = output.success;
         call.items = match call.kind {
             Kind::Function => Some(vec![crate::model::function_tool_output(
                 call.id.clone(),
@@ -590,12 +674,15 @@ impl CodexFold {
     }
 
     fn settle(&mut self) {
-        let Phase::Tools { calls, .. } = &mut self.phase else {
+        let Phase::Tools { calls, round, .. } = &mut self.phase else {
             return;
         };
         let done = calls.iter().take_while(|call| call.items.is_some()).count();
         let settled = calls.drain(..done).collect::<Vec<_>>();
         let finished = calls.is_empty();
+        if !finished {
+            round.settled.extend(settled.iter().cloned());
+        }
         if finished {
             self.phase = Phase::Ready;
         }
@@ -937,6 +1024,7 @@ fn call(block: usize, item: &ResponseItem) -> Option<Call> {
         intended: false,
         output: false,
         items: None,
+        success: false,
     })
 }
 

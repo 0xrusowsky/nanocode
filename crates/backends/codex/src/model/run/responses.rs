@@ -132,7 +132,7 @@ impl ModelRun {
             model,
             tool_output_tokens(model, self.config.custom_tool_output_tokens),
         );
-        if let Some(facts) = facts {
+        if let Some(facts) = facts.filter(|facts| !facts.replays()) {
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
             template.insert("service_tier".into(), Value::from(service_tier.as_str()));
@@ -214,7 +214,9 @@ impl ModelRun {
         let replayed = recovered.is_some();
         let mut images_omitted = false;
         let (recorded_result, transport_continuation_valid) = if let Some(output) = recovered {
-            (output, false)
+            let continues = self.config.store_responses
+                && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
+            (output, continues)
         } else {
             let mut current = sent.clone();
             let request = build(&inline_images(&self.images, current.clone()).await?)

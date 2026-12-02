@@ -37,8 +37,7 @@ const SET_EFFORT: &str = "\"effort\":\"high\"";
 const SIDE_QUESTION: &str = "SIDEQUESTION which ledger";
 const CUSTOM_MODEL: &str = "sim-custom";
 const LONG_RESULT: &str = "held ledger line ";
-const LONG_RESULT_REPEATS: usize =
-    nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
+const LONG_RESULT_REPEATS: usize = nanocode_backend_codex::client::session::TOOL_OUTPUT_TOKEN_LIMIT;
 const CONTINUED: &str = "\"previous_response_id\"";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
@@ -76,10 +75,12 @@ pub enum CarryMutation {
     CodexSettingsUnrestored,
     CodexContinuationUnrestored,
     CodexResultUntruncated,
+    CodexFactsRedispatches,
+    CodexFactsRoundUnreplayed,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 21] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -99,6 +100,8 @@ impl CarryMutation {
         Self::CodexSettingsUnrestored,
         Self::CodexContinuationUnrestored,
         Self::CodexResultUntruncated,
+        Self::CodexFactsRedispatches,
+        Self::CodexFactsRoundUnreplayed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -128,6 +131,8 @@ impl CarryMutation {
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
             Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
             Self::CodexResultUntruncated => "codex_result_untruncated",
+            Self::CodexFactsRedispatches => "codex_facts_redispatches",
+            Self::CodexFactsRoundUnreplayed => "codex_facts_round_unreplayed",
         }
     }
 
@@ -153,7 +158,9 @@ impl CarryMutation {
             | Self::CodexCompactionTurnUncounted
             | Self::CodexSettingsUnrestored
             | Self::CodexContinuationUnrestored
-            | Self::CodexResultUntruncated => nanocode_durability::sim::Mutation::None,
+            | Self::CodexResultUntruncated
+            | Self::CodexFactsRedispatches
+            | Self::CodexFactsRoundUnreplayed => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -191,6 +198,12 @@ impl CarryMutation {
             }
             Self::CodexResultUntruncated => {
                 nanocode_backend_codex::sim::Mutation::ResultUntruncated
+            }
+            Self::CodexFactsRedispatches => {
+                nanocode_backend_codex::sim::Mutation::FactsRedispatches
+            }
+            Self::CodexFactsRoundUnreplayed => {
+                nanocode_backend_codex::sim::Mutation::FactsRoundUnreplayed
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -260,11 +273,18 @@ enum Crash {
     Never,
     BetweenTurns,
     WhileCarrying,
+    WhileHolding,
 }
 
 const BACKENDS: [Backend; 2] = [Backend::Claude, Backend::Codex];
 const FIRSTS: [First; 3] = [First::Read, First::Unread, First::Rejected];
 const CRASHES: [Crash; 3] = [Crash::Never, Crash::BetweenTurns, Crash::WhileCarrying];
+const FACTS_CRASHES: [Crash; 4] = [
+    Crash::Never,
+    Crash::BetweenTurns,
+    Crash::WhileCarrying,
+    Crash::WhileHolding,
+];
 
 #[derive(Default)]
 struct Wire {
@@ -599,6 +619,10 @@ async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Resul
 }
 
 async fn settled_first(log: &nanocode::turnlog::OneLog) -> Result<(), String> {
+    settled(log, "the first turn").await
+}
+
+async fn settled(log: &nanocode::turnlog::OneLog, what: &str) -> Result<(), String> {
     let open = log
         .read(|fold| {
             fold.intents()
@@ -610,7 +634,7 @@ async fn settled_first(log: &nanocode::turnlog::OneLog) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "the first turn ended with intents {open:?} and no result for them"
+        "{what} ended with intents {open:?} and no result for them"
     ))
 }
 
@@ -620,9 +644,10 @@ async fn carry_turn(
     mutation: CarryMutation,
     request_id: &str,
     hang: bool,
+    hold: bool,
     receipts: bool,
 ) -> Result<(), String> {
-    wire.plan(&[false]);
+    wire.plan(if hold { &[true, false] } else { &[false] });
     wire.hang.store(hang, Ordering::Release);
     let request = match mutation {
         _ if !receipts => PromptRequest::new(format!("{FACTS_TURN} {request_id}")),
@@ -641,7 +666,9 @@ async fn carry_turn(
         | CarryMutation::CodexCompactionTurnUncounted
         | CarryMutation::CodexSettingsUnrestored
         | CarryMutation::CodexContinuationUnrestored
-        | CarryMutation::CodexResultUntruncated => {
+        | CarryMutation::CodexResultUntruncated
+        | CarryMutation::CodexFactsRedispatches
+        | CarryMutation::CodexFactsRoundUnreplayed => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -994,20 +1021,32 @@ async fn epoch_work(
     }
     if case.store == Store::PrunedKv {
         plain_turn(&agent, wire).await?;
-        if let Err(error) = carry_turn(&agent, wire, mutation, NEXT_REQUEST, false, true).await {
+        if let Err(error) =
+            carry_turn(&agent, wire, mutation, NEXT_REQUEST, false, false, true).await
+        {
             seen.refused.set(Some(error));
         }
         seen.stage.set(Stage::Done);
         return Ok(());
     }
     if *seen.stage.get() != Stage::Again {
-        let hang = case.crash == Crash::WhileCarrying
-            && matches!(*seen.stage.get(), Stage::BetweenTurns | Stage::Compacted);
+        let before = matches!(*seen.stage.get(), Stage::BetweenTurns | Stage::Compacted);
+        let hang = case.crash == Crash::WhileCarrying && before;
+        let hold = case.crash == Crash::WhileHolding && before;
         seen.stage.set(Stage::Carrying);
-        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, receipts).await?;
+        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, hold, receipts).await?;
         seen.stage.set(Stage::Again);
     }
-    carry_turn(&agent, wire, mutation, AGAIN_REQUEST, false, receipts).await?;
+    carry_turn(
+        &agent,
+        wire,
+        mutation,
+        AGAIN_REQUEST,
+        false,
+        false,
+        receipts,
+    )
+    .await?;
     seen.stage.set(Stage::Done);
     Ok(())
 }
@@ -1099,7 +1138,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
             let (_, parts) = media.open(case.store).await?;
             let parts = parts.ok_or("a log store opened without its turn log")?;
-            crate::codexfacts::check(
+            let checked = crate::codexfacts::check(
                 &parts.log,
                 SESSION,
                 &bodies,
@@ -1110,7 +1149,11 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 },
                 case.store.facts_only(),
             )
-            .await
+            .await?;
+            if case.store.facts_only() {
+                settled(&parts.log, "a facts-only session").await?;
+            }
+            Ok(checked)
         });
         match checked {
             (Ended::Finished, Some(Ok(checked))) => {
@@ -1351,7 +1394,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     }
     for store in [Store::FactsLog, Store::FactsStored] {
         for first in FIRSTS {
-            for crash in CRASHES {
+            for crash in FACTS_CRASHES {
                 cases.push(Case {
                     backend: Backend::Codex,
                     first,

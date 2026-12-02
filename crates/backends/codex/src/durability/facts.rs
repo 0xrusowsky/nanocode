@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_durability::facts::{FactLog, Folded, OwnedFact, commit_fact, fold_facts};
-use nanocode_sync::{future, mpsc, oneshot};
+use nanocode_sync::{Slot, future, mpsc, oneshot};
 
 use super::{CodexDecision, fold::CodexFold};
 
@@ -17,6 +17,7 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 pub struct CodexFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
+    replay: Slot<String>,
 }
 
 struct Owner {
@@ -103,7 +104,11 @@ impl CodexFacts {
     #[doc(hidden)]
     pub fn open(log: Arc<dyn FactLog>) -> Result<Self> {
         let jobs = spawn(Owner { log, folded: None })?;
-        Ok(Self { jobs, only: false })
+        Ok(Self {
+            jobs,
+            only: false,
+            replay: Slot::new(None),
+        })
     }
 
     #[doc(hidden)]
@@ -117,6 +122,18 @@ impl CodexFacts {
     #[must_use]
     pub const fn keeps_only_facts(&self) -> bool {
         self.only
+    }
+
+    pub(crate) fn replay_model(&self, recorded: String) {
+        drop(self.replay.put(recorded));
+    }
+
+    pub(crate) fn take_replay(&self) -> Option<String> {
+        self.replay.take()
+    }
+
+    pub(crate) fn replays(&self) -> bool {
+        !self.replay.is_empty()
     }
 
     async fn run<R: Send + 'static>(
