@@ -263,6 +263,10 @@ pub trait ChildJournalStore: Send + Sync + 'static {
     fn verifies_records(&self) -> bool {
         false
     }
+
+    fn keeps_only_facts(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]

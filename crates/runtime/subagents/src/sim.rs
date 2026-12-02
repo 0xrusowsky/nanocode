@@ -24,10 +24,11 @@ pub enum Mutation {
     ReadyStopsRoot,
     KeptRedelivered,
     SubmitKeepsTurn,
+    FactsJournaled,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -49,6 +50,7 @@ impl Mutation {
         Self::ReadyStopsRoot,
         Self::KeptRedelivered,
         Self::SubmitKeepsTurn,
+        Self::FactsJournaled,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -74,6 +76,7 @@ impl Mutation {
             Self::ReadyStopsRoot => "subagents_ready_stops_root",
             Self::KeptRedelivered => "subagents_kept_redelivered",
             Self::SubmitKeepsTurn => "subagents_submit_keeps_turn",
+            Self::FactsJournaled => "subagents_facts_journaled",
         }
     }
 }

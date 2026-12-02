@@ -811,6 +811,7 @@ pub struct Registry {
 struct JournalClaims {
     restored: nanocode_sync::Map<String, RestorationOutcome>,
     reserved: nanocode_sync::Map<String, nanocode_agent_core::backend::ChildJournal>,
+    facts: nanocode_sync::Map<String, ()>,
 }
 
 pub type ParentResolver = Arc<dyn Fn(&str) -> Option<Agent> + Send + Sync>;
@@ -3659,6 +3660,9 @@ impl Registry {
     }
 
     fn store_for(&self, root_session_id: &str) -> Option<Arc<dyn SubagentStore>> {
+        if self.keeps_only_facts(root_session_id) {
+            return None;
+        }
         self.journals
             .read(|journals| journals.get(root_session_id).cloned())
             .or_else(|| Option::clone(&self.store.get()))
@@ -3703,11 +3707,25 @@ impl Registry {
         });
     }
 
+    #[must_use]
+    pub fn keeps_only_facts(&self, root_session_id: &str) -> bool {
+        self.claims
+            .read(|claims| claims.facts.contains_key(root_session_id))
+    }
+
     fn adopt_journal(self: &Arc<Self>, handle: &AgentHandle) {
         let Some(journal) = handle.child_journal() else {
             return;
         };
         let root = handle.session_id().to_owned();
+        if journal.store().keeps_only_facts()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsJournaled)
+        {
+            self.claims.update(|claims| {
+                claims.facts.insert(root.clone(), ());
+            });
+            return;
+        }
         let (ready, gate) = nanocode_sync::watch::channel(RestorationState::Loading);
         let Some(journal) = self.claims.try_update(|claims| {
             if claims.restored.contains_key(&root) {
