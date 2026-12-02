@@ -93,16 +93,33 @@ impl Owner {
 
     async fn commit(&mut self, fact: OwnedFact<super::ClaudeDecision>) -> Result<u64> {
         let folded = self.taken().await?;
-        match commit_fact(&*self.log, folded, fact).await {
+        let at = folded.seq();
+        let again = fact.clone();
+        let refused = match commit_fact(&*self.log, folded, fact).await {
             Ok((folded, seq)) => {
                 self.folded = Some(folded);
-                Ok(seq)
+                return Ok(seq);
             }
-            Err(error) => {
-                self.synced.clear();
-                Err(store_error(error))
-            }
+            Err(error) => error,
+        };
+        self.synced.clear();
+        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
+            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
+        {
+            return Err(store_error(refused));
         }
+        let folded = fold_facts::<ClaudeFold>(&*self.log)
+            .await
+            .map_err(store_error)?;
+        if folded.seq() == at {
+            self.folded = Some(folded);
+            return Err(store_error(refused));
+        }
+        let (folded, seq) = commit_fact(&*self.log, folded, again)
+            .await
+            .map_err(store_error)?;
+        self.folded = Some(folded);
+        Ok(seq)
     }
 
     async fn refresh(&mut self) -> Result<()> {

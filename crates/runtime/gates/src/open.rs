@@ -294,6 +294,7 @@ impl GateSession {
 
     pub(crate) async fn rebuild(
         &mut self,
+        base: u64,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
@@ -337,7 +338,11 @@ impl GateSession {
                         response,
                         content: None,
                     }));
-                    let model_out = facts.len() as u64;
+                    let model_out = if crate::sim::mutated(crate::sim::Mutation::RebuildUnbased) {
+                        facts.len() as u64
+                    } else {
+                        base + facts.len() as u64
+                    };
                     state.output(call, &blocks);
                     let effect = at.is_some_and(|at| gated.contains(&at));
                     for (index, block) in blocks.iter().enumerate() {
@@ -424,7 +429,7 @@ impl GateSession {
                 }
                 Entry::Close(outcome) => {
                     let turn = started.take().unwrap_or_else(|| state.turn.clone());
-                    facts.push(closed(turn, outcome, facts.len() as u64)?);
+                    facts.push(closed(turn, outcome, base + facts.len() as u64)?);
                     state.closed();
                 }
                 Entry::Seen(_) => {

@@ -56,6 +56,7 @@ const TURN_ID_KEY: &str = "turn_id";
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
 const EPOCHS_MAX: u64 = 4;
+const GATED_TURNS: [&str; 3] = [FIRST_REQUEST, NEXT_REQUEST, AGAIN_REQUEST];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CarryMutation {
@@ -91,10 +92,14 @@ pub enum CarryMutation {
     ClaudeFactsSteersUnconsumed,
     ClaudeFactsRedispatches,
     GatesSeenIgnored,
+    GatesRebuildUnbased,
+    GatesCompactionBuffered,
+    ClaudeFactsStaleFoldKept,
+    CodexFactsStaleFoldKept,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 36] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -127,6 +132,10 @@ impl CarryMutation {
         Self::ClaudeFactsSteersUnconsumed,
         Self::ClaudeFactsRedispatches,
         Self::GatesSeenIgnored,
+        Self::GatesRebuildUnbased,
+        Self::GatesCompactionBuffered,
+        Self::ClaudeFactsStaleFoldKept,
+        Self::CodexFactsStaleFoldKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -169,6 +178,10 @@ impl CarryMutation {
             Self::ClaudeFactsSteersUnconsumed => "claude_facts_steers_unconsumed",
             Self::ClaudeFactsRedispatches => "claude_facts_redispatches",
             Self::GatesSeenIgnored => "gates_seen_ignored",
+            Self::GatesRebuildUnbased => "gates_rebuild_unbased",
+            Self::GatesCompactionBuffered => "gates_compaction_buffered",
+            Self::ClaudeFactsStaleFoldKept => "claude_facts_stale_fold_kept",
+            Self::CodexFactsStaleFoldKept => "codex_facts_stale_fold_kept",
         }
     }
 
@@ -207,13 +220,19 @@ impl CarryMutation {
             | Self::ClaudeFactsPlacedSteerCarried
             | Self::ClaudeFactsSteersUnconsumed
             | Self::ClaudeFactsRedispatches
-            | Self::GatesSeenIgnored => nanocode_durability::sim::Mutation::None,
+            | Self::GatesSeenIgnored
+            | Self::GatesRebuildUnbased
+            | Self::GatesCompactionBuffered
+            | Self::ClaudeFactsStaleFoldKept
+            | Self::CodexFactsStaleFoldKept => nanocode_durability::sim::Mutation::None,
         }
     }
 
     const fn gates(self) -> nanocode_gates::sim::Mutation {
         match self {
             Self::GatesSeenIgnored => nanocode_gates::sim::Mutation::SeenIgnored,
+            Self::GatesRebuildUnbased => nanocode_gates::sim::Mutation::RebuildUnbased,
+            Self::GatesCompactionBuffered => nanocode_gates::sim::Mutation::CompactionBuffered,
             _ => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -232,6 +251,7 @@ impl CarryMutation {
                 nanocode::claude::sim::Mutation::FactsSteersUnconsumed
             }
             Self::ClaudeFactsRedispatches => nanocode::claude::sim::Mutation::FactsRedispatches,
+            Self::ClaudeFactsStaleFoldKept => nanocode::claude::sim::Mutation::FactsStaleFoldKept,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -285,6 +305,7 @@ impl CarryMutation {
             Self::CodexFactsPlacedSteerCarried => {
                 nanocode_backend_codex::sim::Mutation::FactsPlacedSteerCarried
             }
+            Self::CodexFactsStaleFoldKept => nanocode_backend_codex::sim::Mutation::FactsStaleFoldKept,
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -689,13 +710,67 @@ async fn open(
     Ok(agent)
 }
 
-async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Result<(), String> {
+async fn logged(
+    log: Option<&nanocode_agent::GateLog>,
+    request_id: &str,
+    prompt: &str,
+) -> Result<bool, String> {
+    let Some(log) = log else {
+        return Ok(true);
+    };
+    let submission = nanocode::session_host::Submission {
+        request_id: request_id.to_owned(),
+        prompt: Prompt::new(prompt),
+        hand: None,
+        metadata: crate::threadscope::raw(&json!({})),
+    };
+    match log.submit(&submission).await {
+        Ok(nanocode::session_host::Submitted::Accepted { .. }) => {}
+        Ok(nanocode::session_host::Submitted::Existing(record)) if record.state.is_terminal() => {
+            return Ok(false);
+        }
+        Ok(nanocode::session_host::Submitted::Existing(_)) => {}
+        answer => return Err(format!("{request_id} submit: {answer:?}")),
+    }
+    nanocode::session_host::TurnLog::start(log, request_id)
+        .await
+        .map_err(|error| format!("{request_id} start: {error}"))?;
+    Ok(true)
+}
+
+async fn finished(log: Option<&nanocode_agent::GateLog>, request_id: &str) -> Result<(), String> {
+    let Some(log) = log else {
+        return Ok(());
+    };
+    match nanocode::session_host::TurnLog::finish(
+        log,
+        request_id,
+        nanocode::session_host::TurnState::Completed,
+        &serde_json::Map::new(),
+    )
+    .await
+    {
+        Ok(Some(_)) => Ok(()),
+        answer => Err(format!("{request_id} finish: {answer:?}")),
+    }
+}
+
+async fn first_turn(
+    agent: &nanocode::Agent,
+    wire: &Wire,
+    first: First,
+    log: Option<&nanocode_agent::GateLog>,
+) -> Result<(), String> {
     wire.plan(match first {
         First::Read => &[true, false],
         First::Unread | First::Rejected => &[true],
     });
+    let prompt = "FIRSTTURN look up the balance";
+    if !logged(log, FIRST_REQUEST, prompt).await? {
+        return Ok(());
+    }
     let turn = agent
-        .prompt(PromptRequest::new("FIRSTTURN look up the balance").request_id(FIRST_REQUEST))
+        .prompt(PromptRequest::new(prompt).request_id(FIRST_REQUEST))
         .await
         .map_err(|error| format!("first turn: {error}"))?;
     while !wire.entered.load(Ordering::Acquire) {
@@ -716,7 +791,7 @@ async fn first_turn(agent: &nanocode::Agent, wire: &Wire, first: First) -> Resul
     let result = turn.result().await;
     match (first, result) {
         (First::Read, Err(error)) => Err(format!("first turn result: {error}")),
-        _ => Ok(()),
+        _ => finished(log, FIRST_REQUEST).await,
     }
 }
 
@@ -745,9 +820,8 @@ async fn carry_turn(
     wire: &Wire,
     mutation: CarryMutation,
     request_id: &str,
-    hang: bool,
-    hold: bool,
-    facts: bool,
+    (hang, hold, facts): (bool, bool, bool),
+    log: Option<&nanocode_agent::GateLog>,
 ) -> Result<(), String> {
     wire.plan(if hold { &[true, false] } else { &[false] });
     wire.hang.store(hang, Ordering::Release);
@@ -782,7 +856,11 @@ async fn carry_turn(
         | CarryMutation::ClaudeFactsPlacedSteerCarried
         | CarryMutation::ClaudeFactsSteersUnconsumed
         | CarryMutation::ClaudeFactsRedispatches
-        | CarryMutation::GatesSeenIgnored => {
+        | CarryMutation::GatesSeenIgnored
+        | CarryMutation::GatesRebuildUnbased
+        | CarryMutation::GatesCompactionBuffered
+        | CarryMutation::ClaudeFactsStaleFoldKept
+        | CarryMutation::CodexFactsStaleFoldKept => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -793,6 +871,9 @@ async fn carry_turn(
         }
     }
     .request_id(request_id);
+    if !logged(log, request_id, &format!("{FACTS_TURN} {request_id}")).await? {
+        return Ok(());
+    }
     let turn = agent
         .prompt(request)
         .await
@@ -800,7 +881,8 @@ async fn carry_turn(
     turn.result()
         .await
         .map(drop)
-        .map_err(|error| format!("{request_id} result: {error}"))
+        .map_err(|error| format!("{request_id} result: {error}"))?;
+    finished(log, request_id).await
 }
 
 async fn plain_turn(agent: &nanocode::Agent, wire: &Wire) -> Result<(), String> {
@@ -815,9 +897,8 @@ async fn plain_turn(agent: &nanocode::Agent, wire: &Wire) -> Result<(), String> 
         .map_err(|error| format!("other turn result: {error}"))
 }
 
-async fn steer_inputs(log: &Arc<nanocode::turnlog::OneLog>) -> Result<usize, String> {
-    let store = log.store();
-    let logs = nanocode_durability_core::StateStore::facts(&store)
+async fn steer_inputs(store: &impl nanocode_durability_core::StateStore) -> Result<usize, String> {
+    let logs = nanocode_durability_core::StateStore::facts(store)
         .ok_or("a facts-only store serves no fact logs")?;
     let replay = logs
         .scoped(SESSION, true)
@@ -864,13 +945,35 @@ enum Store {
     FactsLog,
     FactsStored,
     FactsImaged,
+    FactsGated,
 }
 
 impl Store {
     const fn facts_only(self) -> bool {
-        matches!(self, Self::FactsLog | Self::FactsStored | Self::FactsImaged)
+        matches!(
+            self,
+            Self::FactsLog | Self::FactsStored | Self::FactsImaged | Self::FactsGated
+        )
+    }
+
+    const fn compacts(self) -> bool {
+        matches!(self, Self::FactsLog | Self::FactsGated)
     }
 }
+
+struct HoldEffects;
+
+impl nanocode_gates::Tools for HoldEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+}
+
+type Opened = (
+    SessionStore,
+    Option<nanocode::turnlog::Parts>,
+    Option<Arc<nanocode_gates::GateFacts>>,
+);
 
 struct FactsOnly<S>(S);
 
@@ -1028,14 +1131,39 @@ struct Media {
     kv: SimKv,
     disk: Arc<Disk>,
     blobs: nanocode::SharedBlobStore,
+    gates: Arc<nanocode_gatelog::MemoryGates>,
+    backend: Backend,
 }
 
 impl Media {
-    async fn open(
-        &self,
-        store: Store,
-    ) -> Result<(SessionStore, Option<nanocode::turnlog::Parts>), String> {
+    async fn open(&self, store: Store) -> Result<Opened, String> {
         match store {
+            Store::FactsGated => {
+                let facts = Arc::new(nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
+                    store: Arc::clone(&self.gates) as nanocode_gates::SharedGates,
+                    policy: nanocode_gates::Policy {
+                        codec: nanocode_gatelog::Codec::Plain,
+                        at_risk: nanocode_gatelog::AtRisk { max: None },
+                        seen: nanocode_gates::Window::Turns(GATED_TURNS.len() as u64),
+                        thinking: nanocode_gatelog::ThinkingRetention::Session,
+                    },
+                    extract: match self.backend {
+                        Backend::Claude => Arc::new(
+                            nanocode::claude::durability::ClaudeExtract::new(vec![TOOL.to_owned()]),
+                        ),
+                        Backend::Codex => Arc::new(nanocode_backend_codex::durability::CodexExtract::new(
+                            false,
+                            vec![TOOL.to_owned()],
+                        )),
+                    },
+                    tools: Arc::new(HoldEffects),
+                    workspace: None,
+                }));
+                let opened =
+                    nanocode::session_store(nanocode_gates::GateStateStore::new(Arc::clone(&facts)))
+                        .map_err(|error| format!("session store: {error}"))?;
+                Ok((opened, None, Some(facts)))
+            }
             Store::Kv | Store::PrunedKv => {
                 let opened = nanocode::session_store(KeyValueStore::new(self.kv.clone()))
                     .map_err(|error| format!("session store: {error}"))?;
@@ -1045,6 +1173,7 @@ impl Media {
                     } else {
                         opened
                     },
+                    None,
                     None,
                 ))
             }
@@ -1073,7 +1202,7 @@ impl Media {
                 }
                 .map_err(|error| format!("turn log: {error}"))?;
                 parts.log.settle_durably();
-                Ok((parts.store.clone(), Some(parts)))
+                Ok((parts.store.clone(), Some(parts), None))
             }
         }
     }
@@ -1093,6 +1222,7 @@ struct Run {
 struct Seen {
     stage: Atom<Stage>,
     first_read: Atom<Option<Option<bool>>>,
+    written: Atom<usize>,
     refused: Atom<Option<String>>,
     explicit_from: Atom<Option<usize>>,
 }
@@ -1105,11 +1235,17 @@ async fn epoch_work(
     seen: &Seen,
     explicit: bool,
 ) -> Result<(), String> {
-    let (store, parts) = media.open(case.store).await?;
+    let (store, parts, gated) = media.open(case.store).await?;
     let gate = parts
         .as_ref()
-        .filter(|_| mutation != CarryMutation::GateDropped)
-        .map(|parts| Arc::clone(&parts.gate));
+        .map(|parts| Arc::clone(&parts.gate))
+        .or_else(|| {
+            gated.as_ref().map(|facts| {
+                Arc::new(nanocode_gates::GateEffects::new(facts.log(SESSION)))
+                    as Arc<dyn nanocode::turnlog::EffectGate>
+            })
+        })
+        .filter(|_| mutation != CarryMutation::GateDropped);
     let runtime = runtime(
         case.backend,
         wire,
@@ -1138,14 +1274,33 @@ async fn epoch_work(
         reopened.then_some(OPEN_THINKING),
     )
     .await?;
+    let log = match &gated {
+        Some(facts) => Some(
+            nanocode_agent::GateLog::open(facts.log(SESSION), SESSION)
+                .await
+                .map_err(|error| format!("open the gate log: {error}"))?,
+        ),
+        None => None,
+    };
+    let log = log.as_ref();
     if case.store.facts_only() && at != Stage::Fresh {
         let receipt = agent
             .steer_receipt(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
             .await
             .map_err(|error| format!("steer_receipt: {error}"))?;
-        let held = match &parts {
-            Some(parts) => steer_inputs(&parts.log).await?,
-            None => 0,
+        let held = match (&parts, &gated) {
+            (Some(parts), _) => steer_inputs(&parts.log.store()).await?,
+            (None, Some(facts)) => steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?,
+            (None, None) => 0,
+        };
+        if gated.is_some() && held > 0 {
+            return Err(format!(
+                "a reopened compacted gate log's live context still holds the steer {held} times"
+            ));
+        }
+        let held = match &gated {
+            Some(_) => *seen.written.get(),
+            None => held,
         };
         let expected = match held {
             0 => nanocode::SteerReceiptStatus::Absent,
@@ -1158,13 +1313,17 @@ async fn epoch_work(
         }
     }
     if at == Stage::Fresh {
-        first_turn(&agent, wire, case.first).await?;
+        first_turn(&agent, wire, case.first, log).await?;
         if let Some(parts) = &parts {
             settled_first(&parts.log).await?;
         }
+        if let Some(facts) = &gated {
+            seen.written
+                .set(steer_inputs(&nanocode_gates::GateStateStore::new(Arc::clone(facts))).await?);
+        }
         seen.first_read.set(Some(read(&store).await?));
         seen.stage.set(Stage::BetweenTurns);
-        if case.crash == Crash::BetweenTurns && case.store != Store::FactsLog {
+        if case.crash == Crash::BetweenTurns && !case.store.compacts() {
             return Ok(());
         }
     }
@@ -1175,7 +1334,7 @@ async fn epoch_work(
             .await
             .map_err(|error| format!("side question: {error}"))?;
     }
-    if case.store == Store::FactsLog && *seen.stage.get() == Stage::BetweenTurns {
+    if case.store.compacts() && *seen.stage.get() == Stage::BetweenTurns {
         wire.plan(&[]);
         agent
             .set_thinking(SET_THINKING)
@@ -1193,7 +1352,7 @@ async fn epoch_work(
     if case.store == Store::PrunedKv {
         plain_turn(&agent, wire).await?;
         if let Err(error) =
-            carry_turn(&agent, wire, mutation, NEXT_REQUEST, false, false, false).await
+            carry_turn(&agent, wire, mutation, NEXT_REQUEST, (false, false, false), None).await
         {
             seen.refused.set(Some(error));
         }
@@ -1205,7 +1364,7 @@ async fn epoch_work(
         let hang = case.crash == Crash::WhileCarrying && before;
         let hold = case.crash == Crash::WhileHolding && before;
         seen.stage.set(Stage::Carrying);
-        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, hold, facts).await?;
+        carry_turn(&agent, wire, mutation, NEXT_REQUEST, (hang, hold, facts), log).await?;
         seen.stage.set(Stage::Again);
     }
     carry_turn(
@@ -1213,9 +1372,8 @@ async fn epoch_work(
         wire,
         mutation,
         AGAIN_REQUEST,
-        false,
-        false,
-        facts,
+        (false, false, facts),
+        log,
     )
     .await?;
     seen.stage.set(Stage::Done);
@@ -1265,11 +1423,14 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         ),
         disk: Disk::new(),
         blobs: Arc::new(nanocode_durability::MemoryBlobStore::new()),
+        gates: Arc::new(nanocode_gatelog::MemoryGates::new()),
+        backend: case.backend,
     };
     let wire = Arc::new(Wire::default());
     let seen = Seen {
         stage: Atom::new(Stage::Fresh),
         first_read: Atom::new(None),
+        written: Atom::new(0),
         refused: Atom::new(None),
         explicit_from: Atom::new(None),
     };
@@ -1307,10 +1468,13 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     if !run.wrong.is_empty() {
         return (run, calls);
     }
-    if (case.store == Store::Log || case.store.facts_only()) && case.backend == Backend::Codex {
+    if (case.store == Store::Log || case.store.facts_only())
+        && case.store != Store::FactsGated
+        && case.backend == Backend::Codex
+    {
         let bodies = wire.bodies.get();
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
-            let (_, parts) = media.open(case.store).await?;
+            let (_, parts, _) = media.open(case.store).await?;
             let parts = parts.ok_or("a log store opened without its turn log")?;
             let checked = crate::codexfacts::check(
                 &parts.log,
@@ -1326,7 +1490,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             .await?;
             if case.store.facts_only() {
                 settled(&parts.log, "a facts-only session").await?;
-                let held = steer_inputs(&parts.log).await?;
+                let held = steer_inputs(&parts.log.store()).await?;
                 if held != 1 {
                     return Err(format!(
                         "a facts-only session's log holds the carried steer {held} times, not once"
@@ -1355,11 +1519,24 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             }
         }
     }
-    if case.store.facts_only() && case.backend == Backend::Claude {
+    if case.store.facts_only()
+        && (case.backend == Backend::Claude || case.store == Store::FactsGated)
+    {
         let held = epoch(seed, &clock, &format!("{label} steers"), async {
-            let (_, parts) = media.open(case.store).await?;
+            let (_, parts, gated) = media.open(case.store).await?;
+            if let Some(facts) = gated {
+                let held = nanocode_durability_core::FactLog::holds(
+                    &*facts.log(SESSION),
+                    &nanocode_durability_core::InputKind::Steer {
+                        message_id: Some(STEER_ID.to_owned()),
+                    },
+                )
+                .await
+                .map_err(|error| format!("holds: {error}"))?;
+                return Ok(usize::from(held));
+            }
             let parts = parts.ok_or("a log store opened without its turn log")?;
-            steer_inputs(&parts.log).await
+            steer_inputs(&parts.log.store()).await
         });
         match held {
             (Ended::Finished, Some(Ok(1))) => {}
@@ -1581,7 +1758,7 @@ async fn facts_only_parts(
 fn check_read(seed: u64, clock: &Arc<Clock>, media: &Media, store: Store) -> Option<bool> {
     let seen = Atom::new(None);
     let (_, result) = epoch(seed, clock, "steer_carry read", async {
-        let (opened, _parts) = media.open(store).await?;
+        let (opened, _parts, _gated) = media.open(store).await?;
         seen.set(read(&opened).await?);
         Ok(())
     });
@@ -1648,6 +1825,16 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
                 first,
                 crash,
                 store: Store::FactsLog,
+            });
+        }
+    }
+    for backend in BACKENDS {
+        for crash in FACTS_CRASHES {
+            cases.push(Case {
+                backend,
+                first: First::Read,
+                crash,
+                store: Store::FactsGated,
             });
         }
     }

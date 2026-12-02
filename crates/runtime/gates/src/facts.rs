@@ -402,8 +402,8 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         self.drain(extract, tools, keys).await?;
-        let rebuilt = self.rebuild(extract, tools, keys).await?;
         let base = self.log.last;
+        let rebuilt = self.rebuild(base, extract, tools, keys).await?;
         self.log.prefix = (base + 1..).zip(rebuilt.iter().map(inlined)).collect();
         self.log.last = base + rebuilt.len() as u64;
         self.log.floor = self.log.last;
@@ -510,7 +510,8 @@ impl GateSession {
         self.log.blobs.extend(blobs.iter().cloned());
         self.log.last = next - 1;
         let at_risk = self.policy().at_risk.max.is_some();
-        let gate = facts.iter().any(|fact| gates(fact, at_risk, tools));
+        let gate = facts.iter().any(|fact| gates(fact, at_risk, tools))
+            || (facts.iter().any(|fact| self.compaction(fact, extract)) && self.between(&facts));
         self.log.buffered.push(Appended {
             first,
             facts,
@@ -520,6 +521,29 @@ impl GateSession {
             self.drain(extract, tools, keys).await?;
         }
         Ok((seq, self.log.last))
+    }
+
+    fn compaction(&self, fact: &StoredFact, extract: &dyn Extract) -> bool {
+        match fact {
+            Fact::Decision(Decision::Backend(body)) => {
+                extract.decided(body) == Decided::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::CompactionBuffered)
+            }
+            Fact::ModelOut(_) => self.facts.compacting.is_some(),
+            _ => false,
+        }
+    }
+
+    fn between(&self, facts: &[StoredFact]) -> bool {
+        self.writer()
+            .is_ok_and(|writer| *writer.turn() == nanocode_gatelog::Turn::Open)
+            && !self
+                .log
+                .buffered
+                .iter()
+                .flat_map(|appended| &appended.facts)
+                .chain(facts)
+                .any(|fact| matches!(fact, Fact::Input(input) if input.kind == InputKind::Prompt))
     }
 
     fn view(

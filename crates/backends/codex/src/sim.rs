@@ -28,6 +28,7 @@ pub enum Mutation {
     DeferredJournalOnStore,
     HistoryDiffedStale,
     UndispatchedUnknown,
+    FactsStaleFoldKept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
