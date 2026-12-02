@@ -382,6 +382,7 @@ struct Options {
     external: bool,
     zstd: bool,
     compact: u64,
+    seen: u64,
 }
 
 impl Options {
@@ -409,6 +410,7 @@ impl Options {
             external: flag("--external"),
             zstd: flag("--zstd"),
             compact: number("--compact=", 0)?,
+            seen: number("--seen=", 0)?,
         })
     }
 }
@@ -977,12 +979,17 @@ struct GateTurn {
     other: u64,
     entries: u64,
     heap: u64,
+    stored_total: u64,
     micros: u64,
 }
 
 impl GateTurn {
     const fn stored(&self) -> u64 {
         self.gate_bytes + self.chunk_bytes
+    }
+
+    const fn runtime_heap(&self) -> u64 {
+        self.heap.saturating_sub(self.stored_total)
     }
 
     const fn must(&self) -> u64 {
@@ -1032,7 +1039,11 @@ fn gate_policy(options: &Options) -> Result<nanocode_gates::Policy, String> {
     Ok(nanocode_gates::Policy {
         codec,
         at_risk: nanocode_gatelog::AtRisk { max: None },
-        seen: nanocode_gates::Window::Turns(options.turns),
+        seen: nanocode_gates::Window::Turns(match (options.seen, options.compact) {
+            (0, 0) => options.turns,
+            (0, compact) => compact,
+            (seen, _) => seen,
+        }),
         thinking: nanocode_gatelog::ThinkingRetention::Session,
     })
 }
@@ -1120,6 +1131,9 @@ fn drive_gates(options: &Options, model: &Arc<Model>) -> Result<Vec<GateTurn>, S
                 per[index].micros = u64::try_from(started.elapsed().as_micros())
                     .map_err(|error| error.to_string())?;
                 per[index].heap = memory::Heap::count().live as u64;
+                let stored = store.meter();
+                per[index].stored_total =
+                    stored.gate_bytes + stored.chunk_bytes + stored.template_bytes;
             }
             memory::close(Some(spawned)).await;
             drop(runtime.shutdown().await);
@@ -1186,26 +1200,32 @@ fn report_gates(options: &Options, per: &[GateTurn]) {
             .collect::<Vec<_>>()
             .join("/")
     };
-    let ends = quarters
-        .iter()
-        .filter_map(|quarter| quarter.last())
-        .map(|turned| turned.heap.to_string())
-        .collect::<Vec<_>>()
-        .join("/");
+    let ends = |pick: fn(&GateTurn) -> u64| {
+        quarters
+            .iter()
+            .filter_map(|quarter| quarter.last())
+            .map(|turned| pick(turned).to_string())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     println!(
-        "FLAT mode=warm_writeset layout=gates compact={} turns={} quarters store_written={} micros={} heap_live={}",
+        "FLAT mode=warm_writeset layout=gates compact={} seen={} turns={} quarters store_written={} micros={} heap_live={} heap_runtime={}",
         options.compact,
+        options.seen,
         options.turns,
         window(GateTurn::stored),
         window(|turned| turned.micros),
-        ends,
+        ends(|turned| turned.heap),
+        ends(GateTurn::runtime_heap),
     );
     let heap = memory::Heap::count();
     println!(
-        "MEMORY mode=warm_writeset layout=gates compact={} turns={} heap_live={} heap_peak={} micros_per_turn={:.0}",
+        "MEMORY mode=warm_writeset layout=gates compact={} seen={} turns={} heap_live={} heap_runtime={} heap_peak={} micros_per_turn={:.0}",
         options.compact,
+        options.seen,
         options.turns,
         measured.last().map_or(0, |turned| turned.heap),
+        measured.last().map_or(0, |turned| turned.runtime_heap()),
         heap.peak,
         mean(|turned| turned.micros),
     );
