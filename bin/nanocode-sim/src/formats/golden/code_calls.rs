@@ -32,6 +32,16 @@ pub(super) const FAMILY: Family = Family {
     read,
 };
 
+/// The same session, reopened with `open_session` before turn `REOPEN_AT`: the code rounds of the
+/// turns after the reopen are retained beside the earlier ones.
+pub(super) const REOPENED: Family = Family {
+    name: "claude_code_calls_reopened",
+    versions: super::claude::versions,
+    write: write_reopened,
+    read,
+};
+
+const REOPEN_AT: u64 = 2;
 const TOOL: &str = "lookup";
 const EXECUTOR: &str = "local";
 const TURNS: u64 = 5;
@@ -42,8 +52,8 @@ const FAILED_TOOL: &str = "<tool_use_error>";
 
 /// A Claude mock that answers each turn with one Code Mode cell, which calls a host tool
 /// `CELL_CALLS` times, and then a closing text: every turn leaves a code call round.
-/// The writer runs every turn on one agent: a Code Mode session reopened with `open_session`
-/// has no tool handlers yet, so its cells would answer an error instead of a code call round.
+/// `FAMILY` runs every turn on one agent; `REOPENED` reopens it once (242b20d61 keeps a
+/// reopened Code Mode session's exec and wait handlers).
 struct Wire {
     turn: AtomicU64,
     round: AtomicU64,
@@ -192,7 +202,7 @@ async fn cell_turn(agent: &nanocode::Agent, wire: &Wire, at: u64) -> Result<(), 
     Ok(())
 }
 
-async fn written(budgeted: bool) -> Result<Vec<u8>, String> {
+async fn written(budgeted: bool, reopen: Option<u64>) -> Result<Vec<u8>, String> {
     let host = Arc::new(nanocode_turnlog::MemoryLog::new());
     let log = opened(Arc::clone(&host)).await?;
     let wire = Wire::new();
@@ -203,16 +213,20 @@ async fn written(budgeted: bool) -> Result<Vec<u8>, String> {
         store
     };
     let runtime = runtime(&wire, &log, store).await?;
-    let agent = memory::claude_spawn(&runtime, true).await?;
+    let mut agent = Some(memory::claude_spawn(&runtime, true).await?);
     for at in 0..TURNS {
-        cell_turn(&agent, &wire, at).await?;
+        if reopen == Some(at) {
+            memory::close(agent.take()).await;
+            agent = Some(memory::reopen(&runtime, None, memory::Reopen::Open).await?);
+        }
+        cell_turn(agent.as_ref().ok_or("no agent")?, &wire, at).await?;
         let bodies = wire.bodies();
         let answered = bodies.last().ok_or("the agent sent no request")?;
         if answered.contains(FAILED_TOOL) {
             return Err(format!("turn {at}'s cell did not run"));
         }
     }
-    memory::close(Some(agent)).await;
+    memory::close(agent.take()).await;
     drop(runtime.shutdown().await);
     flushed(log).await?;
     image_bytes(&host)
@@ -221,7 +235,18 @@ async fn written(budgeted: bool) -> Result<Vec<u8>, String> {
 fn write(version: &str) -> Result<Vec<u8>, String> {
     let (released, budgeted) = writer(version)?;
     nanocode::claude::sim::release_formats(released);
-    let fixture = run("golden claude_code_calls write", written(budgeted));
+    let fixture = run("golden claude_code_calls write", written(budgeted, None));
+    nanocode::claude::sim::release_formats(false);
+    fixture
+}
+
+fn write_reopened(version: &str) -> Result<Vec<u8>, String> {
+    let (released, budgeted) = writer(version)?;
+    nanocode::claude::sim::release_formats(released);
+    let fixture = run(
+        "golden claude_code_calls_reopened write",
+        written(budgeted, Some(REOPEN_AT)),
+    );
     nanocode::claude::sim::release_formats(false);
     fixture
 }

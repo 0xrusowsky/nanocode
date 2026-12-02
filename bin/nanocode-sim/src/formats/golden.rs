@@ -34,7 +34,7 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 8] = [
+const FAMILIES: [Family; 9] = [
     state::FAMILY,
     rows::FAMILY,
     layouts::FAMILY,
@@ -43,6 +43,7 @@ const FAMILIES: [Family; 8] = [
     schema::FAMILY,
     claude::FAMILY,
     code_calls::FAMILY,
+    code_calls::REOPENED,
 ];
 
 fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {
