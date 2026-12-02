@@ -1295,7 +1295,7 @@ impl ThreadState {
                     row,
                 )
             }
-            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage { .. } => Ok(()),
+            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage(_) => Ok(()),
         }
     }
 

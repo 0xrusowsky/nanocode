@@ -1,4 +1,4 @@
-use nanocode_durability_core::{Input, InputKind};
+use nanocode_durability_core::{AgentMessageInput, Input, InputKind};
 use nanocode_gatelog::{ClientId, ID_BYTES, InputClass, VARINT_MAX, hash, put_var};
 use serde_json::value::RawValue;
 
@@ -82,7 +82,8 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
             client_id(InputClass::Harness, &[turn, &ordinal]),
             false,
         ),
-        InputKind::AgentMessage { from, message_id } => {
+        InputKind::AgentMessage(message) => {
+            let AgentMessageInput { from, message_id } = &**message;
             put_text(&mut bytes, from);
             put_maybe(&mut bytes, message_id.as_deref());
             match message_id {
@@ -200,7 +201,10 @@ pub(crate) fn unframed(
             let from = reader.text()?;
             let message_id = reader.maybe()?;
             let keyed = message_id.is_some();
-            (InputKind::AgentMessage { from, message_id }, keyed)
+            (
+                InputKind::AgentMessage(Box::new(AgentMessageInput { from, message_id })),
+                keyed,
+            )
         }
     };
     let metadata = json(reader.text()?.as_bytes())?;

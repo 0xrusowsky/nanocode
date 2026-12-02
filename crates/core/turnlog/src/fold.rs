@@ -5401,7 +5401,7 @@ impl Fold {
                     turn: input.turn.clone(),
                 }
             }
-            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage { .. } => {
+            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage(_) => {
                 return Ok(());
             }
         };

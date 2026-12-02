@@ -4,8 +4,8 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome, Replay, StoreError,
-    StoredFact, TurnStatus, Value,
+    AgentMessageInput, Digest, Fact, FactLog, FactLogs, Input, InputKind, Marker, Outcome, Replay,
+    StoreError, StoredFact, TurnStatus, Value,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -150,10 +150,10 @@ pub fn delivered(
     let message_id = (!mutated(Mutation::FactsMessageUnkeyed)).then(|| call.clone());
     Ok(Input {
         turn: turn.to_owned(),
-        kind: InputKind::AgentMessage {
+        kind: InputKind::AgentMessage(Box::new(AgentMessageInput {
             from: from.clone(),
             message_id,
-        },
+        })),
         value: prompt,
         metadata: raw(&Sends {
             sends: sends.to_vec(),
@@ -284,14 +284,21 @@ fn read_fact<'a>(
                     session.child =
                         serde_json::from_str::<ChildOf>(values.get(&input.metadata)?.get()).ok();
                 }
-                InputKind::AgentMessage {
-                    from,
-                    message_id: Some(id),
-                } => {
-                    let sends = serde_json::from_str::<Sends>(values.get(&input.metadata)?.get())
-                        .map_or_else(|_| vec![(from.clone(), id.clone())], |sends| sends.sends);
-                    for (from, call) in sends {
-                        delivered.insert((state.to_owned(), from, call));
+                InputKind::AgentMessage(message) => {
+                    if let AgentMessageInput {
+                        from,
+                        message_id: Some(id),
+                    } = &**message
+                    {
+                        let sends =
+                            serde_json::from_str::<Sends>(values.get(&input.metadata)?.get())
+                                .map_or_else(
+                                    |_| vec![(from.clone(), id.clone())],
+                                    |sends| sends.sends,
+                                );
+                        for (from, call) in sends {
+                            delivered.insert((state.to_owned(), from, call));
+                        }
                     }
                 }
                 _ => {}
