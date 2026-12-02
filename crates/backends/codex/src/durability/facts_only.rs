@@ -9,6 +9,7 @@ use std::{
 use nanocode_agent_core::{NanocodeError, Result as AgentResult};
 use nanocode_durability::{DurableSession, facts::FactLog};
 use nanocode_sync::SwapOption;
+use nanocode_tool_host::image::ImageHistory;
 
 use crate::{
     CodexBuilder,
@@ -133,7 +134,9 @@ pub(super) async fn keep_only_facts<F>(
     log: Arc<dyn FactLog>,
 ) -> AgentResult<CodexBuilder<F>> {
     let state_id = state.state_id().to_owned();
-    builder = builder.child_journal(state.child_journal());
+    builder = builder
+        .child_journal(state.child_journal())
+        .images(ImageHistory::default());
     if builder.explicit_session_id().is_none()
         && let Ok(session_id) = state_id.parse::<SessionId>()
     {
