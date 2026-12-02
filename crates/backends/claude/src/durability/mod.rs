@@ -356,7 +356,7 @@ impl ClaudeBuilder {
             .folded_execution_policy(policy, restored)
     }
 
-    pub(crate) fn deferred_durability(
+    pub(crate) async fn deferred_durability(
         self,
         state: &DurableSession,
         record: SessionRecord,
@@ -368,24 +368,56 @@ impl ClaudeBuilder {
             .capabilities(nanocode_agent_core::ModelTransport::Native)
             .check_service_tier(initial.service_tier)?;
         let existing = Arc::new(AtomicBool::new(false));
-        let (journal, seed) = state.seeded_child_journal();
+        let folded = match state.facts_only() {
+            true => Some(Folded::open(state).await?),
+            false => None,
+        };
+        let (journal, seed) = match &folded {
+            Some(folded) => folded.scratch.seeded_child_journal(),
+            None => state.seeded_child_journal(),
+        };
+        let lineage = record.lineage.clone();
+        let lazy = LazyClaudeExecution {
+            facts_only: folded.is_some(),
+            folded: nanocode_sync::Slot::new(folded),
+            ..LazyClaudeExecution::deferred(
+                state.shared_store(),
+                record,
+                initial,
+                Arc::clone(&existing),
+                seed.claim(),
+            )
+        };
         let builder = self
-            .lineage(record.lineage.clone())
+            .lineage(lineage)
             .thinking(initial.thinking)?
             .fast_mode(initial.service_tier != nanocode_agent_core::ServiceTier::Standard)
             .initial_developer_notices(vec![(nanocode_platform::uuid_v7().to_string(), notice)])
             .child_journal(journal)
-            .execution_policy(
-                Arc::new(LazyClaudeExecution::deferred(
-                    state.shared_store(),
-                    record,
-                    initial,
-                    Arc::clone(&existing),
-                    seed.claim(),
-                )),
-                None,
-            )?;
+            .execution_policy(Arc::new(lazy), None)?;
         Ok((builder, existing, seed))
+    }
+}
+
+struct Folded {
+    log: Arc<dyn nanocode_durability::FactLog>,
+    scratch: DurableSession,
+}
+
+impl Folded {
+    async fn open(state: &DurableSession) -> AgentResult<Self> {
+        let log = state.facts().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only durable session keeps a fact log".to_owned(),
+            ))
+        })?;
+        let scratch = DurableSession::open(
+            nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+            state.state_id().to_owned(),
+        )
+        .await
+        .map_err(agent_error)?;
+        Ok(Self { log, scratch })
     }
 }
 
@@ -429,6 +461,9 @@ struct LazyClaudeExecution {
     /// A continuation read ahead before the owner was acquired: the
     /// acquired execution starts with it, under its key.
     ahead: nanocode_sync::Slot<(String, Value)>,
+
+    facts_only: bool,
+    folded: nanocode_sync::Slot<Folded>,
 }
 
 impl LazyClaudeExecution {
@@ -441,6 +476,8 @@ impl LazyClaudeExecution {
             model: nanocode_sync::Atom::default(),
             deferred: None,
             ahead: nanocode_sync::Slot::default(),
+            facts_only: false,
+            folded: nanocode_sync::Slot::default(),
         }
     }
 
@@ -477,6 +514,15 @@ impl LazyClaudeExecution {
         let policy = self
             .ready
             .get_or_try_init(|| async {
+                if self.facts_only {
+                    let folded = self.folded.take().ok_or_else(|| {
+                        agent_error(nanocode_durability::Error::InvalidState(
+                            "a facts-only deferred session opens its scratch journal once"
+                                .to_owned(),
+                        ))
+                    })?;
+                    return self.folded_acquired(folded, initial, &committed).await;
+                }
                 let mut record = self.record.clone();
                 if let Some(model) = Option::clone(&self.model.get()) {
                     record.model = model;
@@ -585,6 +631,64 @@ impl LazyClaudeExecution {
             })
             .await?;
         Ok((policy, committed.load(Ordering::SeqCst)))
+    }
+
+    async fn folded_acquired(
+        &self,
+        folded: Folded,
+        initial: Option<EncodedPayload>,
+        committed: &AtomicBool,
+    ) -> AgentResult<Acquired> {
+        let Folded { log, scratch } = folded;
+        let deferred = self.deferred.as_ref().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only deferred execution acquires only its deferred session".to_owned(),
+            ))
+        })?;
+        let facts = ClaudeFacts::opened(log, true)?;
+        let reopened = facts.seq().await? != 0;
+        let restored = facts.read(ClaudeFold::restored).await?;
+        let owner = match initial.filter(|_| !reopened) {
+            Some(payload) => match scratch
+                .acquire_agent_with_initial_checkpoint_and_journal(
+                    Some(deferred.initial),
+                    payload,
+                    &deferred.journal,
+                )
+                .await
+                .map_err(agent_error)?
+            {
+                (owner, InitialAcquisition::Committed) => {
+                    committed.store(true, Ordering::SeqCst);
+                    owner
+                }
+                (owner, InitialAcquisition::Existing(_)) => owner,
+            },
+            None => scratch.acquire_agent().await.map_err(agent_error)?.0,
+        };
+        let hydrated = nanocode_sync::Slot::default();
+        if let Some((key, cursor)) = self.ahead.take() {
+            hydrated.put((key, ClaudeContinuation::whole(cursor), true));
+        }
+        Ok(Acquired {
+            execution: ClaudeExecution {
+                state_id: self.record.session_id.clone(),
+                owner,
+                branches: Branches {
+                    store: scratch.shared_store(),
+                    record: None,
+                },
+                session: scratch,
+                hydrated,
+                prefetching: Prefetches::default(),
+                stored: nanocode_sync::Slot::default(),
+                facts: Some(facts),
+                deferred: None,
+                pages: false,
+                resumes: nanocode_sync::Slot::new(restored.open),
+            },
+            reopened,
+        })
     }
 }
 
@@ -801,7 +905,11 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
     }
 
     fn pages_messages(&self) -> bool {
-        true
+        !self.facts_only
+    }
+
+    fn journals_continuation(&self) -> bool {
+        !self.facts_only
     }
 
     fn take_stored_records(&self) -> Option<HashSet<String>> {
@@ -960,7 +1068,7 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         branch_child(
             &Branches {
                 store: self.store.clone(),
-                record: Some(self.record.clone()),
+                record: Some(self.record.clone()).filter(|_| !self.facts_only),
             },
             child,
         )
