@@ -42,10 +42,7 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
             "nested": {"b": 1, "a": [true, null, 1.5, -2]}
         }),
     );
-    checkpoint
-        .to_json()
-        .map(String::into_bytes)
-        .map_err(failed)
+    checkpoint.to_json().map(String::into_bytes).map_err(failed)
 }
 
 fn read(version: &str, bytes: &[u8]) -> Result<String, String> {
@@ -55,7 +52,11 @@ fn read(version: &str, bytes: &[u8]) -> Result<String, String> {
     let payload: serde_json::Value = checkpoint.payload().decode().map_err(failed)?;
     Ok(format!(
         "format {version}\nreencoded {}\nsession {}\nfamily {:?}\nmodel {:?}\nthinking {}\nreasoning_mode {:?}\nservice_tier {:?}\nlineage {:?}\nconversation {}\nturn {:?}\nhas_conversation {}\npayload {payload}\n",
-        if again == text { "identical" } else { "changed" },
+        if again == text {
+            "identical"
+        } else {
+            "changed"
+        },
         checkpoint.session_id(),
         checkpoint.family(),
         checkpoint.model(),

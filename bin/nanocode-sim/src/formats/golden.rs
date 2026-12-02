@@ -1,6 +1,7 @@
 mod antigravity;
 mod layouts;
 mod rows;
+mod schema;
 mod session;
 mod state;
 
@@ -31,12 +32,13 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 5] = [
+const FAMILIES: [Family; 6] = [
     state::FAMILY,
     rows::FAMILY,
     layouts::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
+    schema::FAMILY,
 ];
 
 fn run<T>(label: &str, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {

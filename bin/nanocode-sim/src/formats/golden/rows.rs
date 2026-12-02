@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use nanocode_digest::blake3;
 use nanocode_durability_core::{
     OwnerId, OwnerToken, RowStore, StateStore, StoreError, StoreRecord, Tail,
 };
-use nanocode_digest::blake3;
 use nanocode_sync::block_on;
 use serde::{Deserialize, Serialize};
 
@@ -87,7 +87,11 @@ fn retried<T>(what: &str, mut attempt: impl FnMut() -> Result<T, StoreError>) ->
 fn records(number: u64) -> Vec<StoreRecord> {
     (0..number % 3)
         .map(|at| {
-            let bytes = if number % WIDE_EVERY == WIDE_AT { WIDE_BYTES } else { 24 + 8 * at as usize };
+            let bytes = if number % WIDE_EVERY == WIDE_AT {
+                WIDE_BYTES
+            } else {
+                24 + 8 * at as usize
+            };
             StoreRecord {
                 key: format!("key-{number}-{at}"),
                 value: filler(number * 3 + at, "golden row_tail", bytes).into(),
@@ -183,7 +187,9 @@ fn read(version: &str, bytes: &[u8]) -> Result<String, String> {
     let payload = stored.payload.ok_or("the frozen state has no head")?;
     let mut keys = retried("list records", || block_on(store.list_records(STATE)))?;
     keys.sort();
-    let values = retried("read records", || block_on(store.read_records(STATE, &keys)))?;
+    let values = retried("read records", || {
+        block_on(store.read_records(STATE, &keys))
+    })?;
     let mut lines = vec![
         format!("row_tail {version}"),
         format!("revision {}", stored.revision),

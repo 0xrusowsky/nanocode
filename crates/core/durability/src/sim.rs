@@ -39,6 +39,7 @@ pub enum Mutation {
     RowsFoldReloads,
     ChunksCopied,
     StateFormatForgotten,
+    MigrationReordered,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

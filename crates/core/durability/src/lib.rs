@@ -27,7 +27,7 @@ pub use row::{COLD_TAIL_ROWS, Examined, PageCodec, RowStore, Tail};
 pub use migrated::Migrated;
 pub use sql::{
     Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,
-    SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
+    Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
     migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};

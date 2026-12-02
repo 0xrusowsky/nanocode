@@ -240,6 +240,15 @@ pub struct Migration {
     pub adopt: Option<MissingColumn>,
 }
 
+/// One component's SQL schema: the `nanocode_formats` component it records and its migrations,
+/// in the order every database ran them. A migration is never edited, removed or reordered once
+/// it lands: a later one changes the schema (docs/FORMATS.md).
+#[derive(Clone, Copy, Debug)]
+pub struct Schema {
+    pub component: &'static str,
+    pub migrations: &'static [Migration],
+}
+
 const CREATE_FORMATS: Dialects = [
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
@@ -496,6 +505,14 @@ async fn migrate_once<H: Sql + ?Sized>(
     then: &[SqlStatement<'_>],
     probed: &mut Vec<Vec<SqlRow>>,
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    let reordered: Vec<Migration>;
+    let migrations =
+        if crate::sim::mutated(crate::sim::Mutation::MigrationReordered) && migrations.len() > 1 {
+            reordered = [&migrations[1..2], &migrations[..1], &migrations[2..]].concat();
+            &reordered
+        } else {
+            migrations
+        };
     let dialect = host.dialect();
     let check: Vec<_> = [
         statement(dialect, &CREATE_FORMATS, Vec::new()),
@@ -1195,6 +1212,11 @@ impl<H: Sql + ?Sized> SqlStore<H> {
     }
 
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
+
+    pub const SCHEMA: Schema = Schema {
+        component: "records",
+        migrations: &MIGRATIONS,
+    };
 
     #[must_use]
     pub fn migrated(self) -> Self {

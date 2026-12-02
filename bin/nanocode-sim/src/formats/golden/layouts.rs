@@ -102,7 +102,10 @@ fn text(scoped: &Scoped) -> Vec<u8> {
 fn parsed(text: &str) -> Result<Scoped, String> {
     let mut scoped: Scoped = Vec::new();
     for line in text.lines() {
-        if let Some(scope) = line.strip_prefix(SCOPE).and_then(|rest| rest.strip_prefix(' ')) {
+        if let Some(scope) = line
+            .strip_prefix(SCOPE)
+            .and_then(|rest| rest.strip_prefix(' '))
+        {
             scoped.push((scope.to_owned(), Vec::new()));
             continue;
         }
@@ -259,7 +262,9 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
     Ok(match layout {
         Layout::ChildScopes => {
             keyed(&records, |key| key.starts_with(CHILD_KEY))
-                && scoped.iter().any(|(scope, rows)| scope != THREAD && !rows.is_empty())
+                && scoped
+                    .iter()
+                    .any(|(scope, rows)| scope != THREAD && !rows.is_empty())
         }
         Layout::FinishedIndex => keyed(&records, |key| key == FINISHED_KEY),
         Layout::PagedBlobs => keyed(&records, |key| key.starts_with(BLOB_PAGE_PREFIX)),
@@ -277,9 +282,7 @@ fn shows(layout: Layout, scoped: &Scoped) -> Result<bool, String> {
                     .iter()
                     .any(|record| matches!(record, Record::Standalone {}))
         }
-        Layout::ResponseParts
-        | Layout::ModelOutRefs
-        | Layout::WrittenAhead => false,
+        Layout::ResponseParts | Layout::ModelOutRefs | Layout::WrittenAhead => false,
     })
 }
 
@@ -314,37 +317,41 @@ fn read(_version: &str, bytes: &[u8]) -> Result<String, String> {
     let mut lines = Vec::new();
     let mut variants = BTreeSet::new();
     for (scope, stored) in parsed(text)? {
-    lines.push(format!("{SCOPE} {scope}"));
-    for row in nanocode_turnlog::rows(&stored).map_err(failed)? {
-        let records = nanocode_turnlog::decode(&row.plain).map_err(failed)?;
-        let again = nanocode_turnlog::encode(&records).map_err(failed)?;
-        for record in &records {
-            let json = serde_json::to_value(record).map_err(failed)?;
-            if let Some(name) = json.as_object().and_then(|object| object.keys().next()) {
-                variants.insert(name.clone());
+        lines.push(format!("{SCOPE} {scope}"));
+        for row in nanocode_turnlog::rows(&stored).map_err(failed)? {
+            let records = nanocode_turnlog::decode(&row.plain).map_err(failed)?;
+            let again = nanocode_turnlog::encode(&records).map_err(failed)?;
+            for record in &records {
+                let json = serde_json::to_value(record).map_err(failed)?;
+                if let Some(name) = json.as_object().and_then(|object| object.keys().next()) {
+                    variants.insert(name.clone());
+                }
             }
+            let stamp = row.stamp.map_or_else(
+                || "-".to_owned(),
+                |stamp| {
+                    format!(
+                        "{:x}{STAMP_SEPARATOR}{:x}{STAMP_SEPARATOR}{:x}",
+                        stamp.writer(),
+                        stamp.epoch(),
+                        stamp.op()
+                    )
+                },
+            );
+            lines.push(format!(
+                "{} {} {} {stamp} records {} plain {} reencoded {}",
+                row.seq,
+                u8::from(row.boundary),
+                u8::from(row.snapshot),
+                records.len(),
+                blake3(row.plain.as_bytes()).to_hex().as_str(),
+                if again == row.plain {
+                    "identical"
+                } else {
+                    "changed"
+                }
+            ));
         }
-        let stamp = row.stamp.map_or_else(
-            || "-".to_owned(),
-            |stamp| {
-                format!(
-                    "{:x}{STAMP_SEPARATOR}{:x}{STAMP_SEPARATOR}{:x}",
-                    stamp.writer(),
-                    stamp.epoch(),
-                    stamp.op()
-                )
-            },
-        );
-        lines.push(format!(
-            "{} {} {} {stamp} records {} plain {} reencoded {}",
-            row.seq,
-            u8::from(row.boundary),
-            u8::from(row.snapshot),
-            records.len(),
-            blake3(row.plain.as_bytes()).to_hex().as_str(),
-            if again == row.plain { "identical" } else { "changed" }
-        ));
-    }
     }
     lines.push(format!(
         "variants {}",

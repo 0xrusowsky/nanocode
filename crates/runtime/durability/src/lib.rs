@@ -53,7 +53,7 @@ pub use nanocode_durability_core::{
     EventOrder, EventPage, EventQuery, EventRange, Examined, FactLog, FactLogs, IndexedState,
     KeyValue, KeyValueStore, KnownSummary, ListedState, ListedSummary, Loading, MemoryBudgeted, Migrated,
     Migration, MissingColumn, OwnedCommit, OwnedState, OwnerId, OwnerToken, PageCodec, PayloadPart,
-    Result, RowStore, Settle, SharedBlobStore, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement,
+    Result, RowStore, Schema, Settle, SharedBlobStore, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement,
     SqlStore, StagedStore, StagedWrites, StateCommit, StateCursor, StatePage, StateQuery,
     StateReader, StateStore, StateSummary, StoreError, StoreEvent, StoreFuture, StoreHandles,
     StoreRecord, StoreReplacement, StoreUpdate, StoredEvent, StoredState, SummaryFilter,

@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 
+use super::{Family, filler, run};
 use nanocode_digest::blake3;
 use nanocode_durability::MemoryStore;
 use nanocode_durability_core::{
-    EncodedPayload, JournalState, OperationState, OperationStatus, OwnedState, OwnerId,
-    OwnerToken, RetainedCheckpoint, StateStore, StepStatus, StoreError, StoreFuture, StoreRecord,
-    StoredState, Transition, VALUE_INLINE_BYTES, sim as durability_sim,
+    EncodedPayload, JournalState, OperationState, OperationStatus, OwnedState, OwnerId, OwnerToken,
+    RetainedCheckpoint, StateStore, StepStatus, StoreError, StoreFuture, StoreRecord, StoredState,
+    Transition, VALUE_INLINE_BYTES, sim as durability_sim,
 };
-use super::{Family, filler, run};
 
 pub(super) const FAMILY: Family = Family {
     name: "durability_state",
@@ -289,7 +289,12 @@ const fn first_kind(target: u8) -> u64 {
     }
 }
 
-async fn turn(writer: &mut Writer, number: u64, target: u8, kept: &mut Option<Fixture>) -> Result<(), String> {
+async fn turn(
+    writer: &mut Writer,
+    number: u64,
+    target: u8,
+    kept: &mut Option<Fixture>,
+) -> Result<(), String> {
     let operation_id = format!("op-{number}");
     writer.operations.push(operation_id.clone());
     let mut transitions = vec![Transition::OperationAccepted {
@@ -379,9 +384,7 @@ async fn written(target: u8) -> Result<Vec<u8>, String> {
             break;
         }
     }
-    let fixture = kept.ok_or_else(|| {
-        format!("{TURNS} turns never wrote state format {target}")
-    })?;
+    let fixture = kept.ok_or_else(|| format!("{TURNS} turns never wrote state format {target}"))?;
     serde_json::to_vec(&fixture).map_err(failed)
 }
 
@@ -484,10 +487,7 @@ async fn seen(version: &str, bytes: &[u8]) -> Result<String, String> {
     }
     if let Some(latest) = state.latest_checkpoint().cloned() {
         let loaded = latest.load(&mut store, STATE).await.map_err(failed)?;
-        lines.push(format!(
-            "latest {}",
-            digest(loaded.json().map_err(failed)?)
-        ));
+        lines.push(format!("latest {}", digest(loaded.json().map_err(failed)?)));
     }
     let mut pages = state.receipt_pages();
     let mut absorbed = 0;

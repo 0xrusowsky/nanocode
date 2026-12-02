@@ -357,6 +357,11 @@ fn json(values: Vec<Value>) -> String {
 impl SqlStore {
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
 
+    pub const SCHEMA: nanocode_durability_core::Schema = nanocode_durability_core::Schema {
+        component: COMPONENT,
+        migrations: &MIGRATIONS,
+    };
+
     pub async fn migrate(host: &dyn Sql) -> Result<Migrated, Failure> {
         Migrated::migrate(host, COMPONENT, &MIGRATIONS)
             .await

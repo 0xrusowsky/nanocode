@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use nanocode_backend_antigravity::AntigravityCheckpointFormat;
-use nanocode_durability::{
-    CheckpointFormat, DurableSession, EncodedPayload, MemoryStore, OwnedState, OwnerId,
-    OwnerToken, PayloadReader, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
-};
 use nanocode_digest::blake3;
+use nanocode_durability::{
+    CheckpointFormat, DurableSession, EncodedPayload, MemoryStore, OwnedState, OwnerId, OwnerToken,
+    PayloadReader, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
+};
 use serde_json::{Value, json};
 
 use super::{Family, run};
@@ -167,7 +167,10 @@ fn canonical(value: &Value) -> String {
 
 async fn hydrated(bytes: &[u8]) -> Result<(Value, Value), String> {
     let stored: Value = serde_json::from_slice(bytes).map_err(failed)?;
-    let root = stored[ROOT].as_str().ok_or("the fixture names no root")?.to_owned();
+    let root = stored[ROOT]
+        .as_str()
+        .ok_or("the fixture names no root")?
+        .to_owned();
     let records: BTreeMap<String, String> =
         serde_json::from_value(stored[RECORDS].clone()).map_err(failed)?;
     let store = Seeded {
@@ -193,14 +196,22 @@ fn read(version: &str, bytes: &[u8]) -> Result<String, String> {
     if !AntigravityCheckpointFormat.owns(&head) {
         return Err("the antigravity format does not own the head".to_owned());
     }
-    let again = stored(AntigravityCheckpointFormat.encode(hydrated.clone()).map_err(failed)?)?;
+    let again = stored(
+        AntigravityCheckpointFormat
+            .encode(hydrated.clone())
+            .map_err(failed)?,
+    )?;
     let mut lines = vec![
         format!("format {version}"),
         format!("head {}", digest(&canonical(&head))),
         format!("hydrated {}", digest(&canonical(&hydrated))),
         format!(
             "reencoded {}",
-            if again == bytes { "identical" } else { "as the current writer's" }
+            if again == bytes {
+                "identical"
+            } else {
+                "as the current writer's"
+            }
         ),
     ];
     for item in AntigravityCheckpointFormat.transcript(&hydrated, &[]) {

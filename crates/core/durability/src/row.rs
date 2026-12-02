@@ -919,6 +919,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
 
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
 
+    pub const SCHEMA: crate::Schema = crate::Schema {
+        component: PLAIN.component,
+        migrations: &MIGRATIONS,
+    };
+
     pub fn in_schema(mut self, schema: &str) -> Result<Self, StoreError> {
         let mut letters = schema.chars();
         if !letters

@@ -76,10 +76,11 @@ pub enum FormatsMutation {
     PartitionsInline,
     LinkerFlushesLines,
     StateFormatForgotten,
+    MigrationReordered,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -102,6 +103,7 @@ impl FormatsMutation {
         Self::PartitionsInline,
         Self::LinkerFlushesLines,
         Self::StateFormatForgotten,
+        Self::MigrationReordered,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -134,6 +136,7 @@ impl FormatsMutation {
             Self::PartitionsInline => "partitions_inline",
             Self::LinkerFlushesLines => "linker_flushes_lines",
             Self::StateFormatForgotten => "state_format_forgotten",
+            Self::MigrationReordered => "migration_reordered",
         }
     }
 
@@ -161,7 +164,8 @@ impl FormatsMutation {
             | Self::NodeListsLeaves
             | Self::ProbeReadsPartitions
             | Self::PartitionsInline
-            | Self::StateFormatForgotten => Rule::None,
+            | Self::StateFormatForgotten
+            | Self::MigrationReordered => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -195,7 +199,8 @@ impl FormatsMutation {
             | Self::ProbeReadsPartitions
             | Self::PartitionsInline
             | Self::LinkerFlushesLines
-            | Self::StateFormatForgotten => Gate::Deployed,
+            | Self::StateFormatForgotten
+            | Self::MigrationReordered => Gate::Deployed,
         }
     }
 
@@ -225,6 +230,7 @@ impl FormatsMutation {
             Self::ProbeReadsPartitions => durability_sim::Mutation::ProbeReadsPartitions,
             Self::PartitionsInline => durability_sim::Mutation::PartitionsInline,
             Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
+            Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
     }
 
