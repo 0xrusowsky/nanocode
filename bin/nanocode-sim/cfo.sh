@@ -673,6 +673,7 @@ default_table='
 1 canary_write_set_entry_rewritten canary:16 --scenario write_set --subject core --mutation entry_rewritten
 1 canary_write_set_closed_thinking_written canary:16 --scenario write_set --subject core --mutation closed_thinking_written
 1 write_set_sql pass --scenario write_set --subject sql
+1 write_set_runtime pass --scenario write_set --subject runtime
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
 # write_set records and disk

@@ -10,6 +10,7 @@ mod current;
 mod disk;
 mod meter;
 mod real_core;
+mod real_runtime;
 mod real_sql;
 mod record;
 mod render;
@@ -183,6 +184,7 @@ pub enum Subject {
     Model,
     Core,
     Sql,
+    Runtime,
 }
 
 impl Subject {
@@ -216,6 +218,7 @@ impl Subject {
                 resume::COVERAGE,
                 scale::COVERAGE,
             ],
+            Self::Runtime => &[real_runtime::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -271,6 +274,7 @@ impl WriteSetArgs {
                     "model" => Subject::Model,
                     "core" => Subject::Core,
                     "sql" => Subject::Sql,
+                    "runtime" => Subject::Runtime,
                     _ => return None,
                 }
             }
@@ -326,8 +330,8 @@ impl WriteSetStats {
             .coverage()
             .concat()
             .into_iter()
-        .filter(|point| !self.covered.contains(point))
-        .collect()
+            .filter(|point| !self.covered.contains(point))
+            .collect()
     }
 
     fn summary(&self) -> String {
@@ -355,7 +359,7 @@ impl Run {
     fn new(seed: u64, args: WriteSetArgs) -> Self {
         let mut rng = Rng::derive(seed, SCENARIO);
         let shape = match args.subject {
-            Subject::Sql => store::Shape::Pg,
+            Subject::Sql | Subject::Runtime => store::Shape::Pg,
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }
@@ -424,6 +428,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::Model => writer::drive(&mut run, &turns),
             Subject::Core => real_core::drive(&mut run, &turns),
             Subject::Sql => real_sql::drive(&mut run, &turns),
+            Subject::Runtime => real_runtime::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -476,6 +481,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Sql {
         command.push_str(" --subject sql");
+    }
+    if args.subject == Subject::Runtime {
+        command.push_str(" --subject runtime");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));
