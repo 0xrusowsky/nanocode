@@ -4,6 +4,7 @@ mod extract;
 mod facts;
 mod input;
 mod open;
+mod roots;
 pub mod sim;
 mod task;
 mod writer;
@@ -14,6 +15,7 @@ pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
 pub use input::prompt_id;
 pub use open::{Recovery, UNKNOWN_OUTCOME, Unresolved};
+pub use roots::GateRoots;
 pub use task::GateTask;
 pub use writer::{Batch, GateSession, GatesError, Policy};
 

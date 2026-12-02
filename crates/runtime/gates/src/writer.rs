@@ -4,12 +4,14 @@ use std::sync::Arc;
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
     Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
-    GateError, GateStore, Hash, Head, InputClass, Key, LiveContext, LiveError, Outcome, Resolution,
-    Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
+    GateError, GateStore, Hash, Head, InputClass, Key, Kind, LiveContext, LiveError, Outcome,
+    Resolution, Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
 };
+use nanocode_workspace_fs::Digest;
 
 use crate::compact::Window;
 use crate::effects::Workspace;
+use crate::roots::{Viewed, viewed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -89,6 +91,7 @@ pub struct GateSession {
     pub(crate) facts: crate::facts::FactState,
     pub(crate) log: crate::facts::FactSeq,
     pub(crate) workspace: Option<Arc<dyn Workspace>>,
+    viewed: Option<Viewed>,
 }
 
 impl GateSession {
@@ -127,13 +130,32 @@ impl GateSession {
             facts: crate::facts::FactState::default(),
             log: crate::facts::FactSeq::default(),
             workspace: None,
+            viewed: None,
         })
     }
 
     #[must_use]
     pub fn with_workspace(mut self, workspace: Option<Arc<dyn Workspace>>) -> Self {
+        self.viewed = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.roots())
+            .map(|roots| roots.open(&self.session, self.referenced().into_iter()));
         self.workspace = workspace;
         self
+    }
+
+    fn referenced(&self) -> Vec<Digest> {
+        let Ok(writer) = self.writer() else {
+            return Vec::new();
+        };
+        writer
+            .live()
+            .entries()
+            .iter()
+            .map(|live| &live.entry)
+            .chain(writer.pending())
+            .filter_map(viewed)
+            .collect()
     }
 
     #[must_use]
@@ -248,6 +270,9 @@ impl GateSession {
         status: Status,
         view: Content,
     ) -> Result<(), GatesError> {
+        if let (Some(viewed), Content::Workspace { hash, .. }) = (&self.viewed, &view) {
+            viewed.update(|viewed| viewed.insert(Digest(*hash)));
+        }
         Ok(self.writing()?.reproduced(call, block, status, view)?)
     }
 
@@ -290,7 +315,16 @@ impl GateSession {
             }
         };
         match resolution {
-            Resolution::Committed(head) => Ok(self.writing()?.committed(head)?),
+            Resolution::Committed(head) => {
+                let committed = self.writing()?.committed(head)?;
+                if gate.header.kind == Kind::Compaction
+                    && let Some(viewed) = &self.viewed
+                    && !crate::sim::mutated(crate::sim::Mutation::RootsKept)
+                {
+                    viewed.set(self.referenced().into_iter().collect());
+                }
+                Ok(committed)
+            }
             Resolution::Retry => Err(GatesError::Uncommitted),
             Resolution::Fenced(head) => {
                 self.lane = Lane::Fenced(head);

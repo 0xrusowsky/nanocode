@@ -701,6 +701,8 @@ default_table='
 1 canary_write_set_workspace_view_inline canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_inline
 1 canary_write_set_workspace_view_current canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_current
 1 canary_write_set_workspace_view_unverified canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_unverified
+1 canary_write_set_workspace_roots_ignored canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_roots_ignored
+1 canary_write_set_workspace_roots_kept canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_roots_kept
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
 # write_set records and disk

@@ -27,8 +27,8 @@ use nanocode_gatelog::{
     ThinkingRetention, Tip,
 };
 use nanocode_gates::{
-    GateConfig, GateEffects, GateFacts, GateStateStore, Policy, Tools, UNKNOWN_OUTCOME, Window,
-    Workspace,
+    GateConfig, GateEffects, GateFacts, GateRoots, GateStateStore, GateTask, Policy, Tools,
+    UNKNOWN_OUTCOME, Window, Workspace,
 };
 use nanocode_sync::Atom;
 use nanocode_tool_host::effects::{EffectClass, EffectGate, Recovered};
@@ -54,6 +54,8 @@ pub const COVERAGE: &[&str] = &[
     "workspace_blob_rotten",
     "workspace_read_rerun",
     "workspace_edit_recovered",
+    "workspace_blob_collected",
+    "workspace_root_released",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,12 +63,16 @@ pub enum Mutation {
     ViewInline,
     ViewCurrent,
     ViewUnverified,
+    RootsIgnored,
+    RootsKept,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::ViewInline,
     Mutation::ViewCurrent,
     Mutation::ViewUnverified,
+    Mutation::RootsIgnored,
+    Mutation::RootsKept,
 ];
 
 impl Mutation {
@@ -77,7 +83,8 @@ impl Mutation {
     pub const fn target(self) -> Invariant {
         match self {
             Self::ViewInline => Invariant::D6,
-            Self::ViewCurrent | Self::ViewUnverified => Invariant::D5,
+            Self::ViewCurrent | Self::ViewUnverified | Self::RootsIgnored => Invariant::D5,
+            Self::RootsKept => Invariant::D8,
         }
     }
 
@@ -86,6 +93,8 @@ impl Mutation {
             Self::ViewInline => nanocode_gates::sim::Mutation::ViewInline,
             Self::ViewCurrent => nanocode_gates::sim::Mutation::ViewCurrent,
             Self::ViewUnverified => nanocode_gates::sim::Mutation::ViewUnverified,
+            Self::RootsIgnored => nanocode_gates::sim::Mutation::RootsIgnored,
+            Self::RootsKept => nanocode_gates::sim::Mutation::RootsKept,
         }
     }
 }
@@ -142,15 +151,21 @@ impl Step {
 struct Files {
     store: MemStore,
     manifest: Atom<Manifest>,
-    kept: Atom<BTreeMap<Digest, Blob>>,
+    roots: GateRoots,
+    gates: Arc<MemoryGates>,
+    collected: AtomicU64,
+    marked: AtomicU64,
 }
 
 impl Files {
-    fn new(base: &BTreeMap<String, String>) -> Result<Arc<Self>, String> {
+    fn new(base: &BTreeMap<String, String>, gates: &Arc<MemoryGates>) -> Result<Arc<Self>, String> {
         let files = Arc::new(Self {
-            store: MemStore::new(),
+            store: MemStore::collected(),
             manifest: Atom::new(Manifest::default()),
-            kept: Atom::new(BTreeMap::new()),
+            roots: GateRoots::new(Arc::clone(gates) as Arc<dyn GateStore + Send + Sync>),
+            gates: Arc::clone(gates),
+            collected: AtomicU64::new(0),
+            marked: AtomicU64::new(0),
         });
         let mut ops = vec![Op::Mkdir {
             path: DIRECTORY.to_owned(),
@@ -186,6 +201,30 @@ impl Files {
             .map_err(|failure| format!("load the workspace: {failure}"))?;
         self.manifest.set(held);
         Ok(())
+    }
+
+    async fn collect(&self) -> Result<(), String> {
+        let before = self.gates.reads().gate_bytes;
+        let collected = self
+            .store
+            .collect(&self.roots)
+            .await
+            .map_err(|failure| format!("collect the workspace's blobs: {failure}"))?;
+        self.collected
+            .fetch_add(collected as u64, Ordering::AcqRel);
+        self.marked
+            .fetch_add(self.gates.reads().gate_bytes - before, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn named(&self) -> BTreeSet<Digest> {
+        self.manifest.read(|manifest| {
+            manifest
+                .entries()
+                .iter()
+                .filter_map(|(_, entry)| entry.digest())
+                .collect()
+        })
     }
 
     async fn write(&self, path: &str, text: &str) -> Result<(), String> {
@@ -228,20 +267,11 @@ impl Store for Files {
         workspace: &'a str,
         batch: &'a Batch,
     ) -> StoreFuture<'a, Result<u64, Failure>> {
-        self.kept.update(|kept| {
-            for blob in batch.blobs() {
-                kept.insert(*blob.digest(), blob.clone());
-            }
-        });
         self.store.commit(workspace, batch)
     }
 
     fn blob<'a>(&'a self, digest: &'a Digest) -> StoreFuture<'a, Result<Blob, Failure>> {
-        let blob = self
-            .kept
-            .read(|kept| kept.get(digest).cloned())
-            .ok_or(Failure::Missing(*digest));
-        Box::pin(std::future::ready(blob))
+        self.store.blob(digest)
     }
 }
 
@@ -252,6 +282,10 @@ impl Workspace for Files {
 
     fn store(&self) -> &dyn Store {
         self
+    }
+
+    fn roots(&self) -> Option<&GateRoots> {
+        Some(&self.roots)
     }
 }
 
@@ -284,16 +318,17 @@ impl Store for Faulted {
         if *digest != self.digest {
             return self.files.blob(digest);
         }
-        let blob = match self.fault {
-            Fault::Missing => Err(Failure::Missing(*digest)),
-            Fault::Rotten => self
-                .files
-                .kept
-                .read(|kept| kept.get(digest).cloned())
-                .map(|blob| Blob::new(Bytes::from(blob.bytes().to_ascii_uppercase())))
-                .ok_or(Failure::Missing(*digest)),
-        };
-        Box::pin(std::future::ready(blob))
+        Box::pin(async move {
+            match self.fault {
+                Fault::Missing => Err(Failure::Missing(*digest)),
+                Fault::Rotten => self
+                    .files
+                    .store
+                    .blob(digest)
+                    .await
+                    .map(|blob| Blob::new(Bytes::from(blob.bytes().to_ascii_uppercase()))),
+            }
+        })
     }
 }
 
@@ -355,10 +390,10 @@ impl Plan {
         Self { steps, base }
     }
 
-    fn shared(&self) -> Result<Arc<Shared>, String> {
+    fn shared(&self, gates: &Arc<MemoryGates>) -> Result<Arc<Shared>, String> {
         Ok(Arc::new(Shared {
             steps: self.steps.clone(),
-            files: Files::new(&self.base)?,
+            files: Files::new(&self.base, gates)?,
             turn: AtomicU64::new(0),
             bodies: Atom::new(Vec::new()),
             runs: Atom::new(BTreeMap::new()),
@@ -698,6 +733,7 @@ fn catalog(shared: &Arc<Shared>, gate: &Arc<GateEffects>) -> ClaudeTools {
                         return Err(format!("no edit at {}.{}", key.0, key.1));
                     };
                     shared.files.write(&path, &text).await?;
+                    shared.files.collect().await?;
                     shared
                         .runs
                         .update(|runs| *runs.entry(key).or_default() += 1);
@@ -989,8 +1025,9 @@ fn reference(
     clock: &Arc<Clock>,
 ) -> Result<(u64, Bodies, Option<u64>), String> {
     let seed = run.seed;
-    let shared = plan.shared()?;
-    let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never);
+    let memory = Arc::new(MemoryGates::new());
+    let shared = plan.shared(&memory)?;
+    let live = CrashGates::new(memory, Crash::Never);
     let per_turn = RefCell::new(Vec::new());
     finished(
         "the crash-free run",
@@ -1200,6 +1237,105 @@ fn surfaced(
     }
 }
 
+fn judge_held(run: &mut Run, shared: &Shared, rooted: &BTreeSet<Digest>, when: &str) {
+    run.checked(Invariant::D8);
+    let held: BTreeSet<Digest> = shared.files.store.digests().into_iter().collect();
+    let named = shared.files.named();
+    let expected: BTreeSet<Digest> = named.union(rooted).copied().collect();
+    if held != expected {
+        run.fail(
+            Invariant::D8,
+            format!(
+                "workspace: {when}, the store holds {} blobs ({} not named by the manifest or the live gate log) for {} named and {} referenced",
+                held.len(),
+                held.difference(&expected).count(),
+                named.len(),
+                rooted.len()
+            ),
+        );
+    }
+    run.checked(Invariant::D5);
+    if let Some(lost) = expected.difference(&held).next() {
+        run.fail(
+            Invariant::D5,
+            format!(
+                "workspace: {when}, blob {} is named or referenced yet was collected",
+                lost.hex()
+            ),
+        );
+    }
+}
+
+async fn compacted(memory: Arc<MemoryGates>, shared: Arc<Shared>) -> Result<(), String> {
+    let gates = collected(&memory).await?;
+    let template = decoded(&gates)?
+        .iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            Entry::Template(digest) => Some(*digest),
+            _ => None,
+        })
+        .last()
+        .ok_or("the gate log names no template")?;
+    let config = config(
+        Arc::clone(&memory) as Arc<dyn GateStore + Send + Sync>,
+        &shared,
+        Arc::clone(&shared.files) as Arc<dyn Workspace>,
+    );
+    let task = GateTask::open(
+        memory,
+        Session::new(SESSION),
+        config.policy,
+        config.workspace,
+    )
+    .await
+    .map_err(|error| format!("open the session to compact it: {error}"))?;
+    task.compact(template, prompt(u64::MAX).into_bytes(), Vec::new())
+        .await
+        .map_err(|error| format!("compact the session: {error}"))?;
+    shared.files.collect().await?;
+    drop(task);
+    Ok(())
+}
+
+fn judge_collected(
+    run: &mut Run,
+    clock: &Arc<Clock>,
+    memory: &Arc<MemoryGates>,
+    shared: &Arc<Shared>,
+) -> Result<(), String> {
+    let seed = run.seed;
+    nanocode_sync::block_on(shared.files.collect())?;
+    let gates = finished(
+        "reading the reopened gate log",
+        crate::host::entered(seed, clock, || epoch(seed, clock, collected(memory))),
+    )?;
+    let rooted: BTreeSet<Digest> = references(&decoded(&gates)?)
+        .into_iter()
+        .map(|(_, digest)| digest)
+        .collect();
+    judge_held(run, shared, &rooted, "after the reopened run");
+    if shared.files.collected.load(Ordering::Acquire) > 0 {
+        run.cover("workspace_blob_collected");
+    }
+    let released = rooted.difference(&shared.files.named()).count();
+    finished(
+        "the compaction",
+        crate::host::entered(seed, clock, || {
+            epoch(
+                seed,
+                clock,
+                compacted(Arc::clone(memory), Arc::clone(shared)),
+            )
+        }),
+    )?;
+    if released > 0 {
+        run.cover("workspace_root_released");
+    }
+    judge_held(run, shared, &BTreeSet::new(), "after a compaction that retained no reads");
+    Ok(())
+}
+
 fn scenario(run: &mut Run) -> Result<(), String> {
     let plan = Plan::draw(run);
     let edited = plan
@@ -1226,7 +1362,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         "workspace_crash_before_gate"
     });
     let memory = Arc::new(MemoryGates::new());
-    let shared = plan.shared()?;
+    let shared = plan.shared(&memory)?;
     let crashing = CrashGates::new(
         Arc::clone(&memory),
         if after {
@@ -1244,6 +1380,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             crashed.0
         ));
     }
+    nanocode_sync::block_on(shared.files.collect())?;
     let published = shared.published.read(Clone::clone);
     let sent = shared.bodies.read(Vec::len);
     let gates = finished(
@@ -1258,6 +1395,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             let path = &pick.0;
             let held = nanocode_sync::block_on(shared.files.read(path))?;
             nanocode_sync::block_on(shared.files.write(path, &held.to_ascii_uppercase()))?;
+            nanocode_sync::block_on(shared.files.collect())?;
         }
         surfaced(run, &clock, &memory, &shared, pick, Fault::Missing);
         surfaced(run, &clock, &memory, &shared, pick, Fault::Rotten);
@@ -1294,6 +1432,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         }
     };
     let reads = memory.reads();
+    let marked = shared.files.marked.load(Ordering::Acquire);
     let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never);
     let existing = match finished(
         &format!("the reopened run ({what})"),
@@ -1338,7 +1477,9 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     }
     let rerun = shared.undispatched.load(Ordering::Acquire) > 0;
     judge_render(run, expected.as_deref(), resumed, &live, rerun);
-    let read = memory.reads().gate_bytes - reads.gate_bytes;
+    let read = memory.reads().gate_bytes
+        - reads.gate_bytes
+        - (shared.files.marked.load(Ordering::Acquire) - marked);
     let stored = memory.meter().gate_bytes;
     run.checked(Invariant::D8);
     if read > stored {
@@ -1347,6 +1488,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             format!("workspace: the reopen read {read} gate bytes of a {stored} byte log"),
         );
     }
+    judge_collected(run, &clock, &memory, &shared)?;
     run.count("workspace_turns", plan.turns());
     run.count("workspace_appends", total);
     run.count("workspace_references", referenced.len() as u64);

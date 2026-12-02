@@ -7,6 +7,7 @@ use nanocode_tool_host::embedded::HostFuture;
 use nanocode_workspace_fs::{Manifest, Store};
 
 use crate::facts::GateFactLog;
+use crate::roots::GateRoots;
 
 pub trait Tools: Send + Sync {
     fn effect(&self, tool: &str) -> EffectClass;
@@ -32,6 +33,10 @@ pub trait Workspace: Send + Sync {
     fn manifest(&self) -> Manifest;
 
     fn store(&self) -> &dyn Store;
+
+    fn roots(&self) -> Option<&GateRoots> {
+        None
+    }
 }
 
 pub struct GateEffects {
