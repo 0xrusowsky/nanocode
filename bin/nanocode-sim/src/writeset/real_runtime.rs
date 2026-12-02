@@ -47,6 +47,8 @@ pub const COVERAGE: &[&str] = &[
     "runtime_receipt_recovered",
     "runtime_not_dispatched",
     "runtime_crash_after_run",
+    "runtime_compacted_mid_turn",
+    "runtime_compaction_redecided",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,14 +58,16 @@ pub enum Mutation {
     RecoverSkipped,
     ExecUngated,
     FoldResumeReadmits,
+    CompactionIgnored,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 6] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
     Mutation::ExecUngated,
     Mutation::FoldResumeReadmits,
+    Mutation::CompactionIgnored,
 ];
 
 impl Mutation {
@@ -71,9 +75,10 @@ impl Mutation {
         match self {
             Self::ExecUngated => "runtime_exec_ungated",
             Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
-            Self::ReplyBeforeGate | Self::RedispatchOnResume | Self::RecoverSkipped => {
-                self.gates().name()
-            }
+            Self::ReplyBeforeGate
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped
+            | Self::CompactionIgnored => self.gates().name(),
         }
     }
 
@@ -82,6 +87,7 @@ impl Mutation {
             Self::ReplyBeforeGate => Invariant::D1,
             Self::RedispatchOnResume | Self::RecoverSkipped | Self::ExecUngated => Invariant::D3,
             Self::FoldResumeReadmits => Invariant::D5,
+            Self::CompactionIgnored => Invariant::D7,
         }
     }
 
@@ -90,6 +96,7 @@ impl Mutation {
             Self::ReplyBeforeGate => nanocode_gates::sim::Mutation::ReplyBeforeGate,
             Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
             Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
+            Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
             Self::ExecUngated | Self::FoldResumeReadmits => nanocode_gates::sim::Mutation::None,
         }
     }
@@ -100,7 +107,8 @@ impl Mutation {
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
-            | Self::ExecUngated => nanocode::claude::sim::Mutation::None,
+            | Self::ExecUngated
+            | Self::CompactionIgnored => nanocode::claude::sim::Mutation::None,
         }
     }
 }
@@ -130,16 +138,11 @@ struct Shared {
     undispatched: AtomicU64,
     ran: AtomicU64,
     marks: Atom<Vec<u64>>,
+    compact: Option<(u64, u64)>,
+    compactions: AtomicU64,
 }
 
 impl Shared {
-    fn before(&self, turn: u64) -> u64 {
-        self.rounds
-            .iter()
-            .take(usize::try_from(turn).unwrap_or(usize::MAX))
-            .sum()
-    }
-
     fn rounds_of(&self, turn: u64) -> u64 {
         usize::try_from(turn)
             .ok()
@@ -157,7 +160,12 @@ fn request_id(turn: u64) -> String {
     format!("write-set-turn-{turn}")
 }
 
-fn results(body: &Value) -> u64 {
+fn summary(turn: u64) -> String {
+    format!("summary of the turns before turn {turn}")
+}
+
+fn answered(body: &Value, turn: u64) -> u64 {
+    let own = format!("toolu_{turn}_");
     body["messages"]
         .as_array()
         .into_iter()
@@ -165,6 +173,7 @@ fn results(body: &Value) -> u64 {
         .filter_map(|message| message["content"].as_array())
         .flatten()
         .filter(|block| block["type"] == "tool_result")
+        .filter(|block| block["tool_use_id"].as_str().is_some_and(|id| id.starts_with(&own)))
         .count() as u64
 }
 
@@ -177,19 +186,58 @@ impl HttpTransport for Wire {
             let body: Value = serde_json::from_str(&text).expect("Claude sends a JSON request");
             let shared = &self.0;
             let turn = shared.turn.load(Ordering::Acquire);
-            let answered = results(&body).saturating_sub(shared.before(turn));
+            let served = body["compaction"]["type"] == "summarize";
+            if served || text.contains(crate::memory::COMPACT_MARK) {
+                shared.compactions.fetch_add(1, Ordering::AcqRel);
+                let sse = if served {
+                    crate::server::events(
+                        MODEL,
+                        &format!("compact_{turn}"),
+                        &json!({"type": "compaction", "content": summary(turn), "signature": format!("sig_{turn}")}),
+                        None,
+                        "compaction",
+                    )
+                } else {
+                    crate::server::events(
+                        MODEL,
+                        &format!("compact_{turn}"),
+                        &json!({"type": "text", "text": ""}),
+                        Some(json!({"type": "text_delta", "text": summary(turn)})),
+                        "end_turn",
+                    )
+                };
+                return Ok(HttpResponse::new(
+                    nanocode_http::types::StatusCode::OK,
+                    crate::memory::event_stream(),
+                    Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+                ));
+            }
+            let answered = match shared.compact {
+                Some((at, round)) if at == turn && text.contains(&summary(turn)) => {
+                    answered(&body, turn).max(round + 1)
+                }
+                _ => answered(&body, turn),
+            };
             shared
                 .bodies
                 .update(|bodies| bodies.push((turn, answered, text.clone())));
             let message = format!("msg_{turn}_{answered}");
             let sse = if answered < shared.rounds_of(turn) {
                 let input = json!({"turn": turn, "round": answered}).to_string();
-                crate::server::events(
+                let filled = shared.compact == Some((turn, answered));
+                crate::server::events_after(
                     MODEL,
                     &message,
-                    &json!({"type": "tool_use", "id": format!("toolu_{turn}_{answered}"), "name": TOOL, "input": {}}),
-                    Some(json!({"type": "input_json_delta", "partial_json": input})),
+                    (
+                        &json!({"type": "tool_use", "id": format!("toolu_{turn}_{answered}"), "name": TOOL, "input": {}}),
+                        Some(json!({"type": "input_json_delta", "partial_json": input})),
+                    ),
                     "tool_use",
+                    if filled {
+                        nanocode::claude::default_context_window_tokens(MODEL)
+                    } else {
+                        1
+                    },
                 )
             } else {
                 crate::server::events(
@@ -592,12 +640,14 @@ struct Plan {
     external: bool,
     receipts: bool,
     gated: EffectClass,
+    compact: Option<(u64, u64)>,
 }
 
 impl Plan {
     fn shared(&self) -> Arc<Shared> {
         Arc::new(Shared {
             rounds: self.rounds.clone(),
+            compact: self.compact,
             ..Shared::default()
         })
     }
@@ -630,11 +680,12 @@ fn reference(
     for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
-        if commits != batches + 1 {
+        let compactions = u64::from(plan.compact.is_some_and(|(at, _)| at == turn as u64));
+        if commits != batches + 2 * compactions + 1 {
             run.fail(
                 Invariant::D7,
                 format!(
-                    "runtime: crash-free turn {turn} committed {commits} gates for {batches} side-effecting batches"
+                    "runtime: crash-free turn {turn} committed {commits} gates for {batches} side-effecting batches and {compactions} compactions"
                 ),
             );
         }
@@ -694,7 +745,12 @@ fn judge_replies(
     }
 }
 
-fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, last: &str) -> bool {
+fn judge_effects(
+    run: &mut Run,
+    plan: &Plan,
+    runs: &BTreeMap<(u64, u64), u64>,
+    (last, compacted): (&str, Option<(u64, u64)>),
+) -> bool {
     let mut unknown = false;
     for (&(turn, round), &count) in runs {
         if !plan.external {
@@ -731,7 +787,8 @@ fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, l
         for round in 0..rounds {
             let ran = runs.contains_key(&(turn, round));
             let own = last.contains(&format!("ran {turn}.{round}"));
-            if !ran || own {
+            let summarized = compacted.is_some_and(|(at, through)| (turn, round) <= (at, through));
+            if !ran || own || summarized {
                 continue;
             }
             run.checked(Invariant::D3);
@@ -751,10 +808,9 @@ fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, l
 fn judge_render(
     run: &mut Run,
     expected: Option<&[u8]>,
-    resumed: &[(u64, u64, String)],
-    live: &Bodies,
-    unknown: bool,
-    rerun: bool,
+    (resumed, live): (&[(u64, u64, String)], &Bodies),
+    (unknown, rerun): (bool, bool),
+    redecided: Option<(u64, u64)>,
 ) {
     if !rerun
         && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
@@ -784,6 +840,9 @@ fn judge_render(
         let Some(live) = live.get(&(*turn, *answered)) else {
             continue;
         };
+        if redecided.is_some_and(|point| (*turn, *answered) > point) {
+            continue;
+        }
         run.checked(Invariant::D5);
         if *live != body {
             let at = first_difference(live.as_bytes(), body.as_bytes());
@@ -842,11 +901,17 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
+    let open: Vec<u64> = (0..turns).filter(|turn| rounds[*turn as usize] > 0).collect();
+    let compact = (!open.is_empty() && run.rng.below(LEANS) != 0).then(|| {
+        let at = open[run.rng.below(open.len() as u64) as usize];
+        (at, run.rng.below(rounds[at as usize]))
+    });
     let plan = Plan {
         turns,
         rounds,
         external,
         receipts: false,
+        compact,
         gated: if external && !ungated {
             EffectClass::External
         } else {
@@ -927,6 +992,11 @@ fn trial(
             )
         }),
     )?;
+    let context = finished(
+        "reading the live context",
+        crate::host::entered(seed, clock, || epoch(seed, clock, collected(&memory))),
+    )?;
+    let stored: u64 = context.iter().map(|gate| gate.len() as u64).sum();
     let reads = memory.reads();
     let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never, &shared);
     let existing = finished(
@@ -951,10 +1021,17 @@ fn trial(
     let resumed = &bodies[sent..];
     judge_replies(run, &published, &existing, resumed);
     let last = &bodies.last().ok_or("no model request")?.2;
+    let compacted = plan
+        .compact
+        .filter(|(at, _)| last.contains(&summary(*at)));
+    if compacted.is_some() {
+        run.cover("runtime_compacted_mid_turn");
+    }
     for turn in 0..turns {
         run.checked(Invariant::D2);
         let held = last.matches(&prompt(turn)).count();
-        if held != 1 {
+        let kept = usize::from(compacted.is_none_or(|(at, _)| turn > at));
+        if held != kept {
             run.fail(
                 Invariant::D2,
                 format!("runtime: the last request holds turn {turn}'s prompt {held} times"),
@@ -966,19 +1043,32 @@ fn trial(
     if undispatched {
         run.cover("runtime_not_dispatched");
     }
-    let unknown = judge_effects(run, plan, &runs, last) || undispatched;
+    let unknown = judge_effects(run, plan, &runs, (last, compacted))
+        || undispatched
+        || resumed
+            .iter()
+            .any(|(_, _, body)| body.contains(UNKNOWN_OUTCOME));
     let rerun = undispatched;
     if shared.recovered.load(Ordering::Acquire) > 0 {
         run.cover("runtime_receipt_recovered");
     }
-    judge_render(run, expected.as_deref(), resumed, live, unknown, rerun);
+    let redecided = plan.compact.filter(|_| compacted.is_none());
+    if redecided.is_some() {
+        run.cover("runtime_compaction_redecided");
+    }
+    judge_render(
+        run,
+        expected.as_deref(),
+        (resumed, live),
+        (unknown, rerun),
+        redecided,
+    );
     let read = memory.reads().gate_bytes - reads.gate_bytes;
-    let stored = memory.meter().gate_bytes;
     run.checked(Invariant::D8);
     if read > stored {
         run.fail(
             Invariant::D8,
-            format!("runtime: the reopen read {read} gate bytes of a {stored} byte log"),
+            format!("runtime: the reopen read {read} gate bytes of a {stored} byte live context"),
         );
     }
     run.count("runtime_turns", turns);

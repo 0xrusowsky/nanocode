@@ -303,7 +303,9 @@ impl GateSession {
                 self.input(framed.class, framed.id, &framed.bytes)?;
             }
             Fact::ModelOut(out) => {
-                if let Some(decision) = self.facts.compacting.take() {
+                if let Some(decision) = self.facts.compacting.take()
+                    && !crate::sim::mutated(crate::sim::Mutation::CompactionIgnored)
+                {
                     self.compacted(&decision, &out.response, extract).await?;
                     self.facts.compacted = Some(seq);
                     return Ok(());

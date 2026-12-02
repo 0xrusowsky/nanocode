@@ -7,14 +7,16 @@ pub enum Mutation {
     ReplyBeforeGate,
     RedispatchOnResume,
     RecoverSkipped,
+    CompactionIgnored,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
         Self::RecoverSkipped,
+        Self::CompactionIgnored,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -23,6 +25,7 @@ impl Mutation {
             Self::ReplyBeforeGate => "runtime_reply_before_gate",
             Self::RedispatchOnResume => "runtime_redispatch_on_resume",
             Self::RecoverSkipped => "runtime_recover_skipped",
+            Self::CompactionIgnored => "runtime_compaction_ignored",
         }
     }
 }
