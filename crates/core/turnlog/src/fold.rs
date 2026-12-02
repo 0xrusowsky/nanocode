@@ -3437,7 +3437,15 @@ impl Fold {
             .iter()
             .map(|(id, retired)| (*id, retired.clone()))
             .collect::<Vec<_>>();
-        self.run_records(&entries, false).map(Some)
+        let mut records = Vec::new();
+        if !crate::sim::mutated(crate::sim::Mutation::RunKeepsTurns) {
+            records.push(Record::Host {
+                key: RETIRED_KEY.to_owned(),
+                value: self.retired_value()?,
+            });
+        }
+        records.extend(self.run_records(&entries, false)?);
+        Ok(Some(records))
     }
 
     pub(crate) fn retired_merge(&self) -> Option<Vec<String>> {

@@ -99,7 +99,8 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 23] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 24] = [
+    ("run_keeps_turns", TurnLogMutation::RunKeepsTurns),
     (
         "snapshot_resets_recovery",
         TurnLogMutation::SnapshotResetsRecovery,
@@ -2252,6 +2253,21 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         crate::threadtail::defaults(&mut rng, &defaults);
         if let Some(wrong) = defaults.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
+        }
+    }
+    if world.wrong.read(Option::is_none) {
+        let mut paged = Rng::derive(seed, "thread_scope-tail-layouts");
+        let tail = self::world(&mut paged, time);
+        crate::threadtail::run_released(&mut paged, &tail);
+        if let Some(wrong) = tail.wrong.read(Clone::clone) {
+            flag(&world.wrong, format!("with paged layouts: {wrong}"));
+        }
+        if world.wrong.read(Option::is_none) {
+            let defaults = self::world(&mut paged, time);
+            crate::threadtail::defaults_released(&mut paged, &defaults);
+            if let Some(wrong) = defaults.wrong.read(Clone::clone) {
+                flag(&world.wrong, format!("with paged layouts: {wrong}"));
+            }
         }
     }
     if world.wrong.read(Option::is_none) {

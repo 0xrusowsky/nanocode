@@ -65,6 +65,7 @@ pub enum Mutation {
     InteriorUnshared,
     RetiredRunsUnmerged,
     RetiredMergeDrops,
+    RunKeepsTurns,
     GroupsUnpaged,
     GroupLeavesUnread,
     RangesChunked,

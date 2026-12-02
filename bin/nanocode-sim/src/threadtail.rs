@@ -639,6 +639,18 @@ pub(crate) fn defaults(rng: &mut Rng, world: &World) {
     kept(world, &reopened, &defaults, turns);
 }
 
+pub(crate) fn run_released(rng: &mut Rng, world: &World) {
+    released();
+    run(rng, world);
+    unreleased();
+}
+
+pub(crate) fn defaults_released(rng: &mut Rng, world: &World) {
+    released();
+    defaults(rng, world);
+    unreleased();
+}
+
 fn released() {
     nanocode_turnlog::sim::release_paged_root(true);
     nanocode_turnlog::sim::release_paged_blobs(true);

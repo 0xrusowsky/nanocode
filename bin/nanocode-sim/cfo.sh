@@ -656,7 +656,7 @@ default_table='
 1 canary_retention_paged_root_runs_unmerged canary:4 --scenario retention --mutation paged_root_runs_unmerged
 1 canary_retention_paged_root_merge_drops canary:4 --scenario retention --mutation paged_root_merge_drops
 1 canary_retention_paged_blobs_unpaged canary:4 --scenario retention --mutation paged_blobs_unpaged
-1 canary_retention_cold_archive_indexed canary:4 --scenario retention --seed 27 --mutation cold_archive_indexed
+1 canary_retention_cold_archive_indexed canary:4 --scenario retention --seed 35 --mutation cold_archive_indexed
 1 canary_one_log_facts_fold_stops_at_own_fact canary:8 --scenario one_log_facts --mutation fold_stops_at_own_fact
 4 migrated pass --scenario migrated
 1 migrated_twice pass --scenario migrated --twice
@@ -778,6 +778,7 @@ default_table='
 1 canary_thread_scope_snapshot_resets_recovery canary:256:1:2 --scenario thread_scope --mutation snapshot_resets_recovery
 1 canary_thread_scope_hold_staged canary:16:1:2 --scenario thread_scope --mutation hold_staged
 1 canary_thread_scope_wakes_unbounded canary:16:1:2 --scenario thread_scope --mutation wakes_unbounded
+1 canary_thread_scope_run_keeps_turns canary:16:1:2 --scenario thread_scope --mutation run_keeps_turns
 1 canary_thread_scope_wake_index_skipped canary:16:1:2 --scenario thread_scope --mutation wake_index_skipped
 1 canary_thread_scope_gate_compares_intent_to_itself canary:16:1:2 --scenario thread_scope --mutation gate_compares_intent_to_itself
 1 canary_thread_scope_lost_unretried canary:16:1:2 --scenario thread_scope --mutation lost_unretried
