@@ -26,6 +26,7 @@ use nanocode::{
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
 };
+use nanocode_backend_codex::durability::CodexExtract;
 use nanocode_gates::{Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
 use nanocode_subagents::facts::{self, Calls, ChildOf, Recovered, SEND, SPAWN, Tree, Use};
 use nanocode_subagents::sim::Mutation as Crate;
@@ -51,9 +52,10 @@ pub enum Mutation {
     ProbeSkipped,
     ChildInMemory,
     SettledUnsubmitted,
+    CodexChildInMemory,
 }
 
-pub const ALL: [Mutation; 10] = [
+pub const ALL: [Mutation; 11] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -64,6 +66,7 @@ pub const ALL: [Mutation; 10] = [
     Mutation::ProbeSkipped,
     Mutation::ChildInMemory,
     Mutation::SettledUnsubmitted,
+    Mutation::CodexChildInMemory,
 ];
 
 impl Mutation {
@@ -79,6 +82,7 @@ impl Mutation {
             Self::ProbeSkipped => "subagents_probe_skipped",
             Self::ChildInMemory => "subagents_child_in_memory",
             Self::SettledUnsubmitted => "subagents_settled_unsubmitted",
+            Self::CodexChildInMemory => "subagents_codex_child_in_memory",
         }
     }
 
@@ -92,7 +96,7 @@ impl Mutation {
             Self::ReopenRestarts => Invariant::D3,
             Self::ReopenForgetsSends => Invariant::D2,
             Self::ProbeSkipped => Invariant::D6,
-            Self::ChildInMemory => Invariant::D1,
+            Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
             Self::SettledUnsubmitted => Invariant::D1,
         }
     }
@@ -108,7 +112,7 @@ impl Mutation {
             Self::ReopenForgetsSends => Crate::FactsReopenForgetsSends,
             Self::ProbeSkipped => Crate::FactsProbeSkipped,
             Self::SettledUnsubmitted => Crate::FactsSettledUnsubmitted,
-            Self::ChildInMemory => Crate::None,
+            Self::ChildInMemory | Self::CodexChildInMemory => Crate::None,
         }
     }
 
@@ -116,6 +120,15 @@ impl Mutation {
         match self {
             Self::ChildInMemory => nanocode::claude::sim::Mutation::FactsChildInMemory,
             _ => nanocode::claude::sim::Mutation::None,
+        }
+    }
+
+    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
+        match self {
+            Self::ChildInMemory | Self::CodexChildInMemory => {
+                nanocode_backend_codex::sim::Mutation::FactsChildInMemory
+            }
+            _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
 }
@@ -145,6 +158,8 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_settled_output",
     "subagents_live_request_identical",
     "subagents_live_resumed_history_identical",
+    "subagents_live_codex",
+    "subagents_live_codex_request_identical",
     "subagents_live_crash_before_child_gate",
     "subagents_live_crash_after_child_closed",
     "subagents_live_crash_after_children_closed",
@@ -1487,11 +1502,15 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode::claude::sim::mutate(
         mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
     );
+    nanocode_backend_codex::sim::mutate(
+        mutation.map_or(nanocode_backend_codex::sim::Mutation::None, Mutation::codex),
+    );
     if let Err(error) = scenario(run) {
         run.fail(Invariant::D1, format!("subagents: {error}"));
     }
     nanocode_subagents::sim::mutate(Crate::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
 }
 
 const LIVE_HOST: &str = "0190f5a2-7c1e-7000-8000-0000000c1a0d";
@@ -1537,6 +1556,78 @@ fn live_table() -> Vec<String> {
     vec![SPAWN.to_owned(), SEND.to_owned(), facts::SUBMIT.to_owned()]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Claude,
+    Codex,
+}
+
+type Called<'a> = (String, &'a str, serde_json::Value);
+
+impl Family {
+    const fn of(seed: u64) -> Self {
+        if seed % 2 == 0 {
+            Self::Claude
+        } else {
+            Self::Codex
+        }
+    }
+
+    fn extract(self) -> Arc<dyn Extract> {
+        match self {
+            Self::Claude => Arc::new(ClaudeExtract::new(live_table())),
+            Self::Codex => Arc::new(CodexExtract::new(false, live_table())),
+        }
+    }
+
+    fn wired(self) -> Wired {
+        Wired(self.extract(), self)
+    }
+
+    fn called(self, uses: &[Called<'_>]) -> serde_json::Value {
+        match self {
+            Self::Claude => json!({
+                "role": "assistant",
+                "content": uses
+                    .iter()
+                    .map(|(id, tool, input)| json!({"type": "tool_use", "id": id, "name": tool, "input": input}))
+                    .collect::<Vec<_>>(),
+            }),
+            Self::Codex => json!({
+                "id": format!("resp_{}", uses.first().map_or("", |(id, _, _)| id.as_str())),
+                "output": uses
+                    .iter()
+                    .map(|(id, tool, input)| json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": tool, "arguments": input.to_string()}))
+                    .collect::<Vec<_>>(),
+            }),
+        }
+    }
+
+    fn said(self, text: &str) -> serde_json::Value {
+        match self {
+            Self::Claude => {
+                json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
+            }
+            Self::Codex => json!({
+                "id": format!("resp_{ROOT_TURN}"),
+                "output": [{"type": "message", "id": format!("msg_{ROOT_TURN}"), "role": "assistant", "content": [{"type": "output_text", "text": text}]}],
+            }),
+        }
+    }
+
+    fn input(self, used: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Claude => Ok(used.to_vec()),
+            Self::Codex => serde_json::from_slice::<serde_json::Value>(used)
+                .map_err(|error| format!("a Codex function call does not decode: {error}"))?
+                ["arguments"]
+                .as_str()
+                .map(|arguments| arguments.as_bytes().to_vec())
+                .ok_or_else(|| "a Codex function call holds no arguments".to_owned()),
+        }
+    }
+}
+
 struct LiveEffects;
 
 impl Tools for LiveEffects {
@@ -1557,24 +1648,24 @@ impl Tools for LiveEffects {
     }
 }
 
-struct Wired(ClaudeExtract);
+struct Wired(Arc<dyn Extract>, Family);
 
 impl Calls for Wired {
     fn uses(&self, response: &RawValue) -> Result<Vec<Use>, String> {
         let blocks = self.0.blocks(response)?.blocks;
-        Ok((0..blocks.len())
+        (0..blocks.len())
             .filter_map(|at| {
                 let Block::ToolUse { id, input, .. } = &blocks[at] else {
                     return None;
                 };
                 let intended = self.0.intended(&blocks, at)?;
-                Some(Use {
+                Some(self.1.input(input).map(|input| Use {
                     id: id.clone(),
                     tool: intended.tool,
-                    input: input.clone(),
-                })
+                    input,
+                }))
             })
-            .collect())
+            .collect()
     }
 
     fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String> {
@@ -1718,6 +1809,117 @@ impl HttpTransport for AnswerWire {
     }
 }
 
+fn codex_task(input: &[serde_json::Value]) -> Option<u64> {
+    input
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .find_map(|item| {
+            let text = text_of(&item["content"]);
+            let (_, after) = text.split_once(LIVE_TASK)?;
+            let (id, _) = after.split_once(LIVE_TASK_END)?;
+            id.parse().ok()
+        })
+}
+
+fn codex_spoken(input: &[serde_json::Value]) -> usize {
+    1 + input
+        .iter()
+        .filter(|item| item["type"] == "function_call" || item["role"] == "assistant")
+        .count()
+}
+
+fn codex_fresh(input: &mut [serde_json::Value], text: &mut String) {
+    let spoken = input
+        .iter()
+        .rposition(|item| {
+            item["type"] == "function_call"
+                || item["type"] == "function_call_output"
+                || item["role"] == "assistant"
+        })
+        .map_or(0, |at| at + 1);
+    for (fresh, item) in input[spoken..].iter_mut().enumerate() {
+        if let Some(id) = item.as_object_mut().and_then(|item| item.remove("id")) {
+            if let Some(id) = id.as_str() {
+                *text = text.replace(id, &format!("fresh_{fresh}"));
+            }
+        }
+    }
+}
+
+struct CodexWire(Arc<Answers>);
+
+impl nanocode::http::Layer for CodexWire {
+    fn send<'a>(
+        &'a self,
+        request: nanocode::http::Request,
+        _next: nanocode::http::Next<'a>,
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
+        Box::pin(async move {
+            let bytes = request.body.collect().await?;
+            drop(request);
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let body: serde_json::Value =
+                serde_json::from_str(&text).expect("Codex sends a JSON request");
+            let input = body["input"].as_array().cloned().unwrap_or_default();
+            let Some(child) = codex_task(&input) else {
+                return Ok(nanocode::http::Response::new(
+                    nanocode_http::types::StatusCode::BAD_REQUEST,
+                    crate::memory::event_stream(),
+                    Box::pin(nanocode_sync::stream::once(async {
+                        Ok(json!({"error": {"type": "invalid_request_error", "message": "a live child request names no task"}}).to_string().into_bytes())
+                    })),
+                ));
+            };
+            let at = codex_spoken(&input);
+            let answered = input
+                .last()
+                .is_some_and(|item| item["type"] == "function_call_output");
+            let mut history = input.clone();
+            let mut seen = text.clone();
+            codex_fresh(&mut history, &mut seen);
+            self.0.bodies.update(|bodies| {
+                bodies.push(Body {
+                    child,
+                    count: at,
+                    messages: serde_json::Value::Array(history.clone()).to_string(),
+                    text: seen.clone(),
+                });
+            });
+            nanocode_platform::sleep(self.0.latency(child, at)).await;
+            let id = format!("{child}_{at}");
+            let item = if answered {
+                json!({"type": "message", "id": format!("msg_{id}"), "role": "assistant", "content": [{"type": "output_text", "text": LIVE_DONE}]})
+            } else {
+                json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": format!("call_{id}"), "name": facts::SUBMIT, "arguments": json!({"output": format!("child {child} at {at}")}).to_string()})
+            };
+            let response = format!("resp_{id}");
+            let events = [
+                json!({"type": "response.created", "response": {"id": response}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                json!({"type": "response.completed", "response": {"id": response, "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+            ];
+            let sse: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}
+data: {event}
+
+",
+                        event["type"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect();
+            Ok(nanocode::http::Response::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::memory::event_stream(),
+                Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+            ))
+        })
+    }
+}
+
 struct Via(nanocode_agent_core::AgentHandle);
 
 impl nanocode_agent_core::backend::AgentFactory for Via {
@@ -1737,7 +1939,11 @@ impl nanocode_agent_core::backend::AgentFactory for Via {
     }
 }
 
-fn live_facts(memory: &Arc<MemoryGates>, crash: Crash) -> (Arc<GateFacts>, Arc<CrashGates>) {
+fn live_facts(
+    memory: &Arc<MemoryGates>,
+    crash: Crash,
+    family: Family,
+) -> (Arc<GateFacts>, Arc<CrashGates>) {
     let crashing = store(memory, crash);
     let facts = GateFacts::new(GateConfig {
         store: crashing.clone(),
@@ -1747,7 +1953,7 @@ fn live_facts(memory: &Arc<MemoryGates>, crash: Crash) -> (Arc<GateFacts>, Arc<C
             seen: Window::Turns(SEEN_TURNS),
             thinking: ThinkingRetention::Session,
         },
-        extract: Arc::new(ClaudeExtract::new(live_table())),
+        extract: family.extract(),
         tools: Arc::new(LiveEffects),
         workspace: None,
     });
@@ -1761,13 +1967,13 @@ async fn put_live(facts: &GateFacts, state: &str, fact: StoredFact) -> Result<u6
         .map_err(|error| format!("{state}: {error}"))
 }
 
-async fn done_of(facts: &GateFacts, state: &str) -> Result<Done, String> {
+async fn done_of(facts: &GateFacts, state: &str, family: Family) -> Result<Done, String> {
     let replay = facts
         .log(state)
         .replay()
         .await
         .map_err(|error| format!("replay {state}: {error}"))?;
-    let uses = Wired(ClaudeExtract::new(live_table()));
+    let uses = family.wired();
     let mut done = Done::default();
     for (_, fact) in &replay.facts {
         match fact {
@@ -1852,10 +2058,56 @@ async fn claude_host(
     Ok((agent, handle))
 }
 
+async fn codex_host(
+    facts: &Arc<GateFacts>,
+    answers: &Arc<Answers>,
+    registry: &Arc<nanocode_subagents::Registry>,
+) -> Result<(nanocode::Agent, nanocode_agent_core::AgentHandle), String> {
+    let state = nanocode_durability::DurableSession::open(
+        nanocode_gates::GateStateStore::new(Arc::clone(facts)),
+        LIVE_HOST,
+    )
+    .await
+    .map_err(|error| format!("open the Codex host: {error}"))?;
+    let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+        .api_base_url("http://model.sim/v1")
+        .transport(nanocode::codex::transport::ResponsesTransport::Https)
+        .http_layer(CodexWire(Arc::clone(answers)))
+        .model(nanocode::codex::Model::Luna)
+        .store(false)
+        .build()
+        .map_err(|error| format!("openai client: {error}"))?;
+    let host = Arc::new(nanocode_sync::Slot::default());
+    let kept = Arc::clone(&host);
+    let delegated = Arc::clone(registry);
+    let (agent, _): (nanocode::Agent, _) = nanocode::Agent::builder(openai)
+        .workspace(std::env::temp_dir())
+        .tools_factory(move |handle| {
+            if handle.session_id() == LIVE_HOST {
+                kept.put(handle.clone());
+            }
+            let direct = nanocode::Tools::builder()
+                .without_defaults()
+                .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+                .build()?;
+            nanocode_subagents::install_tools(direct, handle, Arc::clone(&delegated))
+        })
+        .durability(state)
+        .await
+        .map_err(|error| format!("durability: {error}"))?
+        .build()
+        .map_err(|error| format!("build the Codex host: {error}"))?;
+    let handle = host
+        .take()
+        .ok_or("the Codex host built no tools for its own session")?;
+    Ok((agent, handle))
+}
+
 async fn open_live(
     memory: &Arc<MemoryGates>,
     facts: Arc<GateFacts>,
     answers: &Arc<Answers>,
+    family: Family,
 ) -> Result<Live, String> {
     let session = nanocode_durability::DurableSession::open(
         nanocode_gates::GateStateStore::new(Arc::clone(&facts)),
@@ -1869,11 +2121,14 @@ async fn open_live(
         ROOT,
         facts::Host {
             logs: Arc::clone(&facts) as Arc<dyn nanocode_durability_core::FactLogs>,
-            calls: Arc::new(Wired(ClaudeExtract::new(live_table()))),
+            calls: Arc::new(family.wired()),
             probe: Some(Arc::new(Tips(Arc::clone(memory)))),
         },
     );
-    let (host, handle) = claude_host(&facts, answers, &registry).await?;
+    let (host, handle) = match family {
+        Family::Claude => claude_host(&facts, answers, &registry).await?,
+        Family::Codex => codex_host(&facts, answers, &registry).await?,
+    };
     let root = nanocode_agent_core::AgentHandle::new(
         ROOT,
         handle.harness_model(),
@@ -1915,9 +2170,10 @@ async fn drive_live(
     memory: &MemoryGates,
     plan: &Plan,
     tree: Option<&Tree>,
+    family: Family,
 ) -> Result<AgentIds, String> {
     let facts = &*live.facts;
-    let done = done_of(facts, ROOT).await?;
+    let done = done_of(facts, ROOT, family).await?;
     let mut ids: AgentIds = tree
         .map(|tree| {
             tree.children
@@ -1938,21 +2194,16 @@ async fn drive_live(
         };
         put_live(facts, ROOT, stored(prompt)).await?;
     }
-    let spawns: Vec<serde_json::Value> = plan
-        .roots
-        .iter()
-        .map(|&at| {
-            let agent = &plan.agents[at];
-            json!({"type": "tool_use", "id": agent.call, "name": SPAWN, "input": spawn_input(agent)})
-        })
-        .collect();
     if plan.roots.iter().any(|&at| !done.uses.contains(&plan.agents[at].call)) {
-        let calls: Vec<(String, &str)> = plan
+        let spawns: Vec<Called<'_>> = plan
             .roots
             .iter()
-            .map(|&at| (plan.agents[at].call.clone(), SPAWN))
+            .map(|&at| {
+                let agent = &plan.agents[at];
+                (agent.call.clone(), SPAWN, spawn_input(agent))
+            })
             .collect();
-        put_uses(facts, spawns, &calls).await?;
+        put_uses(facts, family, &spawns).await?;
     }
     for &at in &plan.roots {
         let agent = &plan.agents[at];
@@ -2003,17 +2254,16 @@ async fn drive_live(
             .copied()
             .ok_or_else(|| format!("{} targets a child with no agent id", send.call))
     };
-    let mut sends = Vec::with_capacity(plan.sends.len());
+    let mut sends: Vec<Called<'_>> = Vec::with_capacity(plan.sends.len());
     for send in &plan.sends {
-        sends.push(json!({"type": "tool_use", "id": send.call, "name": SEND, "input": {"agent_id": to(send)?, "message": format!("message {}", send.call)}}));
+        sends.push((
+            send.call.clone(),
+            SEND,
+            json!({"agent_id": to(send)?, "message": format!("message {}", send.call)}),
+        ));
     }
     if plan.sends.iter().any(|send| !done.uses.contains(&send.call)) {
-        let calls: Vec<(String, &str)> = plan
-            .sends
-            .iter()
-            .map(|send| (send.call.clone(), SEND))
-            .collect();
-        put_uses(facts, sends, &calls).await?;
+        put_uses(facts, family, &sends).await?;
     }
     for send in &plan.sends {
         if done.results.contains(&send.call) {
@@ -2049,7 +2299,7 @@ async fn drive_live(
         .await?;
     }
     if !done.finished.contains(ROOT_TURN) {
-        let text = json!({"role": "assistant", "content": [{"type": "text", "text": "orchestrated"}]});
+        let text = family.said("orchestrated");
         put_live(
             facts,
             ROOT,
@@ -2078,22 +2328,18 @@ async fn drive_live(
     Ok(ids)
 }
 
-async fn put_uses(
-    facts: &GateFacts,
-    content: Vec<serde_json::Value>,
-    calls: &[(String, &str)],
-) -> Result<(), String> {
+async fn put_uses(facts: &GateFacts, family: Family, calls: &[Called<'_>]) -> Result<(), String> {
     let seq = put_live(
         facts,
         ROOT,
         Fact::ModelOut(ModelOut {
             turn: ROOT_TURN.to_owned(),
-            response: Value::Inline(raw(&json!({"role": "assistant", "content": content}))?),
+            response: Value::Inline(raw(&family.called(calls))?),
             content: None,
         }),
     )
     .await?;
-    for (block, (id, tool)) in calls.iter().enumerate() {
+    for (block, (id, tool, _)) in calls.iter().enumerate() {
         put_live(
             facts,
             ROOT,
@@ -2165,7 +2411,7 @@ struct Spoken {
     submitted: Option<serde_json::Value>,
 }
 
-async fn spoken(memory: &MemoryGates, state: &str) -> Result<Spoken, String> {
+async fn spoken(memory: &MemoryGates, state: &str, family: Family) -> Result<Spoken, String> {
     let session = Session::new(state);
     let mut spoken = Spoken::default();
     if memory
@@ -2196,8 +2442,9 @@ async fn spoken(memory: &MemoryGates, state: &str) -> Result<Spoken, String> {
                         if let Block::ToolUse { tool, input, .. } = block
                             && Some(tool) == submit
                         {
-                            let input: serde_json::Value = serde_json::from_slice(&input)
-                                .map_err(|error| format!("{state} submitted {error}"))?;
+                            let input: serde_json::Value =
+                                serde_json::from_slice(&family.input(&input)?)
+                                    .map_err(|error| format!("{state} submitted {error}"))?;
                             spoken.submitted = Some(input["output"].clone());
                         }
                     }
@@ -2220,10 +2467,11 @@ async fn live_run(
     memory: &Arc<MemoryGates>,
     crash: Crash,
     answers: &Arc<Answers>,
+    family: Family,
 ) -> Result<(Arc<CrashGates>, AgentIds), String> {
-    let (facts, crashing) = live_facts(memory, crash);
-    let live = open_live(memory, facts, answers).await?;
-    let ids = drive_live(&live, memory, plan, None).await?;
+    let (facts, crashing) = live_facts(memory, crash, family);
+    let live = open_live(memory, facts, answers, family).await?;
+    let ids = drive_live(&live, memory, plan, None, family).await?;
     settle_live(&live, memory, plan).await?;
     live.control
         .close_all(ROOT)
@@ -2245,9 +2493,10 @@ async fn live_reopened(
     plan: &Plan,
     memory: &Arc<MemoryGates>,
     answers: &Arc<Answers>,
+    family: Family,
 ) -> Result<Reopened, String> {
-    let (facts, _) = live_facts(memory, Crash::Never);
-    let mut live = open_live(memory, facts, answers).await?;
+    let (facts, _) = live_facts(memory, Crash::Never, family);
+    let mut live = open_live(memory, facts, answers, family).await?;
     let reopened = nanocode_subagents::reopen_facts(&live.root, &live.registry, ROOT)
         .await
         .map_err(|error| format!("reopen the live task tree: {error}"))?;
@@ -2272,16 +2521,11 @@ async fn live_reopened(
             }
         })
         .collect();
-    let ids = drive_live(&live, memory, plan, Some(&reopened)).await?;
+    let ids = drive_live(&live, memory, plan, Some(&reopened), family).await?;
     let converged = settled_live(&live, memory, plan).await?;
-    let tree = facts::rebuild(
-        &*live.facts,
-        &Wired(ClaudeExtract::new(live_table())),
-        None,
-        ROOT,
-    )
-    .await
-    .map_err(|error| format!("rebuild the live task tree: {error}"))?;
+    let tree = facts::rebuild(&*live.facts, &family.wired(), None, ROOT)
+        .await
+        .map_err(|error| format!("rebuild the live task tree: {error}"))?;
     let mut ran = BTreeSet::new();
     while let Ok(update) = live.updates.try_recv() {
         if let nanocode_subagents::AgentUpdate::Status {
@@ -2434,7 +2678,7 @@ fn judge_spoken(
     }
 }
 
-fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body]) {
+fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body], family: Family) {
     for body in resumed {
         let Some(before) = live
             .iter()
@@ -2442,9 +2686,14 @@ fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body]) {
         else {
             continue;
         };
-        run.cover("subagents_live_request_identical");
-        if body.count > 1 {
-            run.cover("subagents_live_resumed_history_identical");
+        match family {
+            Family::Claude => {
+                run.cover("subagents_live_request_identical");
+                if body.count > 1 {
+                    run.cover("subagents_live_resumed_history_identical");
+                }
+            }
+            Family::Codex => run.cover("subagents_live_codex_request_identical"),
         }
         run.checked(Invariant::D5);
         if before.text != body.text {
@@ -2467,12 +2716,16 @@ fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body]) {
     }
 }
 
-async fn live_logs(memory: &MemoryGates, plan: &Plan) -> Result<(Vec<Durable>, Vec<Spoken>), String> {
+async fn live_logs(
+    memory: &MemoryGates,
+    plan: &Plan,
+    family: Family,
+) -> Result<(Vec<Durable>, Vec<Spoken>), String> {
     let mut logs = Vec::new();
     let mut said = Vec::new();
     for &at in &plan.roots {
         logs.push(durable(memory, &plan.agents[at].state).await?);
-        said.push(spoken(memory, &plan.agents[at].state).await?);
+        said.push(spoken(memory, &plan.agents[at].state, family).await?);
     }
     Ok((logs, said))
 }
@@ -2480,6 +2733,10 @@ async fn live_logs(memory: &MemoryGates, plan: &Plan) -> Result<(Vec<Durable>, V
 fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     let clock = Clock::new();
     let seed = run.seed;
+    let family = Family::of(seed);
+    if family == Family::Codex {
+        run.cover("subagents_live_codex");
+    }
     let reference = Arc::new(MemoryGates::new());
     let (counted, _) = finished(
         "the live registry run",
@@ -2487,7 +2744,7 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
             epoch(
                 seed,
                 &clock,
-                live_run(plan, &reference, Crash::Never, &Answers::new(seed)),
+                live_run(plan, &reference, Crash::Never, &Answers::new(seed), family),
             )
         }),
     )?;
@@ -2520,7 +2777,7 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     let crash = if after { Crash::After(at) } else { Crash::Before(at) };
     let before = Answers::new(seed);
     let crashed = crate::host::entered(seed, &clock, || {
-        epoch(seed, &clock, live_run(plan, &memory, crash, &before))
+        epoch(seed, &clock, live_run(plan, &memory, crash, &before, family))
     });
     if matches!(crashed, (Ended::Finished, Some(Ok(_)))) {
         return Err(format!("the live run never crashed at gate append {at} of {total}"));
@@ -2528,7 +2785,9 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     run.cover("subagents_live_crashed");
     let (_, crashed_logs) = finished(
         "reading the crashed live logs",
-        crate::host::entered(seed, &clock, || epoch(seed, &clock, live_logs(&memory, plan))),
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, live_logs(&memory, plan, family))
+        }),
     )?;
     let resumed = Answers::new(seed);
     let reopened = finished(
@@ -2537,7 +2796,7 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
             if after { "after" } else { "before" }
         ),
         crate::host::entered(seed, &clock, || {
-            epoch(seed, &clock, live_reopened(plan, &memory, &resumed))
+            epoch(seed, &clock, live_reopened(plan, &memory, &resumed, family))
         }),
     )?;
     if reopened.reopened.children.iter().any(|child| child.started) {
@@ -2548,12 +2807,14 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     }
     let (logs, said) = finished(
         "reading the live logs",
-        crate::host::entered(seed, &clock, || epoch(seed, &clock, live_logs(&memory, plan))),
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, live_logs(&memory, plan, family))
+        }),
     )?;
     run.cover("subagents_live");
     judge_live(run, plan, &reopened.tree, &reopened.ids, &logs);
     judge_spoken(run, plan, &said, &crashed_logs, &reopened.settled);
-    judge_bodies(run, &before.bodies.get(), &resumed.bodies.get());
+    judge_bodies(run, &before.bodies.get(), &resumed.bodies.get(), family);
     run.checked(Invariant::D2);
     if !reopened.converged {
         run.fail(
