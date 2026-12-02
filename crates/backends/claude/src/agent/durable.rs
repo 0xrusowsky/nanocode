@@ -1629,7 +1629,32 @@ pub(super) async fn load_paged(
             EncodedPayload::from_key(&original)
         })
         .collect::<Vec<_>>();
-    let loaded = policy.load_records(records).await?;
+    let loaded = match policy.load_records(records.clone()).await {
+        Ok(loaded) => loaded,
+        Err(error) if super::facts::missing_record(&error) => {
+            let mut kept = Vec::with_capacity(messages.len());
+            for (message, record) in messages.iter().zip(records) {
+                match policy.load_records(vec![record]).await {
+                    Ok(loaded) => {
+                        let [record] = <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+                            recovery_error(format!(
+                                "loading a paged message returned {}",
+                                loaded.len()
+                            ))
+                        })?;
+                        let json = record.json().map_err(provider_error)?;
+                        kept.push(HistoryMessage::loaded(json).map_err(provider_error)?);
+                    }
+                    Err(error) if super::facts::missing_record(&error) => {
+                        kept.push(message.cleared());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(kept);
+        }
+        Err(error) => return Err(error),
+    };
     if loaded.len() != messages.len() {
         return Err(recovery_error(format!(
             "loading {} paged messages returned {}",

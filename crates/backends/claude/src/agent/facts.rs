@@ -567,7 +567,7 @@ impl State {
     }
 }
 
-fn missing_record(error: &NanocodeError) -> bool {
+pub(super) fn missing_record(error: &NanocodeError) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(error) = source {
         if matches!(
