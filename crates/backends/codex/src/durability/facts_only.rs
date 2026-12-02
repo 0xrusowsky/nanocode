@@ -259,6 +259,12 @@ impl FactsExecution {
                 .to_string(),
             ),
             Some(RoundStep::Intended)
+                if self.facts.reconciles()
+                    && !crate::sim::mutated(crate::sim::Mutation::UndispatchedUnknown) =>
+            {
+                ExecutionStepAdmission::Execute
+            }
+            Some(RoundStep::Intended)
                 if !crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) =>
             {
                 ExecutionStepAdmission::Interrupted

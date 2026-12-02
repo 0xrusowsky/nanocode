@@ -86,10 +86,6 @@ impl Backend {
         }
     }
 
-    const fn reruns_undispatched(self) -> bool {
-        matches!(self, Self::Claude)
-    }
-
     fn point(self, point: &'static str) -> &'static str {
         if self == Self::Claude {
             return point;
@@ -118,15 +114,17 @@ pub enum Mutation {
     AnchorUnrestored,
     CodexJournalOnStore,
     CodexPromptTwice,
+    CodexUndispatchedUnknown,
 }
 
-pub const ALL: [Mutation; 6] = [
+pub const ALL: [Mutation; 7] = [
     Mutation::NoticeReopened,
     Mutation::JournalOnStore,
     Mutation::RoundNoticeDropped,
     Mutation::AnchorUnrestored,
     Mutation::CodexJournalOnStore,
     Mutation::CodexPromptTwice,
+    Mutation::CodexUndispatchedUnknown,
 ];
 
 impl Mutation {
@@ -138,6 +136,7 @@ impl Mutation {
             Self::AnchorUnrestored => "deferred_anchor_unrestored",
             Self::CodexJournalOnStore => "deferred_codex_journal_on_store",
             Self::CodexPromptTwice => "deferred_codex_prompt_twice",
+            Self::CodexUndispatchedUnknown => "deferred_codex_undispatched_unknown",
         }
     }
 
@@ -145,6 +144,7 @@ impl Mutation {
         match self {
             Self::NoticeReopened | Self::CodexPromptTwice => Invariant::D2,
             Self::JournalOnStore | Self::CodexJournalOnStore => Invariant::D6,
+            Self::CodexUndispatchedUnknown => Invariant::D3,
             Self::RoundNoticeDropped | Self::AnchorUnrestored => Invariant::D5,
         }
     }
@@ -155,7 +155,7 @@ impl Mutation {
             Self::JournalOnStore => nanocode::claude::sim::Mutation::DeferredJournalOnStore,
             Self::RoundNoticeDropped => nanocode::claude::sim::Mutation::SettledRoundUnreplayed,
             Self::AnchorUnrestored => nanocode::claude::sim::Mutation::TokensAnchorUnrestored,
-            Self::CodexJournalOnStore | Self::CodexPromptTwice => {
+            Self::CodexJournalOnStore | Self::CodexPromptTwice | Self::CodexUndispatchedUnknown => {
                 nanocode::claude::sim::Mutation::None
             }
         }
@@ -167,6 +167,9 @@ impl Mutation {
                 nanocode_backend_codex::sim::Mutation::DeferredJournalOnStore
             }
             Self::CodexPromptTwice => nanocode_backend_codex::sim::Mutation::HistoryDiffedStale,
+            Self::CodexUndispatchedUnknown => {
+                nanocode_backend_codex::sim::Mutation::UndispatchedUnknown
+            }
             Self::NoticeReopened
             | Self::JournalOnStore
             | Self::RoundNoticeDropped
@@ -1249,7 +1252,6 @@ fn judge_effects(
     plan: &Plan,
     runs: &BTreeMap<(u64, u64), u64>,
     last: &str,
-    undispatched: bool,
 ) -> bool {
     let mut unknown = false;
     for (&(turn, round), &count) in runs {
@@ -1274,7 +1276,7 @@ fn judge_effects(
         unknown = true;
         run.cover(plan.backend.point("deferred_unknown_outcome"));
         run.checked(Invariant::D3);
-        if plan.receipts && (plan.backend.reruns_undispatched() || !undispatched) {
+        if plan.receipts {
             run.fail(
                 Invariant::D3,
                 "deferred: every external call keeps a receipt, yet the model saw an unknown outcome"
@@ -1611,7 +1613,7 @@ fn reopen(
     if undispatched {
         run.cover(backend.point("deferred_not_dispatched"));
     }
-    let unknown = judge_effects(run, plan, &runs, last, undispatched) || undispatched;
+    let unknown = judge_effects(run, plan, &runs, last) || undispatched;
     if shared.recovered.load(Ordering::Acquire) > 0 {
         run.cover(backend.point("deferred_receipt_recovered"));
     }

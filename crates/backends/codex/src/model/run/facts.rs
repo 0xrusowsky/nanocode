@@ -314,14 +314,19 @@ pub(super) async fn fact_intent(steps: &ExecutionSteps, call_id: &str, tool: &st
         return Ok(());
     };
     let id = call_id.to_owned();
+    let reconciled = facts.keeps_only_facts() && facts.reconciles();
     let open = facts
         .read(move |fold| {
             fold.open_call(&id)
-                .filter(|call| !call.intended)
-                .map(|call| call.block)
+                .map(|call| (call.block, call.intended, call.output))
         })
         .await?;
-    let Some(block) = open else {
+    let block = match open {
+        Some((block, false, _)) => Some(block),
+        Some((_, true, false)) if reconciled => return Ok(()),
+        Some(_) | None => None,
+    };
+    let Some(block) = block else {
         return Err(NanocodeError::InvalidExecutionPolicy(
             "the Codex fact log holds no open call for a tool about to run".into(),
         ));

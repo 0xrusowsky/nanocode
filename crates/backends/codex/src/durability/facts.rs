@@ -19,6 +19,7 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 pub struct CodexFacts {
     jobs: mpsc::UnboundedSender<Job>,
     only: bool,
+    reconciles: bool,
     replay: Slot<String>,
 }
 
@@ -121,10 +122,12 @@ impl Owner {
 impl CodexFacts {
     #[doc(hidden)]
     pub fn open(log: Arc<dyn FactLog>) -> Result<Self> {
+        let reconciles = log.reconciles();
         let jobs = spawn(Owner { log, folded: None })?;
         Ok(Self {
             jobs,
             only: false,
+            reconciles,
             replay: Slot::new(None),
         })
     }
@@ -140,6 +143,10 @@ impl CodexFacts {
     #[must_use]
     pub const fn keeps_only_facts(&self) -> bool {
         self.only
+    }
+
+    pub(crate) const fn reconciles(&self) -> bool {
+        self.reconciles
     }
 
     pub(crate) fn replay_model(&self, recorded: String) {
