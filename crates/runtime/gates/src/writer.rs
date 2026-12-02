@@ -106,10 +106,12 @@ impl GateSession {
         let stored = match stored {
             Ok(head) => head,
             Err(error) => {
-                return Err(match resume.finish(claimed) {
-                    Err(live) => GatesError::Live(live),
-                    Ok(_) => GatesError::Store(error),
-                });
+                if crate::sim::mutated(crate::sim::Mutation::LiveErrorMasked)
+                    && let Err(live) = resume.finish(claimed)
+                {
+                    return Err(GatesError::Live(live));
+                }
+                return Err(GatesError::Store(error));
             }
         };
         if stored.epoch != claimed.epoch {

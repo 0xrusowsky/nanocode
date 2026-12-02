@@ -23,10 +23,11 @@ pub enum Mutation {
     AckSkipped,
     RebuildUnbased,
     CompactionBuffered,
+    LiveErrorMasked,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -43,6 +44,7 @@ impl Mutation {
         Self::AckSkipped,
         Self::RebuildUnbased,
         Self::CompactionBuffered,
+        Self::LiveErrorMasked,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -63,6 +65,7 @@ impl Mutation {
             Self::AckSkipped => "runtime_ack_skipped",
             Self::RebuildUnbased => "gates_rebuild_unbased",
             Self::CompactionBuffered => "gates_compaction_buffered",
+            Self::LiveErrorMasked => "gates_live_error_masked",
         }
     }
 }

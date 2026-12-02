@@ -21,12 +21,14 @@ pub enum Mutation {
     DuplicateCommitted,
     FenceUnchecked,
     UncertainRetried,
+    LiveErrorMasked,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::DuplicateCommitted,
     Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
+    Mutation::LiveErrorMasked,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -56,12 +58,15 @@ pub const COVERAGE: &[&str] = &[
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
-        self.crate_mutation().name()
+        match self {
+            Self::LiveErrorMasked => self.gates_mutation().name(),
+            _ => self.crate_mutation().name(),
+        }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::DuplicateCommitted => Invariant::D1,
+            Self::DuplicateCommitted | Self::LiveErrorMasked => Invariant::D1,
             Self::FenceUnchecked => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
         }
@@ -72,6 +77,14 @@ impl Mutation {
             Self::DuplicateCommitted => gatelog::sim::Mutation::SqliteDuplicateCommitted,
             Self::FenceUnchecked => gatelog::sim::Mutation::SqliteFenceUnchecked,
             Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
+            Self::LiveErrorMasked => gatelog::sim::Mutation::None,
+        }
+    }
+
+    const fn gates_mutation(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::LiveErrorMasked => nanocode_gates::sim::Mutation::LiveErrorMasked,
+            _ => nanocode_gates::sim::Mutation::None,
         }
     }
 }
@@ -971,7 +984,14 @@ impl Sim<'_> {
                     self.durable(w);
                     return true;
                 }
-                Err(_) if faulted => {}
+                Err(GatesError::Store(_)) if faulted => {}
+                Err(error) if faulted => {
+                    self.run.fail(
+                        Invariant::D1,
+                        format!("a writer's failed store read surfaced as {error} instead of the store error"),
+                    );
+                    return false;
+                }
                 Err(error) => {
                     self.run
                         .fail(Invariant::D1, format!("a writer failed to reopen: {error}"));
@@ -1448,10 +1468,14 @@ impl Sim<'_> {
 }
 
 pub fn drive(run: &mut Run, _workload: &Workload) {
-    let mutation = ALL
+    let picked = ALL
         .into_iter()
-        .find(|mutation| run.is(super::WriteSetMutation::Sqlite(*mutation)))
-        .map_or(gatelog::sim::Mutation::None, Mutation::crate_mutation);
+        .find(|mutation| run.is(super::WriteSetMutation::Sqlite(*mutation)));
+    let mutation = picked.map_or(gatelog::sim::Mutation::None, Mutation::crate_mutation);
+    let gates = picked.map_or(
+        nanocode_gates::sim::Mutation::None,
+        Mutation::gates_mutation,
+    );
     let mut rng = Rng::derive(run.seed, "write_set_sqlite");
     let layout = if rng.below(LAYOUT_ODDS) == 0 {
         Layout::Fenced
@@ -1484,6 +1508,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         "sqlite_text"
     });
     gatelog::sim::mutate(mutation);
+    nanocode_gates::sim::mutate(gates);
     let mut sim = Sim {
         run,
         db: Arc::clone(&db),
@@ -1501,6 +1526,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
     drop(sim);
     gatelog::sim::mutate(gatelog::sim::Mutation::None);
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     let (points, oversized, blind, spilled, bodies) = db.with(|state| {
         (
             std::mem::take(&mut state.points),
