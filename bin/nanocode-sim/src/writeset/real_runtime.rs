@@ -54,6 +54,8 @@ pub const COVERAGE: &[&str] = &[
     "runtime_seen_aged",
     "runtime_carried_chunks",
     "runtime_ack_early",
+    "runtime_at_risk",
+    "runtime_compacted_at_turn_start",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,12 +313,19 @@ impl HttpTransport for Wire {
                     },
                 )
             } else {
-                crate::server::events(
+                crate::server::events_after(
                     MODEL,
                     &message,
-                    &json!({"type": "text", "text": ""}),
-                    Some(json!({"type": "text_delta", "text": DONE})),
+                    (
+                        &json!({"type": "text", "text": ""}),
+                        Some(json!({"type": "text_delta", "text": DONE})),
+                    ),
                     "end_turn",
+                    if shared.compact == Some((turn, answered)) {
+                        nanocode::claude::default_context_window_tokens(MODEL)
+                    } else {
+                        1
+                    },
                 )
             };
             Ok(HttpResponse::new(
@@ -528,12 +537,13 @@ fn config(
     store: Arc<dyn GateStore + Send + Sync>,
     effect: EffectClass,
     receipts: Option<Arc<Shared>>,
+    at_risk: AtRisk,
 ) -> GateConfig {
     GateConfig {
         store,
         policy: Policy {
             codec: Codec::Plain,
-            at_risk: AtRisk { max: None },
+            at_risk,
             seen: Window::Turns(TURNS.1),
             thinking: ThinkingRetention::Session,
         },
@@ -593,6 +603,7 @@ async fn session(
         Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
         effect,
         plan.receipts.then(|| Arc::clone(&shared)),
+        plan.at_risk,
     )));
     let gate = plan
         .receipts
@@ -698,10 +709,15 @@ fn epoch<T>(
 
 async fn refolded(
     gates: &MemoryGates,
-    effect: EffectClass,
+    plan: &Plan,
     receipts: Option<Arc<Shared>>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let facts = GateFacts::new(config(Arc::new(gates.copied()), effect, receipts));
+    let facts = GateFacts::new(config(
+        Arc::new(gates.copied()),
+        plan.gated,
+        receipts,
+        plan.at_risk,
+    ));
     let folded = fold_facts::<ClaudeFold>(&*facts.log(SESSION))
         .await
         .map_err(|error| format!("refold the gate log: {error}"))?;
@@ -809,6 +825,7 @@ enum Ack {
 
 struct Plan {
     ack: Ack,
+    at_risk: AtRisk,
     turns: u64,
     rounds: Vec<u64>,
     external: bool,
@@ -818,6 +835,16 @@ struct Plan {
 }
 
 impl Plan {
+    fn compacting(&self) -> Option<u64> {
+        self.compact.map(|(at, call)| {
+            if call == self.rounds[usize::try_from(at).unwrap_or(usize::MAX)] {
+                at + 1
+            } else {
+                at
+            }
+        })
+    }
+
     fn shared(&self) -> Arc<Shared> {
         Arc::new(Shared {
             rounds: self.rounds.clone(),
@@ -831,7 +858,7 @@ fn reference(
     run: &mut Run,
     plan: &Plan,
     clock: &Arc<Clock>,
-) -> Result<(u64, Bodies, Vec<u64>), String> {
+) -> Result<(u64, Bodies, Vec<u64>, BTreeSet<(u64, bool)>), String> {
     let seed = run.seed;
     let shared = plan.shared();
     let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never, &shared);
@@ -850,16 +877,34 @@ fn reference(
     });
     judge_writes(run, "the crash-free run", &shared);
     finished("the crash-free run", ran)?;
-    for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
+    let per_turn = per_turn.into_inner();
+    let answered = if plan.at_risk.max.is_some() {
+        per_turn
+            .iter()
+            .scan(0, |end, commits| {
+                *end += commits;
+                Some(*end)
+            })
+            .flat_map(|end| [(end - 2, true), (end - 1, false)])
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    for (turn, commits) in per_turn.into_iter().enumerate() {
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
-        let compactions = u64::from(plan.compact.is_some_and(|(at, _)| at == turn as u64));
+        let compactions = u64::from(plan.compacting() == Some(turn as u64));
         let acks = u64::from(plan.ack == Ack::Early);
-        if commits != batches + compactions + acks + 1 {
+        let risked = if plan.at_risk.max.is_some() {
+            plan.rounds[turn] + 1
+        } else {
+            0
+        };
+        if commits != batches + compactions + acks + risked + 1 {
             run.fail(
                 Invariant::D7,
                 format!(
-                    "runtime: crash-free turn {turn} committed {commits} gates for {batches} side-effecting batches and {compactions} compactions"
+                    "runtime: crash-free turn {turn} committed {commits} gates for {batches} side-effecting batches, {compactions} compactions, {acks} acks and {risked} at-risk model outputs"
                 ),
             );
         }
@@ -887,6 +932,7 @@ fn reference(
         live.appends.load(Ordering::Acquire),
         shared.bodies.read(Clone::clone),
         carried,
+        answered,
     ))
 }
 
@@ -994,6 +1040,20 @@ fn ends_in_round(request: &[u8]) -> bool {
     })
 }
 
+fn ends_in_calls(request: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(request).is_ok_and(|body| {
+        body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| {
+                last["role"] == "assistant"
+                    && last["content"]
+                        .as_array()
+                        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+            })
+    })
+}
+
 fn judge_render(
     run: &mut Run,
     expected: Option<&[u8]>,
@@ -1005,6 +1065,7 @@ fn judge_render(
         && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
         && String::from_utf8_lossy(expected).contains(&prompt(*turn))
         && !ends_in_round(expected)
+        && !ends_in_calls(expected)
     {
         run.checked(Invariant::D5);
         if expected != first.as_bytes() {
@@ -1238,18 +1299,31 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
     let open: Vec<u64> = (0..turns).filter(|turn| rounds[*turn as usize] > 0).collect();
-    let compact = (!open.is_empty() && run.rng.below(LEANS) != 0).then(|| {
+    let compact = if !open.is_empty() && run.rng.below(LEANS) != 0 {
         let at = open[run.rng.below(open.len() as u64) as usize];
-        (at, run.rng.below(rounds[at as usize]))
-    });
+        Some((at, run.rng.below(rounds[at as usize])))
+    } else if run.rng.below(2) == 0 {
+        run.cover("runtime_compacted_at_turn_start");
+        let at = run.rng.below(turns - 1);
+        Some((at, rounds[at as usize]))
+    } else {
+        None
+    };
     let ack = if run.rng.below(LEANS) == 0 {
         run.cover("runtime_ack_early");
         Ack::Early
     } else {
         Ack::Deferred
     };
+    let at_risk = if run.rng.below(LEANS) == 0 {
+        run.cover("runtime_at_risk");
+        AtRisk { max: Some(0) }
+    } else {
+        AtRisk { max: None }
+    };
     let plan = Plan {
         ack,
+        at_risk,
         turns,
         rounds,
         external,
@@ -1262,9 +1336,13 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
         },
     };
     let clock = Clock::new();
-    let (total, live, carried) = reference(run, &plan, &clock)?;
+    let (total, live, carried, answered) = reference(run, &plan, &clock)?;
     for at in 0..total {
         for after in [false, true] {
+            if answered.contains(&(at, after)) {
+                run.count("runtime_at_risk_answer_unclosed_skipped", 1);
+                continue;
+            }
             let plan = Plan {
                 receipts: external && run.rng.below(2) == 0,
                 rounds: plan.rounds.clone(),
@@ -1327,11 +1405,7 @@ fn trial(
             epoch(
                 seed,
                 clock,
-                refolded(
-                    &memory,
-                    plan.gated,
-                    plan.receipts.then(|| Arc::clone(&shared)),
-                ),
+                refolded(&memory, plan, plan.receipts.then(|| Arc::clone(&shared))),
             )
         }),
     )?;
@@ -1369,7 +1443,7 @@ fn trial(
     let last = &bodies.last().ok_or("no model request")?.2;
     let compacted = plan
         .compact
-        .filter(|(at, _)| last.contains(&summary(*at)));
+        .filter(|_| plan.compacting().is_some_and(|turn| last.contains(&summary(turn))));
     if compacted.is_some() {
         run.cover("runtime_compacted_mid_turn");
     }
