@@ -811,6 +811,8 @@ default_table='
 1 canary_write_set_subagents_child_in_memory canary:16 --scenario write_set --subject subagents --mutation subagents_child_in_memory
 1 canary_write_set_subagents_settled_unsubmitted canary:16 --scenario write_set --subject subagents --mutation subagents_settled_unsubmitted
 1 canary_write_set_subagents_codex_child_in_memory canary:16 --scenario write_set --subject subagents --mutation subagents_codex_child_in_memory
+1 canary_write_set_subagents_reopen_pending canary:16 --scenario write_set --subject subagents --mutation subagents_reopen_pending
+1 canary_write_set_subagents_message_ids_reused canary:64 --scenario write_set --subject subagents --mutation subagents_message_ids_reused
 
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice

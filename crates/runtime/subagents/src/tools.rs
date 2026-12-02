@@ -717,6 +717,9 @@ pub async fn reopen_facts(
     )
     .await?;
     registry.facts_reopened(root_session_id, &tree);
+    registry
+        .facts_messages(root_session_id, tree.messages)
+        .await;
     registry.load_providers().await;
     let providers = registry.spawn_policy().providers;
     let host_context = registry.host_context_for_session(root_session_id).await;

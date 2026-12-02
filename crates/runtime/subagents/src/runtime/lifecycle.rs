@@ -43,6 +43,15 @@ pub(super) fn attach_started<'a>(
                 else {
                     return Err(agent);
                 };
+                let contract = match &session.stored_runtime {
+                    StoredRuntime::Unstarted(unstarted)
+                        if unstarted.reopened
+                            && !crate::sim::mutated(crate::sim::Mutation::FactsReopenPending) =>
+                    {
+                        harness::Contract::Delivered
+                    }
+                    _ => harness::Contract::Pending { assignment: None },
+                };
                 session.descriptor.model = model;
                 session.descriptor.thinking = thinking;
                 session.descriptor.reasoning_mode = reasoning_mode;
@@ -63,7 +72,7 @@ pub(super) fn attach_started<'a>(
                     registry.capacity.clone(),
                     Arc::downgrade(&registry),
                     schema,
-                    None,
+                    contract,
                 );
                 if let Some(snapshot) = checkpoint {
                     registry.record_checkpoint(&root, id, &session.marks, snapshot);

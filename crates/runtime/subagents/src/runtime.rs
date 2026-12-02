@@ -3754,6 +3754,16 @@ impl Registry {
         });
     }
 
+    pub(crate) async fn facts_messages(&self, root_session_id: &str, used: u64) {
+        if crate::sim::mutated(crate::sim::Mutation::FactsMessageIdsReused) {
+            return;
+        }
+        let root = root_session_id.to_owned();
+        self.state
+            .call(move |state| state.scope_mut(&root).messages.reserve(used))
+            .await;
+    }
+
     pub(crate) fn facts_reopened(&self, root_session_id: &str, tree: &crate::facts::Tree) {
         let delivered = Arc::new(tree.delivered.clone());
         let open: Vec<(String, (String, serde_json::Value))> = tree
@@ -6132,7 +6142,7 @@ impl Registry {
                     registry.capacity.clone(),
                     Arc::downgrade(&registry),
                     schema.clone(),
-                    None,
+                    harness::Contract::Pending { assignment: None },
                 );
                 if let Some(snapshot) = checkpoint {
                     registry.record_checkpoint(&root_session_id, descriptor.id, &marks, snapshot);

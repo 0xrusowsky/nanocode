@@ -51,6 +51,7 @@ pub struct ChildOf {
 #[derive(Deserialize, Serialize)]
 struct Sends {
     sends: Vec<(String, String)>,
+    ids: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +97,7 @@ pub struct Tree {
     pub children: Vec<Child>,
     pub sends: Vec<Sent>,
     pub delivered: BTreeSet<(String, String, String)>,
+    pub messages: u64,
 }
 
 impl Tree {
@@ -162,6 +164,7 @@ pub fn started(
 
 pub fn delivered(
     sends: &[(String, String)],
+    ids: &[crate::MessageId],
     turn: &str,
     prompt: Box<RawValue>,
 ) -> Result<Input<Box<RawValue>>, StoreError> {
@@ -178,6 +181,7 @@ pub fn delivered(
         value: prompt,
         metadata: raw(&Sends {
             sends: sends.to_vec(),
+            ids: ids.iter().map(|id| id.value()).collect(),
         })?,
         hand: None,
         first: None,
@@ -272,6 +276,7 @@ fn read(
     calls: &dyn Calls,
     state: &str,
     delivered: &mut BTreeSet<(String, String, String)>,
+    messages: &mut u64,
 ) -> Result<Session, StoreError> {
     let mut values = Values {
         replay,
@@ -279,7 +284,15 @@ fn read(
     };
     let mut session = Session::empty();
     for (_, fact) in &replay.facts {
-        read_fact(fact, &mut values, calls, state, &mut session, delivered)?;
+        read_fact(
+            fact,
+            &mut values,
+            calls,
+            state,
+            &mut session,
+            delivered,
+            messages,
+        )?;
     }
     Ok(session)
 }
@@ -309,6 +322,7 @@ fn read_fact<'a>(
     state: &str,
     session: &mut Session,
     delivered: &mut BTreeSet<(String, String, String)>,
+    messages: &mut u64,
 ) -> Result<(), StoreError> {
     match fact {
         Fact::Marker(Marker::Blob { digest, .. }) => values.blobs.push(*digest),
@@ -337,7 +351,11 @@ fn read_fact<'a>(
                             serde_json::from_str::<Sends>(values.get(&input.metadata)?.get())
                                 .map_or_else(
                                     |_| vec![(from.clone(), id.clone())],
-                                    |sends| sends.sends,
+                                    |sends| {
+                                        *messages =
+                                            sends.ids.iter().copied().fold(*messages, u64::max);
+                                        sends.sends
+                                    },
                                 );
                         for (from, call) in sends {
                             delivered.insert((state.to_owned(), from, call));
@@ -420,7 +438,13 @@ pub async fn rebuild(
     let mut parents = vec![root.to_owned()];
     while let Some(parent) = parents.pop() {
         let replay = logs.scoped(&parent, false).replay().await?;
-        let session = read(&replay, calls, &parent, &mut tree.delivered)?;
+        let session = read(
+            &replay,
+            calls,
+            &parent,
+            &mut tree.delivered,
+            &mut tree.messages,
+        )?;
         for (call, input) in session.sends {
             tree.sends.push(Sent {
                 parent: parent.clone(),
@@ -441,7 +465,13 @@ pub async fn rebuild(
             };
             let child = if held {
                 let replay = logs.scoped(&state, false).replay().await?;
-                read(&replay, calls, &state, &mut tree.delivered)?
+                read(
+                    &replay,
+                    calls,
+                    &state,
+                    &mut tree.delivered,
+                    &mut tree.messages,
+                )?
             } else {
                 Session::empty()
             };

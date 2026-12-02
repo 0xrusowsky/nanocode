@@ -112,7 +112,10 @@ pub(super) fn restore_missing<'a>(
                 reg.capacity.clone(),
                 Arc::downgrade(reg),
                 contract.schema,
-                needs_assignment.then(|| crate::model::agent_prompt(id, &task, budget)),
+                harness::Contract::Pending {
+                    assignment: needs_assignment
+                        .then(|| crate::model::agent_prompt(id, &task, budget)),
+                },
             );
             let resident = harness.clone();
             let scoped = root.clone();

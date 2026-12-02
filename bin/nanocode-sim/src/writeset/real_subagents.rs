@@ -53,9 +53,11 @@ pub enum Mutation {
     ChildInMemory,
     SettledUnsubmitted,
     CodexChildInMemory,
+    ReopenPending,
+    MessageIdsReused,
 }
 
-pub const ALL: [Mutation; 11] = [
+pub const ALL: [Mutation; 13] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -67,6 +69,8 @@ pub const ALL: [Mutation; 11] = [
     Mutation::ChildInMemory,
     Mutation::SettledUnsubmitted,
     Mutation::CodexChildInMemory,
+    Mutation::ReopenPending,
+    Mutation::MessageIdsReused,
 ];
 
 impl Mutation {
@@ -83,6 +87,8 @@ impl Mutation {
             Self::ChildInMemory => "subagents_child_in_memory",
             Self::SettledUnsubmitted => "subagents_settled_unsubmitted",
             Self::CodexChildInMemory => "subagents_codex_child_in_memory",
+            Self::ReopenPending => "subagents_reopen_pending",
+            Self::MessageIdsReused => "subagents_message_ids_reused",
         }
     }
 
@@ -98,6 +104,7 @@ impl Mutation {
             Self::ProbeSkipped => Invariant::D6,
             Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
             Self::SettledUnsubmitted => Invariant::D1,
+            Self::ReopenPending | Self::MessageIdsReused => Invariant::D5,
         }
     }
 
@@ -112,6 +119,8 @@ impl Mutation {
             Self::ReopenForgetsSends => Crate::FactsReopenForgetsSends,
             Self::ProbeSkipped => Crate::FactsProbeSkipped,
             Self::SettledUnsubmitted => Crate::FactsSettledUnsubmitted,
+            Self::ReopenPending => Crate::FactsReopenPending,
+            Self::MessageIdsReused => Crate::FactsMessageIdsReused,
             Self::ChildInMemory | Self::CodexChildInMemory => Crate::None,
         }
     }
@@ -160,6 +169,8 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_resumed_history_identical",
     "subagents_live_codex",
     "subagents_live_codex_request_identical",
+    "subagents_live_resumed_regrouped",
+    "subagents_live_codex_resumed_history_identical",
     "subagents_live_crash_before_child_gate",
     "subagents_live_crash_after_child_closed",
     "subagents_live_crash_after_children_closed",
@@ -682,6 +693,7 @@ impl Ctx<'_> {
         let prompt = raw(&json!(format!("message {call}")))?;
         let input = facts::delivered(
             &[(from.to_owned(), call.to_owned())],
+            &[],
             running.as_deref().unwrap_or(call),
             prompt,
         )
@@ -1692,6 +1704,8 @@ struct Body {
     child: u64,
     count: usize,
     messages: String,
+    items: Vec<serde_json::Value>,
+    minted: Vec<(usize, String)>,
     text: String,
 }
 
@@ -1777,6 +1791,8 @@ impl HttpTransport for AnswerWire {
                     child,
                     count: at,
                     messages: stripped(&serde_json::Value::Array(messages.clone())).to_string(),
+                    items: messages.iter().map(stripped).collect(),
+                    minted: Vec::new(),
                     text: text.clone(),
                 });
             });
@@ -1878,11 +1894,22 @@ impl nanocode::http::Layer for CodexWire {
             let mut history = input.clone();
             let mut seen = text.clone();
             codex_fresh(&mut history, &mut seen);
+            let minted: Vec<(usize, String)> = history
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, item)| item["role"] == "user" || item["role"] == "developer")
+                .filter_map(|(at, item)| {
+                    let id = item.as_object_mut()?.remove("id")?;
+                    Some((at, id.as_str()?.to_owned()))
+                })
+                .collect();
             self.0.bodies.update(|bodies| {
                 bodies.push(Body {
                     child,
                     count: at,
                     messages: serde_json::Value::Array(history.clone()).to_string(),
+                    items: history.clone(),
+                    minted: minted.clone(),
                     text: seen.clone(),
                 });
             });
@@ -2678,12 +2705,70 @@ fn judge_spoken(
     }
 }
 
-fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body], family: Family) {
-    for body in resumed {
-        let Some(before) = live
+fn delivers(plan: &Plan, item: &serde_json::Value) -> Option<Vec<String>> {
+    let content = &item["content"];
+    let answers = content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"));
+    if item["role"] != "user" || answers {
+        return None;
+    }
+    let text = text_of(content);
+    Some(
+        plan.sends
             .iter()
-            .find(|seen| seen.child == body.child && seen.messages == body.messages)
-        else {
+            .map(|send| format!("message {}", send.call))
+            .chain(std::iter::once(LIVE_TASK.to_owned()))
+            .filter(|said| text.contains(said.as_str()))
+            .collect(),
+    )
+}
+fn shared(left: &Body, right: &Body) -> usize {
+    left.items
+        .iter()
+        .zip(&right.items)
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn judge_bodies(run: &mut Run, plan: &Plan, seen: &[&[Body]], resumed: &[Body], family: Family) {
+    for body in resumed {
+        let exact = seen.iter().find_map(|bodies| {
+            bodies
+                .iter()
+                .find(|other| other.child == body.child && other.messages == body.messages)
+        });
+        run.checked(Invariant::D5);
+        let Some(before) = exact else {
+            let closest = seen
+                .iter()
+                .flat_map(|bodies| bodies.iter())
+                .filter(|other| other.child == body.child)
+                .max_by_key(|other| shared(other, body));
+            let regrouped = closest.is_some_and(|other| {
+                let at = shared(other, body);
+                match (other.items.get(at), body.items.get(at)) {
+                    (Some(left), Some(right)) => {
+                        let (left, right) = (delivers(plan, left), delivers(plan, right));
+                        left.is_some() && right.is_some() && left != right
+                    }
+                    _ => false,
+                }
+            });
+            if regrouped {
+                run.cover("subagents_live_resumed_regrouped");
+                continue;
+            }
+            let at = closest.map_or(0, |other| shared(other, body));
+            run.fail(
+                Invariant::D5,
+                format!(
+                    "subagents live: child {}'s resumed request ({} items) leaves every live one at item {at}, where it is not a regrouped delivery: {:?}",
+                    body.child,
+                    body.items.len(),
+                    body.items.get(at).map(|item| item.to_string().chars().take(160).collect::<String>())
+                ),
+            );
             continue;
         };
         match family {
@@ -2693,14 +2778,41 @@ fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body], family: Family) 
                     run.cover("subagents_live_resumed_history_identical");
                 }
             }
-            Family::Codex => run.cover("subagents_live_codex_request_identical"),
+            Family::Codex => {
+                run.cover("subagents_live_codex_request_identical");
+                if body
+                    .items
+                    .iter()
+                    .any(|item| item["role"] == "assistant" || item["type"] == "function_call")
+                {
+                    run.cover("subagents_live_codex_resumed_history_identical");
+                }
+            }
         }
-        run.checked(Invariant::D5);
-        if before.text != body.text {
+        let durable: BTreeSet<(usize, &str)> = seen[0]
+            .iter()
+            .filter(|other| other.child == body.child)
+            .flat_map(|other| other.minted.iter().map(|(at, id)| (*at, id.as_str())))
+            .collect();
+        let text = body
+            .minted
+            .iter()
+            .filter(|(at, id)| {
+                durable.contains(&(*at, id.as_str()))
+                    || durable.iter().all(|(_, held)| *held != id.as_str())
+            })
+            .filter_map(|(at, id)| {
+                let (_, live) = before.minted.iter().find(|(seen, _)| seen == at)?;
+                Some((id, live))
+            })
+            .fold(body.text.clone(), |text, (id, live)| {
+                text.replace(id.as_str(), live)
+            });
+        if before.text != text {
             let at = before
                 .text
                 .bytes()
-                .zip(body.text.bytes())
+                .zip(text.bytes())
                 .take_while(|(left, right)| left == right)
                 .count();
             run.fail(
@@ -2709,7 +2821,7 @@ fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body], family: Family) 
                     "subagents live: child {}'s resumed request differs from its live one at byte {at}: {:?} vs {:?}",
                     body.child,
                     before.text.get(at..).map(|rest| rest.chars().take(80).collect::<String>()),
-                    body.text.get(at..).map(|rest| rest.chars().take(80).collect::<String>())
+                    text.get(at..).map(|rest| rest.chars().take(80).collect::<String>())
                 ),
             );
         }
@@ -2719,8 +2831,10 @@ fn judge_bodies(run: &mut Run, live: &[Body], resumed: &[Body], family: Family) 
 async fn live_logs(
     memory: &MemoryGates,
     plan: &Plan,
+
     family: Family,
 ) -> Result<(Vec<Durable>, Vec<Spoken>), String> {
+
     let mut logs = Vec::new();
     let mut said = Vec::new();
     for &at in &plan.roots {
@@ -2738,13 +2852,14 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
         run.cover("subagents_live_codex");
     }
     let reference = Arc::new(MemoryGates::new());
+    let untouched = Answers::new(seed);
     let (counted, _) = finished(
         "the live registry run",
         crate::host::entered(seed, &clock, || {
             epoch(
                 seed,
                 &clock,
-                live_run(plan, &reference, Crash::Never, &Answers::new(seed), family),
+                live_run(plan, &reference, Crash::Never, &untouched, family),
             )
         }),
     )?;
@@ -2814,7 +2929,13 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     run.cover("subagents_live");
     judge_live(run, plan, &reopened.tree, &reopened.ids, &logs);
     judge_spoken(run, plan, &said, &crashed_logs, &reopened.settled);
-    judge_bodies(run, &before.bodies.get(), &resumed.bodies.get(), family);
+    judge_bodies(
+        run,
+        plan,
+        &[&before.bodies.get(), &untouched.bodies.get()],
+        &resumed.bodies.get(),
+        family,
+    );
     run.checked(Invariant::D2);
     if !reopened.converged {
         run.fail(
@@ -2834,4 +2955,3 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
     }
     Ok(())
 }
-

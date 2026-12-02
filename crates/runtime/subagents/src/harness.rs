@@ -183,7 +183,7 @@ enum Started {
     RecoveryOnly,
 }
 
-enum Contract {
+pub(super) enum Contract {
     Pending { assignment: Option<String> },
     Delivered,
 }
@@ -374,7 +374,7 @@ pub(super) fn spawn(
     capacity: Capacity,
     registry: Weak<Registry>,
     output_schema: String,
-    rehydrated_assignment: Option<String>,
+    contract: Contract,
 ) -> (HarnessHandle, Task<()>) {
     let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
     let (deferred, deferred_receiver) = mpsc::unbounded_channel();
@@ -408,9 +408,7 @@ pub(super) fn spawn(
             carried: BTreeSet::new(),
             pending_urgent: VecDeque::new(),
             output_schema,
-            contract: Contract::Pending {
-                assignment: rehydrated_assignment,
-            },
+            contract,
             capacity,
             waiting: None,
             registry,

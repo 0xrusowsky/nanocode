@@ -154,6 +154,10 @@ impl MessageThreads {
         pending
     }
 
+    pub(super) fn reserve(&mut self, used: u64) {
+        self.next_message_id = self.next_message_id.max(used);
+    }
+
     pub(super) fn prepare(
         &mut self,
         from: MessageSender,

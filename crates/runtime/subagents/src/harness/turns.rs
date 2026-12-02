@@ -290,12 +290,12 @@ pub(super) fn start_turn<'a>(
                 Delivery::Task | Delivery::Follow(_) => Vec::new(),
             };
             let (of, sends) = registry
-                .facts_of(&this.root_session_id, this.id, ids)
+                .facts_of(&this.root_session_id, this.id, ids.clone())
                 .await
                 .unwrap_or_default();
             let input = match (delivery, of) {
                 (Delivery::Messages(_), _) if !sends.is_empty() => {
-                    crate::facts::delivered(&sends, &turn, value)
+                    crate::facts::delivered(&sends, &ids, &turn, value)
                 }
                 (Delivery::Task, Some(of)) => crate::facts::started(&of, &turn, value),
                 _ => crate::facts::prompted(&turn, value),
@@ -420,7 +420,8 @@ impl Harness {
             return Ok(());
         }
         let value = serde_json::value::to_raw_value(prompt).map_err(std::io::Error::other)?;
-        let input = crate::facts::delivered(&sends, &turn, value).map_err(std::io::Error::other)?;
+        let input = crate::facts::delivered(&sends, &[message.id], &turn, value)
+            .map_err(std::io::Error::other)?;
         self.log_input(registry, agent.session_id(), input).await
     }
 }
