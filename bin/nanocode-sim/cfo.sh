@@ -731,6 +731,12 @@ default_table='
 
 # write_set exhaustive gates
 
+# write_set subagents
+1 write_set_subagents pass --scenario write_set --subject subagents
+1 canary_write_set_subagents_message_unkeyed canary:16 --scenario write_set --subject subagents --mutation subagents_message_unkeyed
+1 canary_write_set_subagents_spawn_unprobed canary:16 --scenario write_set --subject subagents --mutation subagents_spawn_unprobed
+1 canary_write_set_subagents_tree_from_results canary:16 --scenario write_set --subject subagents --mutation subagents_tree_from_results
+
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice
 1 canary_scope_checkpoint_indexes_only canary:16 --scenario scope --mutation checkpoint_indexes_only

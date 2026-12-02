@@ -8,6 +8,7 @@ mod capacity;
 pub use capacity::SpawnQueued;
 mod diagnostics;
 mod durable;
+pub mod facts;
 pub use durable::{
     MemorySubagentStore, RestoreReport, SubagentStore, SubagentStoreFuture, checkpoint_key,
 };

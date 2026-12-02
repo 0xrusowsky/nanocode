@@ -1,0 +1,328 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use nanocode_durability_core::{
+    Digest, Fact, FactLogs, Input, InputKind, Marker, Replay, StoreError, StoredFact, TurnStatus,
+    Value,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::AgentId;
+use crate::sim::{Mutation, mutated};
+
+pub const SPAWN: &str = crate::tools::SPAWN_AGENT_TOOL;
+
+pub const SEND: &str = crate::tools::SEND_AGENT_MESSAGE_TOOL;
+
+pub struct Use {
+    pub id: String,
+    pub tool: String,
+    pub input: Vec<u8>,
+}
+
+pub trait Calls: Send + Sync {
+    fn uses(&self, response: &RawValue) -> Result<Vec<Use>, String>;
+
+    fn bytes(&self, output: &RawValue) -> Result<Vec<u8>, String>;
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChildOf {
+    pub agent_id: AgentId,
+    pub parent: String,
+    pub call: String,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    agent_id: AgentId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Child {
+    pub state: String,
+    pub of: ChildOf,
+    pub input: Vec<u8>,
+    pub acknowledged: bool,
+    pub started: bool,
+    pub turns: u64,
+    pub finished: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Sent {
+    pub parent: String,
+    pub call: String,
+    pub input: Vec<u8>,
+    pub acknowledged: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Tree {
+    pub children: Vec<Child>,
+    pub sends: Vec<Sent>,
+    pub delivered: BTreeSet<(String, String, String)>,
+}
+
+impl Tree {
+    fn holds(&self, from: &str, call: &str) -> bool {
+        self.delivered
+            .iter()
+            .any(|(_, sender, id)| sender == from && id == call)
+    }
+
+    pub fn undelivered(&self) -> impl Iterator<Item = &Sent> {
+        self.sends
+            .iter()
+            .filter(|sent| sent.acknowledged && !self.holds(&sent.parent, &sent.call))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Recovered {
+    Started(AgentId),
+    Delivered,
+    NotDispatched,
+}
+
+#[must_use]
+pub fn child_state(parent: &str, call: &str) -> String {
+    nanocode_turnlog::child_scope_key(parent, call)
+}
+
+fn invalid(what: &str, error: impl std::fmt::Display) -> StoreError {
+    StoreError::NotCommitted(format!("a facts-only task tree {what}: {error}"))
+}
+
+fn raw<T: Serialize>(value: &T) -> Result<Box<RawValue>, StoreError> {
+    serde_json::value::to_raw_value(value).map_err(|error| invalid("does not encode", error))
+}
+
+pub fn started(of: &ChildOf, prompt: Box<RawValue>) -> Result<Input<Box<RawValue>>, StoreError> {
+    Ok(Input {
+        turn: of.call.clone(),
+        kind: InputKind::Prompt,
+        value: prompt,
+        metadata: raw(of)?,
+        hand: None,
+        first: None,
+    })
+}
+
+pub fn delivered(
+    from: &str,
+    call: &str,
+    turn: &str,
+    prompt: Box<RawValue>,
+) -> Result<Input<Box<RawValue>>, StoreError> {
+    let message_id = (!mutated(Mutation::FactsMessageUnkeyed)).then(|| call.to_owned());
+    Ok(Input {
+        turn: turn.to_owned(),
+        kind: InputKind::AgentMessage {
+            from: from.to_owned(),
+            message_id,
+        },
+        value: prompt,
+        metadata: raw(&())?,
+        hand: None,
+        first: None,
+    })
+}
+
+struct Values<'a> {
+    replay: &'a Replay,
+    blobs: Vec<Digest>,
+}
+
+impl<'a> Values<'a> {
+    fn get(&self, value: &'a Value) -> Result<&'a RawValue, StoreError> {
+        match value {
+            Value::Inline(json) => Ok(json),
+            Value::Blob(blob) => self
+                .blobs
+                .get(blob.index() as usize)
+                .and_then(|digest| self.replay.blobs.get(digest))
+                .map(|json| &**json)
+                .ok_or_else(|| invalid("names a blob it does not hold", blob.index())),
+        }
+    }
+}
+
+struct Session {
+    spawns: Vec<(String, Vec<u8>)>,
+    reports: BTreeMap<String, AgentId>,
+    sends: Vec<(String, Vec<u8>)>,
+    sent: BTreeSet<String>,
+    child: Option<ChildOf>,
+    turns: BTreeSet<String>,
+    finished: u64,
+}
+
+fn read(
+    replay: &Replay,
+    calls: &dyn Calls,
+    state: &str,
+    delivered: &mut BTreeSet<(String, String, String)>,
+) -> Result<Session, StoreError> {
+    let mut values = Values {
+        replay,
+        blobs: Vec::new(),
+    };
+    let mut session = Session {
+        spawns: Vec::new(),
+        reports: BTreeMap::new(),
+        sends: Vec::new(),
+        sent: BTreeSet::new(),
+        child: None,
+        turns: BTreeSet::new(),
+        finished: 0,
+    };
+    for (_, fact) in &replay.facts {
+        read_fact(fact, &mut values, calls, state, &mut session, delivered)?;
+    }
+    Ok(session)
+}
+
+fn read_fact<'a>(
+    fact: &'a StoredFact,
+    values: &mut Values<'a>,
+    calls: &dyn Calls,
+    state: &str,
+    session: &mut Session,
+    delivered: &mut BTreeSet<(String, String, String)>,
+) -> Result<(), StoreError> {
+    match fact {
+        Fact::Marker(Marker::Blob { digest, .. }) => values.blobs.push(*digest),
+        Fact::Input(input) => {
+            session.turns.insert(input.turn.clone());
+            match &input.kind {
+                InputKind::Prompt if session.child.is_none() => {
+                    session.child =
+                        serde_json::from_str::<ChildOf>(values.get(&input.metadata)?.get())
+                            .ok()
+                            .filter(|of| of.call == input.turn);
+                }
+                InputKind::AgentMessage {
+                    from,
+                    message_id: Some(id),
+                } => {
+                    delivered.insert((state.to_owned(), from.clone(), id.clone()));
+                }
+                _ => {}
+            }
+        }
+        Fact::ModelOut(out) => {
+            let uses = calls
+                .uses(values.get(&out.response)?)
+                .map_err(|error| invalid("holds a model output it cannot read", error))?;
+            for call in uses {
+                match call.tool.as_str() {
+                    SPAWN => session.spawns.push((call.id, call.input)),
+                    SEND => session.sends.push((call.id, call.input)),
+                    _ => {}
+                }
+            }
+        }
+        Fact::EffectResult(result) if session.sends.iter().any(|(id, _)| *id == result.call_id) => {
+            session.sent.insert(result.call_id.clone());
+        }
+        Fact::EffectResult(result)
+            if session.spawns.iter().any(|(id, _)| *id == result.call_id) =>
+        {
+            let bytes = calls
+                .bytes(values.get(&result.output)?)
+                .map_err(|error| invalid("holds a spawn result it cannot read", error))?;
+            if let Ok(report) = serde_json::from_slice::<Report>(&bytes) {
+                session
+                    .reports
+                    .insert(result.call_id.clone(), report.agent_id);
+            }
+        }
+        Fact::Marker(Marker::Status {
+            status: TurnStatus::Finished { .. },
+            ..
+        }) => session.finished += 1,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn rebuild(
+    logs: &dyn FactLogs,
+    calls: &dyn Calls,
+    root: &str,
+) -> Result<Tree, StoreError> {
+    let mut tree = Tree::default();
+    let mut parents = vec![root.to_owned()];
+    while let Some(parent) = parents.pop() {
+        let replay = logs.scoped(&parent, false).replay().await?;
+        let session = read(&replay, calls, &parent, &mut tree.delivered)?;
+        for (call, input) in session.sends {
+            tree.sends.push(Sent {
+                parent: parent.clone(),
+                acknowledged: session.sent.contains(&call),
+                call,
+                input,
+            });
+        }
+        for (call, input) in session.spawns {
+            let reported = session.reports.get(&call).copied();
+            if mutated(Mutation::FactsTreeFromResults) && reported.is_none() {
+                continue;
+            }
+            let state = child_state(&parent, &call);
+            let replay = logs.scoped(&state, false).replay().await?;
+            let child = read(&replay, calls, &state, &mut tree.delivered)?;
+            let of = match (child.child, reported) {
+                (Some(of), Some(id)) if of.agent_id != id || of.parent != parent => {
+                    return Err(invalid(
+                        "names a child that is not the one its parent spawned",
+                        &state,
+                    ));
+                }
+                (Some(of), _) => of,
+                (None, Some(agent_id)) => ChildOf {
+                    agent_id,
+                    parent: parent.clone(),
+                    call: call.clone(),
+                },
+                (None, None) => continue,
+            };
+            let started = child.turns.contains(&of.call);
+            if started {
+                parents.push(state.clone());
+            }
+            tree.children.push(Child {
+                state,
+                of,
+                input,
+                acknowledged: reported.is_some(),
+                started,
+                turns: child.turns.len() as u64,
+                finished: child.finished,
+            });
+        }
+    }
+    Ok(tree)
+}
+
+#[must_use]
+pub fn recovered(tree: &Tree, parent: &str, tool: &str, call: &str) -> Option<Recovered> {
+    match tool {
+        SPAWN => Some(
+            tree.children
+                .iter()
+                .find(|child| child.started && child.of.parent == parent && child.of.call == call)
+                .filter(|_| !mutated(Mutation::FactsSpawnUnprobed))
+                .map_or(Recovered::NotDispatched, |child| {
+                    Recovered::Started(child.of.agent_id)
+                }),
+        ),
+        SEND => Some(if tree.holds(parent, call) {
+            Recovered::Delivered
+        } else {
+            Recovered::NotDispatched
+        }),
+        _ => None,
+    }
+}

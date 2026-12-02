@@ -12,6 +12,7 @@ mod meter;
 mod real_core;
 mod real_runtime;
 mod real_sql;
+mod real_subagents;
 mod record;
 mod render;
 mod resume;
@@ -95,6 +96,7 @@ pub enum WriteSetMutation {
     Scale(scale::Mutation),
     Core(real_core::Mutation),
     Sql(real_sql::Mutation),
+    Subagents(real_subagents::Mutation),
 }
 
 impl WriteSetMutation {
@@ -114,6 +116,7 @@ impl WriteSetMutation {
         all.extend(scale::ALL.map(Self::Scale));
         all.extend(real_core::ALL.map(Self::Core));
         all.extend(real_sql::ALL.map(Self::Sql));
+        all.extend(real_subagents::ALL.map(Self::Subagents));
         all
     }
 
@@ -140,6 +143,7 @@ impl WriteSetMutation {
             Self::Scale(mutation) => mutation.name(),
             Self::Core(mutation) => mutation.name(),
             Self::Sql(mutation) => mutation.name(),
+            Self::Subagents(mutation) => mutation.name(),
         }
     }
 
@@ -160,6 +164,7 @@ impl WriteSetMutation {
             Self::Scale(mutation) => mutation.target(),
             Self::Core(mutation) => mutation.target(),
             Self::Sql(mutation) => mutation.target(),
+            Self::Subagents(mutation) => mutation.target(),
         })
     }
 
@@ -185,6 +190,7 @@ pub enum Subject {
     Core,
     Sql,
     Runtime,
+    Subagents,
 }
 
 impl Subject {
@@ -219,6 +225,7 @@ impl Subject {
                 scale::COVERAGE,
             ],
             Self::Runtime => &[real_runtime::COVERAGE],
+            Self::Subagents => &[real_subagents::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -275,6 +282,7 @@ impl WriteSetArgs {
                     "core" => Subject::Core,
                     "sql" => Subject::Sql,
                     "runtime" => Subject::Runtime,
+                    "subagents" => Subject::Subagents,
                     _ => return None,
                 }
             }
@@ -359,7 +367,7 @@ impl Run {
     fn new(seed: u64, args: WriteSetArgs) -> Self {
         let mut rng = Rng::derive(seed, SCENARIO);
         let shape = match args.subject {
-            Subject::Sql | Subject::Runtime => store::Shape::Pg,
+            Subject::Sql | Subject::Runtime | Subject::Subagents => store::Shape::Pg,
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }
@@ -429,6 +437,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::Core => real_core::drive(&mut run, &turns),
             Subject::Sql => real_sql::drive(&mut run, &turns),
             Subject::Runtime => real_runtime::drive(&mut run, &turns),
+            Subject::Subagents => real_subagents::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -484,6 +493,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Runtime {
         command.push_str(" --subject runtime");
+    }
+    if args.subject == Subject::Subagents {
+        command.push_str(" --subject subagents");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));

@@ -73,9 +73,9 @@ macro_rules! recovers {
 fn answered(result: ToolResult) -> ToolOutput {
     result.unwrap_or_else(|error| ToolOutput::error(error.to_string()))
 }
-const SPAWN_AGENT_TOOL: &str = "spawn_agent";
+pub(crate) const SPAWN_AGENT_TOOL: &str = "spawn_agent";
 const SUBMIT_RESULT_TOOL: &str = "submit_result";
-const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
+pub(crate) const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
 const LIST_AGENTS_TOOL: &str = "list_agents";
 const LIST_MODELS_TOOL: &str = "list_models";
 const WAIT_AGENT_TOOL: &str = "wait_agent";
