@@ -252,7 +252,9 @@ impl SharedStore {
         let readers = store.handles();
         let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
-        if store.concurrent_handle().is_some() {
+        if facts_only {
+            spawn_driver(drive_grouped(crate::MemoryStore::new()?, receiver))?;
+        } else if store.concurrent_handle().is_some() {
             spawn_driver(drive_concurrently(store, receiver))?;
         } else {
             spawn_driver(drive_grouped(store, receiver))?;
