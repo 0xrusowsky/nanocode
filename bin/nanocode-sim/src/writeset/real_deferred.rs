@@ -1205,7 +1205,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
-    let receipts = external && run.rng.below(2) == 0;
+    let receipts = external && run.rng.below(LEANS) != 0;
     let plan = Plan {
         turns,
         rounds,
@@ -1227,6 +1227,27 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     } else {
         (run.rng.below(total), run.rng.below(2) == 0)
     };
+    let mut crashes = vec![(at, after)];
+    crashes.extend(
+        (!carried.is_empty())
+            .then(|| (carried[run.rng.below(carried.len() as u64) as usize], false))
+            .filter(|crash| *crash != (at, after)),
+    );
+    for (at, after) in crashes {
+        reopen(run, &plan, (seed, &clock), (total, &live), (at, after))?;
+    }
+    Ok(())
+}
+
+fn reopen(
+    run: &mut Run,
+    plan: &Plan,
+    (seed, clock): (u64, &Arc<Clock>),
+    (total, live): (u64, &Bodies),
+    (at, after): (u64, bool),
+) -> Result<(), String> {
+    let turns = plan.turns;
+    let external = plan.external;
     run.cover(if after {
         "deferred_crash_after_gate"
     } else {
@@ -1243,11 +1264,11 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         },
         &shared,
     );
-    let first = crate::host::entered(seed, &clock, || {
+    let first = crate::host::entered(seed, clock, || {
         epoch(
             seed,
-            &clock,
-            session(crashing, Arc::clone(&shared), &plan, None),
+            clock,
+            session(crashing, Arc::clone(&shared), plan, None),
         )
     });
     if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
@@ -1267,10 +1288,10 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     });
     let expected = finished(
         "the refold",
-        crate::host::entered(seed, &clock, || {
+        crate::host::entered(seed, clock, || {
             epoch(
                 seed,
-                &clock,
+                clock,
                 refolded(
                     &memory,
                     plan.gated,
@@ -1281,11 +1302,11 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     )?;
     let reads = memory.reads();
     let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never, &shared);
-    let ran = crate::host::entered(seed, &clock, || {
+    let ran = crate::host::entered(seed, clock, || {
         epoch(
             seed,
-            &clock,
-            session(reopened, Arc::clone(&shared), &plan, None),
+            clock,
+            session(reopened, Arc::clone(&shared), plan, None),
         )
     });
     judge_writes(run, "the crashed and reopened runs", &shared);
@@ -1317,8 +1338,8 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     }
     let gates = finished(
         "reading the reopened gate log",
-        crate::host::entered(seed, &clock, || {
-            epoch(seed, &clock, collected(&memory.copied()))
+        crate::host::entered(seed, clock, || {
+            epoch(seed, clock, collected(&memory.copied()))
         }),
     )?;
     judge_notice(run, "the reopened run", &gates, last);
@@ -1337,7 +1358,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     if undispatched {
         run.cover("deferred_not_dispatched");
     }
-    let unknown = judge_effects(run, &plan, &runs, last) || undispatched;
+    let unknown = judge_effects(run, plan, &runs, last) || undispatched;
     if shared.recovered.load(Ordering::Acquire) > 0 {
         run.cover("deferred_receipt_recovered");
     }
@@ -1345,7 +1366,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         run,
         expected.as_deref(),
         resumed,
-        &live,
+        live,
         unknown,
         undispatched,
     );
