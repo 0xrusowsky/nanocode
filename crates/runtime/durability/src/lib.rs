@@ -23,7 +23,7 @@ pub mod facts {
         DurableFold, EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError, Folded, Input,
         InputKind, Intent, IntentTarget, Marker, ModelOut, Opening, Outcome, OwnedFact, Replay,
         Seen, Snapshot, Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value, Values,
-        commit_fact, fold_facts, referenced,
+        commit_fact, commit_fact_with, fold_facts, referenced,
     };
 }
 

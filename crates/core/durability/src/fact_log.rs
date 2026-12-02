@@ -212,29 +212,50 @@ where
     F: DurableFold + Send + 'static,
     F::Decision: Send + 'static,
 {
+    let (folded, seq) = commit_fact_with(log, folded, move |_| Ok(Some(fact))).await?;
+    Ok((
+        folded,
+        seq.expect("a fact decided before the append commits"),
+    ))
+}
+
+pub async fn commit_fact_with<F, D>(
+    log: &dyn FactLog,
+    folded: Folded<F>,
+    decide: D,
+) -> Result<(Folded<F>, Option<u64>), StoreError>
+where
+    F: DurableFold + Send + 'static,
+    F::Decision: Send + 'static,
+    D: FnOnce(&F) -> Result<Option<OwnedFact<F::Decision>>, FoldError> + Send + 'static,
+{
     let (slot, mut committed) = nanocode_sync::oneshot::channel();
     let after = folded.seq();
-    let seq = log
-        .append(
-            after,
-            Box::new(move |unseen, sink| {
-                let mut folded = caught_up(folded, unseen)?;
-                if let Some(values) = sink.values() {
-                    folded = folded.indexed_through(sink.next() - 1, values)?;
-                }
-                let mut forward = Forward(sink);
-                let (mut folded, seq) = folded.commit(&mut forward, fact)?;
-                if forward.cache_due() {
-                    folded = folded.cache(&mut forward)?;
-                }
-                drop(slot.send(folded));
-                Ok(seq)
-            }),
-        )
-        .await?;
-    let folded = committed
+    log.append(
+        after,
+        Box::new(move |unseen, sink| {
+            let mut folded = caught_up(folded, unseen)?;
+            if let Some(values) = sink.values() {
+                folded = folded.indexed_through(sink.next() - 1, values)?;
+            }
+            let Some(fact) = decide(folded.state())? else {
+                let seq = folded.seq();
+                drop(slot.send((folded, None)));
+                return Ok(seq);
+            };
+            let mut forward = Forward(sink);
+            let (mut folded, seq) = folded.commit(&mut forward, fact)?;
+            if forward.cache_due() {
+                folded = folded.cache(&mut forward)?;
+            }
+            drop(slot.send((folded, Some(seq))));
+            Ok(seq)
+        }),
+    )
+    .await?;
+    let committed = committed
         .try_recv()
         .ok()
         .expect("an append that returned a seq committed its fold");
-    Ok((folded, seq))
+    Ok(committed)
 }

@@ -86,10 +86,6 @@ impl Backend {
         }
     }
 
-    const fn keeps_one_prompt(self) -> bool {
-        matches!(self, Self::Claude)
-    }
-
     const fn reruns_undispatched(self) -> bool {
         matches!(self, Self::Claude)
     }
@@ -121,14 +117,16 @@ pub enum Mutation {
     RoundNoticeDropped,
     AnchorUnrestored,
     CodexJournalOnStore,
+    CodexPromptTwice,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 6] = [
     Mutation::NoticeReopened,
     Mutation::JournalOnStore,
     Mutation::RoundNoticeDropped,
     Mutation::AnchorUnrestored,
     Mutation::CodexJournalOnStore,
+    Mutation::CodexPromptTwice,
 ];
 
 impl Mutation {
@@ -139,12 +137,13 @@ impl Mutation {
             Self::RoundNoticeDropped => "deferred_round_notice_dropped",
             Self::AnchorUnrestored => "deferred_anchor_unrestored",
             Self::CodexJournalOnStore => "deferred_codex_journal_on_store",
+            Self::CodexPromptTwice => "deferred_codex_prompt_twice",
         }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
-            Self::NoticeReopened => Invariant::D2,
+            Self::NoticeReopened | Self::CodexPromptTwice => Invariant::D2,
             Self::JournalOnStore | Self::CodexJournalOnStore => Invariant::D6,
             Self::RoundNoticeDropped | Self::AnchorUnrestored => Invariant::D5,
         }
@@ -156,7 +155,9 @@ impl Mutation {
             Self::JournalOnStore => nanocode::claude::sim::Mutation::DeferredJournalOnStore,
             Self::RoundNoticeDropped => nanocode::claude::sim::Mutation::SettledRoundUnreplayed,
             Self::AnchorUnrestored => nanocode::claude::sim::Mutation::TokensAnchorUnrestored,
-            Self::CodexJournalOnStore => nanocode::claude::sim::Mutation::None,
+            Self::CodexJournalOnStore | Self::CodexPromptTwice => {
+                nanocode::claude::sim::Mutation::None
+            }
         }
     }
 
@@ -165,6 +166,7 @@ impl Mutation {
             Self::CodexJournalOnStore => {
                 nanocode_backend_codex::sim::Mutation::DeferredJournalOnStore
             }
+            Self::CodexPromptTwice => nanocode_backend_codex::sim::Mutation::HistoryDiffedStale,
             Self::NoticeReopened
             | Self::JournalOnStore
             | Self::RoundNoticeDropped
@@ -1052,7 +1054,7 @@ fn notices(gates: &[nanocode_gatelog::Decoded]) -> Result<Vec<u64>, String> {
     Ok(turns)
 }
 
-fn judge_notice(run: &mut Run, backend: Backend, what: &str, gates: &[Vec<u8>], last: &str) {
+fn judge_notice(run: &mut Run, what: &str, gates: &[Vec<u8>], last: &str) {
     run.checked(Invariant::D2);
     let held = decoded(gates).and_then(|gates| {
         let first = gates.iter().map(|gate| gate.header.turn).min();
@@ -1061,7 +1063,7 @@ fn judge_notice(run: &mut Run, backend: Backend, what: &str, gates: &[Vec<u8>], 
     match held {
         Ok((turns, first))
             if turns.first() == first.as_ref()
-                && (turns.len() == 1 || !backend.keeps_one_prompt()) => {}
+                && turns.len() == 1 => {}
         Ok((turns, first)) => run.fail(
             Invariant::D2,
             format!(
@@ -1150,6 +1152,12 @@ fn reference(
     });
     judge_writes(run, "the crash-free run", &shared);
     finished("the crash-free run", ran)?;
+    let (bytes, turns) = match plan.backend {
+        Backend::Claude => ("deferred_claude_gate_bytes", "deferred_claude_turns"),
+        Backend::Codex => ("deferred_codex_gate_bytes", "deferred_codex_turns"),
+    };
+    run.count(bytes, live.inner.meter().gate_bytes);
+    run.count(turns, plan.turns);
     for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
@@ -1169,7 +1177,7 @@ fn reference(
     d6(run, &gates);
     let bodies = shared.bodies.read(Clone::clone);
     let last = &bodies.last().ok_or("no model request")?.2;
-    judge_notice(run, plan.backend, "the crash-free run", &gates, last);
+    judge_notice(run, "the crash-free run", &gates, last);
     run.checked(Invariant::D2);
     if bodies
         .first()
@@ -1328,19 +1336,16 @@ fn minted(id: &str) -> bool {
 }
 
 fn unminted(body: &str) -> String {
-    let mut ids: Vec<&str> = Vec::new();
+    let mut index = 0;
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     while let Some(at) = rest.find(MINTED) {
         let start = at + MINTED.len();
         out.push_str(&rest[..start]);
         match rest.get(start..start + UUID).filter(|id| minted(id)) {
-            Some(id) => {
-                let index = ids.iter().position(|seen| *seen == id).unwrap_or_else(|| {
-                    ids.push(id);
-                    ids.len() - 1
-                });
+            Some(_) => {
                 out.push_str(&format!("{index:0>width$}", width = UUID));
+                index += 1;
                 rest = &rest[start + UUID..];
             }
             None => rest = &rest[start..],
@@ -1377,7 +1382,7 @@ fn judge_render(
             );
         }
     }
-    if unknown || !backend.keeps_one_prompt() {
+    if unknown {
         return;
     }
     let live: BTreeMap<(u64, u64), &String> = live
@@ -1574,7 +1579,7 @@ fn reopen(
     let resumed = &bodies[sent..];
     judge_replies(run, backend, &published, &existing, resumed);
     let last = &bodies.last().ok_or("no model request")?.2;
-    for turn in (0..=turns).filter(|_| backend.keeps_one_prompt()) {
+    for turn in 0..=turns {
         run.checked(Invariant::D2);
         let held = last.matches(&prompt(turn)).count();
         if held != 1 {
@@ -1590,7 +1595,7 @@ fn reopen(
             epoch(seed, clock, collected(&memory.copied()))
         }),
     )?;
-    judge_notice(run, backend, "the reopened run", &gates, last);
+    judge_notice(run, "the reopened run", &gates, last);
     run.checked(Invariant::D2);
     let recommitted = shared.committed.load(Ordering::Acquire) - committed;
     if landed > 0 && recommitted > 0 {

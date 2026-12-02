@@ -1,7 +1,8 @@
 use super::*;
-use crate::durability::{CodexDecision, CodexFacts, Settings};
+use crate::durability::{CodexDecision, CodexFacts, CodexFold, Settings};
 use nanocode_durability::facts::{
-    Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact,
+    Decision, EffectResult, Fact, FoldError, Input, InputKind, Intent, IntentTarget, ModelOut,
+    OwnedFact,
 };
 use nanocode_tool_host::contract::ToolOutputWire;
 
@@ -16,11 +17,15 @@ fn decided(
     turn: &str,
     decision: CodexDecision,
 ) -> Result<OwnedFact<CodexDecision>> {
+    decided_by(facts.keeps_only_facts(), turn, decision)
+}
+
+fn decided_by(only: bool, turn: &str, decision: CodexDecision) -> Result<OwnedFact<CodexDecision>> {
     Ok(match decision {
         CodexDecision::Template { .. } | CodexDecision::Render(_) => {
             Fact::Decision(Decision::Backend(decision))
         }
-        decision if facts.keeps_only_facts() => Fact::Input(Input {
+        decision if only => Fact::Input(Input {
             turn: turn.to_owned(),
             kind: InputKind::Harness,
             value: raw(&decision)?,
@@ -53,13 +58,35 @@ fn index(at: usize) -> Result<u32> {
     })
 }
 
+fn synced_history(fold: &CodexFold, sent: &[&ResponseItem]) -> Result<Option<CodexDecision>> {
+    let history = fold.history();
+    let from = history
+        .iter()
+        .zip(sent)
+        .take_while(|(left, right)| same(left, right))
+        .count();
+    let kept = history[from..]
+        .iter()
+        .rev()
+        .zip(sent[from..].iter().rev())
+        .take_while(|(left, right)| same(left, right))
+        .count();
+    let to = history.len();
+    let owned = |items: &[&ResponseItem]| items.iter().map(|item| (*item).clone()).collect();
+    if from == to && fold.ready() {
+        return Ok((sent.len() > from).then(|| CodexDecision::Items(owned(&sent[from..]))));
+    }
+    Ok(Some(CodexDecision::Splice {
+        from: index(from)?,
+        to: index(to - kept)?,
+        items: owned(&sent[from..sent.len() - kept]),
+    }))
+}
+
 struct Synced {
+    history: Result<Option<CodexDecision>>,
     template: bool,
     prefix: bool,
-    from: usize,
-    to: usize,
-    kept: usize,
-    ready: bool,
     render: (bool, bool),
     context: bool,
     settings: bool,
@@ -99,25 +126,10 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
     let (synced, template, prefix, sent, render, context, reasoning, continued) = facts
         .read(move |fold| {
             let items = sent.iter().collect::<Vec<_>>();
-            let history = fold.history();
-            let from = history
-                .iter()
-                .zip(&items)
-                .take_while(|(left, right)| same(left, right))
-                .count();
-            let kept = history[from..]
-                .iter()
-                .rev()
-                .zip(items[from..].iter().rev())
-                .take_while(|(left, right)| same(left, right))
-                .count();
             let synced = Synced {
+                history: synced_history(fold, &items),
                 template: fold.template() != Some((&template, tool_output_tokens)),
                 prefix: !same_all(fold.prefix(), &prefix),
-                from,
-                to: history.len(),
-                kept,
-                ready: fold.ready(),
                 render: render
                     .as_ref()
                     .map_or((false, false), |(_, encoded, turn)| {
@@ -144,7 +156,6 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             (synced, template, prefix, sent, render, context, reasoning, continued)
         })
         .await?;
-    let sent = sent.iter().collect::<Vec<_>>();
     if synced.template {
         let decision = CodexDecision::Template {
             request: raw(&template)?,
@@ -214,28 +225,28 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             .commit(decided(facts, &turn, CodexDecision::Continued(continued))?)
             .await?;
     }
-    if synced.from == synced.to && synced.ready {
-        if sent.len() > synced.from {
-            let items = sent[synced.from..]
-                .iter()
-                .map(|item| (*item).clone())
-                .collect();
-            facts
-                .commit(decided(facts, &turn, CodexDecision::Items(items))?)
-                .await?;
-        }
+    let Some(stale) = synced.history? else {
         return Ok(());
-    }
-    let decision = CodexDecision::Splice {
-        from: index(synced.from)?,
-        to: index(synced.to - synced.kept)?,
-        items: sent[synced.from..sent.len() - synced.kept]
-            .iter()
-            .map(|item| (*item).clone())
-            .collect(),
     };
+    if crate::sim::mutated(crate::sim::Mutation::HistoryDiffedStale) {
+        return facts
+            .commit(decided(facts, &turn, stale)?)
+            .await
+            .map(drop);
+    }
+    drop(stale);
+    let only = facts.keeps_only_facts();
     facts
-        .commit(decided(facts, &turn, decision)?)
+        .commit_with(move |fold| {
+            let sent = sent.iter().collect::<Vec<_>>();
+            synced_history(fold, &sent)
+                .and_then(|decision| {
+                    decision
+                        .map(|decision| decided_by(only, &turn, decision))
+                        .transpose()
+                })
+                .map_err(|error| FoldError::Encode(error.to_string()))
+        })
         .await
         .map(drop)
 }

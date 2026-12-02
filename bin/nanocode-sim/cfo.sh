@@ -716,6 +716,7 @@ default_table='
 1 canary_write_set_deferred_round_notice_dropped canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_round_notice_dropped
 1 canary_write_set_deferred_anchor_unrestored canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_anchor_unrestored
 1 canary_write_set_deferred_codex_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_codex_journal_on_store
+1 canary_write_set_deferred_codex_prompt_twice canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_codex_prompt_twice
 1 write_set_runtime_workspace pass --scenario write_set --subject runtime_workspace
 1 canary_write_set_workspace_view_inline canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_inline
 1 canary_write_set_workspace_view_current canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_current
@@ -731,6 +732,7 @@ default_table='
 # write_set codex children
 1 write_set_codex_children pass --scenario write_set --subject codex_children
 1 canary_write_set_codex_children_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_in_memory
+1 canary_write_set_codex_children_prompt_twice canary:16 --scenario write_set --subject codex_children --mutation codex_children_prompt_twice
 # write_set records and disk
 1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
 1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail

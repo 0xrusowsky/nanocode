@@ -19,7 +19,9 @@ pub use fact::{
     Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Seen, Snapshot, Start, StoredFact,
     TurnStatus, VALUE_INLINE_BYTES, Value, Values, referenced,
 };
-pub use fact_log::{Append, FactLog, FactLogs, Opening, Replay, commit_fact, fold_facts};
+pub use fact_log::{
+    Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
+};
 pub use kv::{KeyValue, KeyValueStore, Versioned};
 pub use payload::EncodedPayload;
 pub use text::Text;

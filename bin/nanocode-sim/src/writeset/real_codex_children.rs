@@ -40,26 +40,30 @@ pub const COVERAGE: &[&str] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     ChildInMemory,
+    PromptTwice,
 }
 
-pub const ALL: [Mutation; 1] = [Mutation::ChildInMemory];
+pub const ALL: [Mutation; 2] = [Mutation::ChildInMemory, Mutation::PromptTwice];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::ChildInMemory => "codex_children_in_memory",
+            Self::PromptTwice => "codex_children_prompt_twice",
         }
     }
 
     pub const fn target(self) -> Invariant {
         match self {
             Self::ChildInMemory => Invariant::D5,
+            Self::PromptTwice => Invariant::D2,
         }
     }
 
     const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
         match self {
             Self::ChildInMemory => nanocode_backend_codex::sim::Mutation::FactsChildInMemory,
+            Self::PromptTwice => nanocode_backend_codex::sim::Mutation::HistoryDiffedStale,
         }
     }
 }
@@ -248,6 +252,7 @@ async fn child(
     shared: Arc<Shared>,
     hold: Option<usize>,
     turns: std::ops::Range<u64>,
+    prompted: Option<u64>,
 ) -> Result<(), String> {
     let gates = Arc::new(GateFacts::new(config(memory)));
     let state = DurableSession::open(GateStateStore::new(Arc::clone(&gates)), ROOT)
@@ -282,6 +287,15 @@ async fn child(
     for turn in turns {
         let id = request_id(turn);
         let request = PromptRequest::new(prompt(turn)).request_id(id.clone());
+        if prompted != Some(turn) {
+            let value = serde_json::value::to_raw_value(&request.prompt)
+                .map_err(|error| format!("child turn {turn} prompt: {error}"))?;
+            let prompted = facts::prompted(&id, value)
+                .map_err(|error| format!("child turn {turn} prompt: {error}"))?;
+            after = facts::append(&*log, after, facts::stored(prompted))
+                .await
+                .map_err(|error| format!("child turn {turn} prompt: {error}"))?;
+        }
         let answer = child
             .prompt(request)
             .await
@@ -419,6 +433,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
                 Arc::clone(&reference),
                 None,
                 0..turns,
+                None,
             ),
         ),
     )?;
@@ -441,7 +456,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             seed,
             &clock,
             SCOPE,
-            child(Arc::clone(&memory), Arc::clone(&live), Some(held), 0..turns),
+            child(Arc::clone(&memory), Arc::clone(&live), Some(held), 0..turns, None),
         );
         if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
             return Err(format!(
@@ -458,7 +473,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
                 seed,
                 &clock,
                 SCOPE,
-                child(Arc::clone(&memory), Arc::clone(&live), None, 0..crashed),
+                child(Arc::clone(&memory), Arc::clone(&live), None, 0..crashed, None),
             ),
         )?;
         let sent = live.bodies.read(Vec::len);
@@ -477,7 +492,13 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             seed,
             &clock,
             REOPENED,
-            child(Arc::clone(&memory), Arc::clone(&live), None, crashed..turns),
+            child(
+                Arc::clone(&memory),
+                Arc::clone(&live),
+                None,
+                crashed..turns,
+                in_call.then_some(crashed),
+            ),
         ),
     )?;
     let bodies = live.bodies.read(Clone::clone);
@@ -531,6 +552,25 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         );
     } else {
         run.cover("codex_children_reopened_with_history");
+    }
+    for (what, sent) in [("never-crashed", &expected), ("reopened", &bodies)] {
+        let Some(last) = sent.last() else {
+            continue;
+        };
+        for turn in 0..turns {
+            run.checked(Invariant::D2);
+            let held = last
+                .matches(&format!(r#""text":"{}""#, prompt(turn)))
+                .count();
+            if held != 1 {
+                run.fail(
+                    Invariant::D2,
+                    format!(
+                        "codex_children_prompt_once: the {what} child's last request holds turn {turn}'s prompt {held} times"
+                    ),
+                );
+            }
+        }
     }
     run.checked(Invariant::D1);
     let unclosed =

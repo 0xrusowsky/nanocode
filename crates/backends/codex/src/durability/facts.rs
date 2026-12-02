@@ -1,7 +1,9 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{FactLog, Folded, OwnedFact, commit_fact, fold_facts};
+use nanocode_durability::facts::{
+    FactLog, FoldError, Folded, OwnedFact, commit_fact, commit_fact_with, fold_facts,
+};
 use nanocode_sync::{Slot, future, mpsc, oneshot};
 
 use super::{CodexDecision, fold::CodexFold};
@@ -85,6 +87,22 @@ impl Owner {
     async fn commit(&mut self, fact: OwnedFact<CodexDecision>) -> Result<u64> {
         let folded = self.taken().await?;
         let (folded, seq) = commit_fact(&*self.log, folded, fact)
+            .await
+            .map_err(store_error)?;
+        self.folded = Some(folded);
+        Ok(seq)
+    }
+
+    async fn commit_with(
+        &mut self,
+        decide: impl FnOnce(
+            &CodexFold,
+        ) -> std::result::Result<Option<OwnedFact<CodexDecision>>, FoldError>
+        + Send
+        + 'static,
+    ) -> Result<Option<u64>> {
+        let folded = self.taken().await?;
+        let (folded, seq) = commit_fact_with(&*self.log, folded, decide)
             .await
             .map_err(store_error)?;
         self.folded = Some(folded);
@@ -194,6 +212,18 @@ impl CodexFacts {
     #[doc(hidden)]
     pub async fn commit(&self, fact: OwnedFact<CodexDecision>) -> Result<u64> {
         self.run(move |owner| Box::pin(owner.commit(fact))).await?
+    }
+
+    pub(crate) async fn commit_with(
+        &self,
+        decide: impl FnOnce(
+            &CodexFold,
+        ) -> std::result::Result<Option<OwnedFact<CodexDecision>>, FoldError>
+        + Send
+        + 'static,
+    ) -> Result<Option<u64>> {
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await?
     }
 
     pub(crate) async fn refresh(&self) -> Result<()> {
