@@ -1356,10 +1356,30 @@ impl Chains {
         }
     }
 
+    fn turned(&mut self, finished: bool, extended: Option<u64>) {
+        if self.plains.budget.is_bounded() {
+            self.release();
+            return;
+        }
+        self.held.clear();
+        self.touched.clear();
+        self.plains.clear();
+        if let Some(row) = extended {
+            self.reads.forget(row);
+        }
+        if finished {
+            self.reads.turned();
+        }
+    }
+
     fn release(&mut self) {
         self.held.clear();
         self.touched.clear();
-        self.drop_reads();
+        if self.plains.budget.is_bounded() {
+            self.drop_reads();
+        } else {
+            self.reads.keep_used();
+        }
         self.plains.clear();
     }
 
@@ -1630,9 +1650,70 @@ struct Reads {
     held: Option<Reservation>,
     links: BTreeMap<u64, Vec<Range<u64>>>,
     rows: BTreeMap<u64, String>,
+    used: BTreeSet<u64>,
+    used_before: BTreeSet<u64>,
 }
 
 impl Reads {
+    fn used(&mut self, rows: &[(u64, String)]) {
+        self.used.extend(rows.iter().map(|(seq, _)| *seq));
+    }
+
+    fn forget(&mut self, seq: u64) {
+        let Some(body) = self.rows.remove(&seq) else {
+            return;
+        };
+        self.bytes -= body.capacity() + size_of::<(u64, String)>();
+        self.used.remove(&seq);
+        self.used_before.remove(&seq);
+        self.uncover(seq);
+    }
+
+    fn uncover(&mut self, seq: u64) {
+        let Some((&start, &end)) = self.covered.range(..=seq).next_back() else {
+            return;
+        };
+        if end <= seq {
+            return;
+        }
+        self.covered.remove(&start);
+        if start < seq {
+            self.covered.insert(start, seq);
+        }
+        if seq + 1 < end {
+            self.covered.insert(seq + 1, end);
+        }
+    }
+
+    fn turned(&mut self) {
+        self.keep_used();
+        self.used_before = std::mem::take(&mut self.used);
+    }
+
+    fn keep_used(&mut self) {
+        let used = std::mem::take(&mut self.used);
+        let before = std::mem::take(&mut self.used_before);
+        if crate::sim::mutated(crate::sim::Mutation::TurnReadsDropped) {
+            *self = Self::default();
+            return;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        *self = Self::default();
+        for (seq, body) in rows {
+            if used.contains(&seq) || before.contains(&seq) {
+                self.bytes += body.capacity() + size_of::<(u64, String)>();
+                self.rows.insert(seq, body);
+                self.cover(&(seq..seq + 1));
+            }
+        }
+        assert!(
+            self.rows.len() <= used.len() + before.len(),
+            "a turn keeps only the rows it or the turn before read"
+        );
+        self.used = used;
+        self.used_before = before;
+    }
+
     fn held_bytes(&self) -> usize {
         let links = self.links.values().map(Vec::len).sum::<usize>();
         self.bytes + links * std::mem::size_of::<Range<u64>>()
@@ -1795,6 +1876,7 @@ impl Reads {
         to: u64,
     ) -> Result<Vec<(u64, String)>, StoreError> {
         if let Some(rows) = self.chain(row, from) {
+            self.used(&rows);
             return Ok(rows);
         }
         let Some(links) = self.links.get(&row) else {
@@ -1807,7 +1889,10 @@ impl Reads {
             .collect::<Vec<_>>();
         self.fetch(host, scope, wanted).await?;
         match self.chain(row, from) {
-            Some(rows) => Ok(rows),
+            Some(rows) => {
+                self.used(&rows);
+                Ok(rows)
+            }
             None => self.scan(host, scope, from, to).await,
         }
     }
@@ -1826,11 +1911,13 @@ impl Reads {
             }
             self.fetch(host, scope, gaps).await?;
         }
-        Ok(self
+        let rows = self
             .rows
             .range(from..to)
             .map(|(seq, body)| (*seq, body.clone()))
-            .collect())
+            .collect::<Vec<_>>();
+        self.used(&rows);
+        Ok(rows)
     }
 }
 
@@ -7357,7 +7444,10 @@ impl Writing {
         };
         let (extension, merged) = extension.unzip();
         if snapshot.is_some() || extension.is_some() || matches!(point, Point::Finish) {
-            writer.chains.release();
+            writer.chains.turned(
+                matches!(point, Point::Finish),
+                extension.as_ref().map(|extension| extension.row),
+            );
         }
         let (sectioned, superseded) = match &mut snapshot {
             Some(part) => {

@@ -105,6 +105,7 @@ pub enum Mutation {
     SplitReadsBoundWhole,
     LoadReadsDropped,
     BatchReadsDropped,
+    TurnReadsDropped,
     BlobsRescanned,
     CacheRescanned,
     FactRowsIgnored,
