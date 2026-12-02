@@ -1,5 +1,7 @@
-use nanocode_gatelog::{ClientId, Committed, Entry, Hash};
+use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, Turn};
+use serde_json::value::RawValue;
 
+use crate::extract::Extract;
 use crate::writer::{GateSession, GatesError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,5 +48,63 @@ impl GateSession {
         let seen = self.seen_window()?;
         self.writing()?.compact(template, summary, retained, seen)?;
         self.flush().await
+    }
+
+    async fn retained(&self, template: Hash) -> Result<Vec<Entry>, GatesError> {
+        let writer = self.writer()?;
+        let turn = writer.ordinal();
+        let open: Vec<Entry> = writer
+            .live()
+            .entries()
+            .iter()
+            .filter(|live| live.turn == turn)
+            .filter(|live| match &live.entry {
+                Entry::Summary(_) | Entry::Seen(_) | Entry::Close(_) => false,
+                Entry::Template(digest) => *digest != template,
+                _ => true,
+            })
+            .map(|live| live.entry.clone())
+            .collect();
+        let mut retained = Vec::with_capacity(open.len());
+        for mut entry in open {
+            if let Entry::Input { content, .. } | Entry::Result { content, .. } = &mut entry
+                && !matches!(content, Content::Workspace { .. })
+            {
+                *content = Content::Inline(self.bytes(content).await?);
+            }
+            retained.push(entry);
+        }
+        Ok(retained)
+    }
+
+    pub(crate) async fn compacted(
+        &mut self,
+        decision: &RawValue,
+        response: &RawValue,
+        extract: &dyn Extract,
+    ) -> Result<Committed, GatesError> {
+        let summary = extract
+            .compaction(decision, response)
+            .map_err(GatesError::Facts)?;
+        let template = self
+            .facts
+            .template
+            .or_else(|| {
+                self.writer()
+                    .ok()
+                    .and_then(|writer| writer.live().template())
+            })
+            .ok_or_else(|| GatesError::Facts("a compaction names no template".to_owned()))?;
+        let writer = self.writer()?;
+        let unplaced = writer
+            .pending()
+            .iter()
+            .any(|entry| entry.content().is_some());
+        if unplaced && *writer.turn() == Turn::Pending {
+            self.writing()?.at_risk()?;
+            self.flush().await?;
+        }
+        let retained = self.retained(template).await?;
+        self.compact(template, &summary, retained).await
     }
 }

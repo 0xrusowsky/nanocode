@@ -14,6 +14,18 @@ pub struct Intended {
     pub block: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decided {
+    Template,
+    Compaction,
+    Turn,
+}
+
+pub struct Summarized {
+    pub decision: Box<RawValue>,
+    pub response: Box<RawValue>,
+}
+
 pub trait Extract: Send + Sync {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String>;
 
@@ -38,7 +50,15 @@ pub trait Extract: Send + Sync {
         serde_json::value::to_raw_value(text).map_err(|error| error.to_string())
     }
 
-    fn summary(&self, _bytes: &[u8]) -> Result<Vec<Box<RawValue>>, String> {
+    fn decided(&self, _decision: &RawValue) -> Decided {
+        Decided::Template
+    }
+
+    fn compaction(&self, _decision: &RawValue, _response: &RawValue) -> Result<Vec<u8>, String> {
+        Err("this backend writes no compaction summary to a gate log".to_owned())
+    }
+
+    fn summary(&self, _bytes: &[u8]) -> Result<Summarized, String> {
         Err("this backend rebuilds no compaction summary from a gate log".to_owned())
     }
 }
@@ -48,6 +68,10 @@ const USAGE: &str = "usage";
 const OUTPUT_TOKENS: &str = "output_tokens";
 const KIND: &str = "type";
 const TEXT_FIELDS: usize = 2;
+const COMPACTING: &str = "compacting";
+const TURN_DECISIONS: [&str; 6] = [
+    "message", "admitted", "rendered", "splice", "carried", "indexed",
+];
 
 pub struct Messages {
     tools: Vec<String>,
@@ -181,5 +205,34 @@ impl Extract for Messages {
         let tool = self.tools.get(usize::try_from(*tool).ok()?)?.clone();
         let block = u32::try_from(block.checked_sub(1)?).ok()?;
         Some(Intended { tool, block })
+    }
+
+    fn decided(&self, decision: &RawValue) -> Decided {
+        let tag = match serde_json::from_str::<Value>(decision.get()) {
+            Ok(Value::String(tag)) => tag,
+            Ok(Value::Object(tagged)) if tagged.len() == 1 => tagged
+                .into_iter()
+                .next()
+                .map(|(tag, _)| tag)
+                .unwrap_or_default(),
+            _ => return Decided::Template,
+        };
+        if tag == COMPACTING {
+            Decided::Compaction
+        } else if TURN_DECISIONS.contains(&tag.as_str()) {
+            Decided::Turn
+        } else {
+            Decided::Template
+        }
+    }
+
+    fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&(decision, response)).map_err(|error| error.to_string())
+    }
+
+    fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
+        let (decision, response): (Box<RawValue>, Box<RawValue>) =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        Ok(Summarized { decision, response })
     }
 }

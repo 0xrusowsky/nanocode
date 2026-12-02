@@ -7,12 +7,14 @@ use nanocode_durability_core::{
     Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId, OwnerToken, Replay, StateStore,
     StoreError, StoreFuture, StoreRecord, StoredFact, StoredState, TurnStatus, Value,
 };
-use nanocode_gatelog::{Block, Call, Effect, GateStore, Key, Outcome, Session, ValueKind, hash};
+use nanocode_gatelog::{
+    Block, Call, Effect, GateStore, Hash, Key, Outcome, Session, ValueKind, hash,
+};
 use nanocode_sync::{AtomMap, OnceCell};
 use serde_json::value::RawValue;
 
 use crate::effects::Tools;
-use crate::extract::Extract;
+use crate::extract::{Decided, Extract};
 use crate::input::framed;
 use crate::task::GateTask;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
@@ -36,13 +38,18 @@ pub(crate) struct FactState {
     pub(crate) unkeyed: u64,
     pub(crate) uses: HashMap<String, (u64, u64)>,
     pub(crate) resulted: HashSet<(u64, u64)>,
+    pub(crate) template: Option<Hash>,
+    pub(crate) compacting: Option<Box<RawValue>>,
+    pub(crate) compacted: Option<u64>,
 }
 
 impl FactState {
     pub(crate) fn closed(&mut self) {
         let blobs = std::mem::take(&mut self.blobs);
+        let template = self.template.take();
         *self = Self {
             blobs,
+            template,
             ..Self::default()
         };
     }
@@ -65,6 +72,7 @@ impl FactState {
 }
 
 pub(crate) struct Appended {
+    first: u64,
     facts: Vec<StoredFact>,
     blobs: Vec<(Digest, Box<RawValue>)>,
 }
@@ -74,6 +82,7 @@ enum Retained {
     #[default]
     Unread,
     Held,
+    Compacted,
 }
 
 #[derive(Default)]
@@ -89,6 +98,18 @@ pub(crate) struct FactSeq {
 }
 
 impl FactSeq {
+    pub(crate) fn compacted(&mut self, through: u64) {
+        self.prefix.clear();
+        self.tail.retain(|(seq, _)| *seq > through);
+        let mut named = HashSet::new();
+        for (_, fact) in &self.tail {
+            self.named(fact, &mut named);
+        }
+        self.blobs.retain(|digest, _| named.contains(digest));
+        self.floor = through;
+        self.retained = Retained::Compacted;
+    }
+
     fn named(&self, fact: &StoredFact, named: &mut HashSet<Digest>) {
         if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
             named.insert(*digest);
@@ -165,7 +186,7 @@ impl GateSession {
                 .iter()
                 .map(|(digest, json)| (*digest, &**json))
                 .collect();
-            for fact in &appended.facts {
+            for (seq, fact) in (appended.first..).zip(&appended.facts) {
                 if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
                     self.facts.blobs.push(*digest);
                     continue;
@@ -174,7 +195,7 @@ impl GateSession {
                     continue;
                 }
                 let owned = self.owned(fact, &blobs)?;
-                self.fact(owned, extract, keys).await?;
+                self.fact(seq, owned, extract, keys).await?;
             }
         }
         Ok(())
@@ -206,6 +227,7 @@ impl GateSession {
 
     async fn fact(
         &mut self,
+        seq: u64,
         fact: OwnedFact<Box<RawValue>>,
         extract: &dyn Extract,
         keys: &AtomMap<String, Key>,
@@ -220,6 +242,11 @@ impl GateSession {
                 self.input(framed.class, framed.id, &framed.bytes)?;
             }
             Fact::ModelOut(out) => {
+                if let Some(decision) = self.facts.compacting.take() {
+                    self.compacted(&decision, &out.response, extract).await?;
+                    self.facts.compacted = Some(seq);
+                    return Ok(());
+                }
                 let extracted = extract.blocks(&out.response).map_err(GatesError::Facts)?;
                 let call = self.facts.calls;
                 self.facts.output(call, &extracted.blocks);
@@ -257,8 +284,15 @@ impl GateSession {
                 Decision::Route { model } => self.value(ValueKind::Route, model.into_bytes())?,
                 Decision::Host { .. } => {}
                 Decision::Backend(body) => {
-                    let body = body.get().as_bytes();
-                    self.template(hash(body), body).await?;
+                    let digest = hash(body.get().as_bytes());
+                    match extract.decided(&body) {
+                        Decided::Compaction => self.facts.compacting = Some(body),
+                        Decided::Template => {
+                            self.facts.template = Some(digest);
+                            self.template(digest, body.get().as_bytes()).await?;
+                        }
+                        Decided::Turn => self.decision(digest, body.get().as_bytes()).await?,
+                    }
                 }
             },
             Fact::Marker(Marker::Status {
@@ -267,6 +301,9 @@ impl GateSession {
             }) => {
                 self.reply(closing(&outcome)).await?;
                 self.published()?;
+                if let Some(through) = self.facts.compacted {
+                    self.log.compacted(through);
+                }
                 self.facts.closed();
                 keys.update(nanocode_sync::Map::clear);
             }
@@ -309,7 +346,7 @@ impl GateSession {
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(Replay, u64), GatesError> {
-        if matches!(self.log.retained, Retained::Unread) {
+        if !matches!(self.log.retained, Retained::Held) {
             self.reopened(extract, tools, keys).await?;
         }
         let facts = self
@@ -389,7 +426,11 @@ impl GateSession {
         self.log.last = next - 1;
         let at_risk = self.policy().at_risk.max.is_some();
         let gate = facts.iter().any(|fact| gates(fact, at_risk));
-        self.log.buffered.push(Appended { facts, blobs });
+        self.log.buffered.push(Appended {
+            first,
+            facts,
+            blobs,
+        });
         if gate {
             self.drain(extract, keys).await?;
         }

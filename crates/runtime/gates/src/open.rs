@@ -13,7 +13,7 @@ use nanocode_tool_host::effects::Recovered;
 use serde_json::value::RawValue;
 
 use crate::effects::Tools;
-use crate::extract::Extract;
+use crate::extract::{Decided, Extract, Summarized};
 use crate::facts::FactState;
 use crate::input::unframed;
 use crate::writer::{GateSession, GatesError};
@@ -125,13 +125,22 @@ fn closed(
     Ok(Fact::Marker(Marker::Status { turn, status }))
 }
 
+fn summarize(facts: &mut Vec<OwnedFact<Box<RawValue>>>, turn: &str, summary: Summarized) {
+    facts.push(Fact::Decision(Decision::Backend(summary.decision)));
+    facts.push(Fact::ModelOut(ModelOut {
+        turn: turn.to_owned(),
+        response: summary.response,
+        content: None,
+    }));
+}
+
 fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
     let text = std::str::from_utf8(bytes).map_err(|error| GatesError::Facts(error.to_string()))?;
     RawValue::from_string(text.to_owned()).map_err(|error| GatesError::Facts(error.to_string()))
 }
 
 impl GateSession {
-    async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
+    pub(crate) async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
         let live = self.live()?;
         match live.resolve(content) {
             Content::Inline(bytes) => Ok(bytes.clone()),
@@ -254,6 +263,7 @@ impl GateSession {
             .collect();
         let mut state = FactState::default();
         let mut started: Option<String> = None;
+        let mut summarized: Option<Summarized> = None;
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
         for (at, entry) in entries {
             match entry {
@@ -322,7 +332,11 @@ impl GateSession {
                     let body = self.store().template(&digest).await?.ok_or_else(|| {
                         GatesError::Facts("a template body is missing".to_owned())
                     })?;
-                    facts.push(Fact::Decision(Decision::Backend(json(&body)?)));
+                    let decision = json(&body)?;
+                    if extract.decided(&decision) == Decided::Template {
+                        state.template = Some(digest);
+                    }
+                    facts.push(Fact::Decision(Decision::Backend(decision)));
                 }
                 Entry::Value { what, bytes } => {
                     let decision = match what {
@@ -348,21 +362,22 @@ impl GateSession {
                 }
                 Entry::Summary(content) => {
                     let bytes = self.bytes(&content).await?;
-                    for response in extract.summary(&bytes).map_err(GatesError::Facts)? {
-                        facts.push(Fact::ModelOut(ModelOut {
-                            turn: state.turn.clone(),
-                            response,
-                            content: None,
-                        }));
-                    }
+                    summarized = Some(extract.summary(&bytes).map_err(GatesError::Facts)?);
                 }
                 Entry::Close(outcome) => {
                     let turn = started.take().unwrap_or_else(|| state.turn.clone());
                     facts.push(closed(turn, outcome, facts.len() as u64)?);
                     state.closed();
                 }
-                Entry::Seen(_) => {}
+                Entry::Seen(_) => {
+                    if let Some(summary) = summarized.take() {
+                        summarize(&mut facts, &state.turn, summary);
+                    }
+                }
             }
+        }
+        if let Some(summary) = summarized.take() {
+            summarize(&mut facts, &state.turn, summary);
         }
         self.facts = state;
         Ok(facts)

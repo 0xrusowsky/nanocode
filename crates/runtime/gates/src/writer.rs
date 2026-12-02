@@ -182,6 +182,13 @@ impl GateSession {
         Ok(self.writing()?.template(digest)?)
     }
 
+    pub async fn decision(&mut self, digest: Hash, body: &[u8]) -> Result<(), GatesError> {
+        if self.store.template(&digest).await?.is_none() {
+            self.store.put_template(&digest, body).await?;
+        }
+        Ok(self.writing()?.decided(digest)?)
+    }
+
     pub fn value(&mut self, what: ValueKind, bytes: Vec<u8>) -> Result<(), GatesError> {
         Ok(self.writing()?.value(what, bytes)?)
     }

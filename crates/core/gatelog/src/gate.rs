@@ -187,6 +187,15 @@ pub struct Writer {
     previous: Option<Entry>,
 }
 
+fn retains_turn(live: &LiveContext) -> bool {
+    live.entries().iter().any(|live| {
+        matches!(
+            live.entry,
+            Entry::Input { .. } | Entry::Output { .. } | Entry::Result { .. } | Entry::Value { .. }
+        )
+    })
+}
+
 #[must_use]
 pub fn key(session_key: u64, epoch: u64, turn: u64, seq: u64, call: u64, block: u64) -> Key {
     let mut hasher = Blake3::new();
@@ -219,6 +228,9 @@ impl Writer {
                     .collect(),
             },
             (Some(gate), None) if gate.kind != Kind::Reply && gate.kind != Kind::Compaction => {
+                Turn::Pending
+            }
+            (Some(gate), None) if gate.kind == Kind::Compaction && retains_turn(&live) => {
                 Turn::Pending
             }
             _ => Turn::Open,
@@ -350,6 +362,12 @@ impl Writer {
         Ok(())
     }
 
+    pub fn decided(&mut self, digest: Hash) -> Result<(), WriterError> {
+        self.writable()?;
+        self.pending.entries.push(Entry::Template(digest));
+        Ok(())
+    }
+
     pub fn value(&mut self, what: ValueKind, bytes: Vec<u8>) -> Result<(), WriterError> {
         self.writable()?;
         self.open()?;
@@ -414,12 +432,20 @@ impl Writer {
         seen: Vec<ClientId>,
     ) -> Result<&Encoded, WriterError> {
         self.idle()?;
-        if self.turn != Turn::Open || !self.pending.entries.is_empty() {
-            return Err(WriterError::Illegal(Illegal {
-                from: self.turn.state(),
-                to: TurnGate::Open,
-            }));
+        let then = match self.turn {
+            Turn::Open => Turn::Open,
+            Turn::Pending => Turn::Pending,
+            _ => {
+                return Err(WriterError::Illegal(Illegal {
+                    from: self.turn.state(),
+                    to: TurnGate::Open,
+                }));
+            }
+        };
+        if let Some(content) = self.pending.entries.iter().find_map(Entry::content) {
+            return Err(WriterError::Unresolved(content.clone()));
         }
+        let carried = std::mem::take(&mut self.pending.entries);
         let seq = self.next_seq();
         let mut index = ContentIndex::default();
         let mut rows = Vec::new();
@@ -459,10 +485,11 @@ impl Writer {
             }
             entries.push(entry);
         }
+        entries.extend(carried);
         entries.push(Entry::Seen(seen));
         self.pending.entries = entries;
         self.pending.rows = rows;
-        self.send(Kind::Compaction, Turn::Open)
+        self.send(Kind::Compaction, then)
     }
 
     fn send(&mut self, kind: Kind, then: Turn) -> Result<&Encoded, WriterError> {
