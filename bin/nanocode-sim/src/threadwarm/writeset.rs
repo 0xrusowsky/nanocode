@@ -35,6 +35,7 @@ const VALUE_PREFIX_KEPT: &str = "={[\"_";
 const SNAPSHOT_TAGS: [char; 3] = ['s', 'b', 'a'];
 const CONTINUATION: char = '+';
 const PERCENT: f64 = 100.0;
+const QUARTERS: usize = 4;
 
 const MUST_USER: &str = "MUST user_input";
 const MUST_MODEL: &str = "MUST model_output";
@@ -380,6 +381,7 @@ struct Options {
     gates: bool,
     external: bool,
     zstd: bool,
+    compact: u64,
 }
 
 impl Options {
@@ -406,6 +408,7 @@ impl Options {
             gates: flag("--gates"),
             external: flag("--external"),
             zstd: flag("--zstd"),
+            compact: number("--compact=", 0)?,
         })
     }
 }
@@ -434,6 +437,11 @@ fn model(options: &Options) -> Model {
         options.max,
         options.seed,
     );
+    let built = if options.compact == 0 {
+        built
+    } else {
+        built.compacting(options.compact)
+    };
     if options.thinking == 0 {
         return built;
     }
@@ -968,6 +976,8 @@ struct GateTurn {
     tool: u64,
     other: u64,
     entries: u64,
+    heap: u64,
+    micros: u64,
 }
 
 impl GateTurn {
@@ -1076,6 +1086,7 @@ fn drive_gates(options: &Options, model: &Arc<Model>) -> Result<Vec<GateTurn>, S
             let mut per = vec![GateTurn::default(); usize::try_from(turns).unwrap_or(0)];
             for at in 0..turns {
                 let before = store.meter();
+                let started = std::time::Instant::now();
                 let request = format!("memory-turn-{at}");
                 let submission = nanocode::session_host::Submission {
                     request_id: request.clone(),
@@ -1106,6 +1117,9 @@ fn drive_gates(options: &Options, model: &Arc<Model>) -> Result<Vec<GateTurn>, S
                 }
                 let index = usize::try_from(at).map_err(|error| error.to_string())?;
                 meter_into(&mut per[index], before, store.meter());
+                per[index].micros = u64::try_from(started.elapsed().as_micros())
+                    .map_err(|error| error.to_string())?;
+                per[index].heap = memory::Heap::count().live as u64;
             }
             memory::close(Some(spawned)).await;
             drop(runtime.shutdown().await);
@@ -1159,6 +1173,42 @@ fn report_gates(options: &Options, per: &[GateTurn]) {
         .map(|turned| turned.stored().to_string())
         .collect();
     println!("stored_by_turn {}", by_turn.join(","));
+    let quarters: Vec<&[&GateTurn]> = measured
+        .chunks(measured.len().div_ceil(QUARTERS).max(1))
+        .collect();
+    let window = |pick: fn(&GateTurn) -> u64| {
+        quarters
+            .iter()
+            .map(|quarter| {
+                let sum: u64 = quarter.iter().map(|turned| pick(turned)).sum();
+                format!("{:.0}", sum as f64 / quarter.len().max(1) as f64)
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let ends = quarters
+        .iter()
+        .filter_map(|quarter| quarter.last())
+        .map(|turned| turned.heap.to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    println!(
+        "FLAT mode=warm_writeset layout=gates compact={} turns={} quarters store_written={} micros={} heap_live={}",
+        options.compact,
+        options.turns,
+        window(GateTurn::stored),
+        window(|turned| turned.micros),
+        ends,
+    );
+    let heap = memory::Heap::count();
+    println!(
+        "MEMORY mode=warm_writeset layout=gates compact={} turns={} heap_live={} heap_peak={} micros_per_turn={:.0}",
+        options.compact,
+        options.turns,
+        measured.last().map_or(0, |turned| turned.heap),
+        heap.peak,
+        mean(|turned| turned.micros),
+    );
     println!(
         "RESULT mode=warm_writeset layout=gates effect={} codec={} turns={} measured_turns={} per_turn commits={:.2} commits_max={} store_written={:.0} store_written_max={} gate_bytes={:.0} chunk_bytes={:.0} template_bytes={:.0} plain_bytes={:.0} must_bytes={:.0} user_bytes={:.0} harness_bytes={:.0} model_bytes={:.0} thinking_bytes={:.0} tool_bytes={:.0} native_bytes={:.0} other_bytes={:.0} entries={:.2} envelope_bytes={:.0}",
         if options.external { "external" } else { "none" },
