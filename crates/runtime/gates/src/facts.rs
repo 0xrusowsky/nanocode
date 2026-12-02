@@ -528,7 +528,10 @@ impl GateSession {
         extract: &dyn Extract,
         tools: &dyn Tools,
     ) -> Option<(Status, Content)> {
-        let workspace = self.workspace.as_ref()?;
+        let workspace = self
+            .workspace
+            .as_ref()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ViewInline))?;
         let blocks = self.facts.outputs.get(&call)?;
         let at = usize::try_from(block).ok()?;
         let Block::ToolUse { input, .. } = blocks.get(at)? else {

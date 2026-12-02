@@ -177,18 +177,22 @@ impl GateSession {
             Content::Same { .. } => Err(GatesError::Facts(
                 "a repeated content names no inline content".to_owned(),
             )),
-            Content::Workspace { hash, len, .. } => {
+            Content::Workspace {
+                hash, len, path, ..
+            } => {
                 let workspace = self.workspace.as_ref().ok_or_else(|| {
                     GatesError::Facts("a workspace view needs the workspace to rebuild".to_owned())
                 })?;
-                let digest = WorkspaceDigest(*hash);
+                let digest = crate::sim::viewed(&**workspace, path, WorkspaceDigest(*hash));
                 let blob = workspace
                     .store()
                     .blob(&digest)
                     .await
                     .map_err(|failure| GatesError::Facts(failure.to_string()))?;
                 let bytes = blob.bytes().to_vec();
-                if WorkspaceDigest::of(&bytes) != digest || bytes.len() as u64 != *len {
+                if !crate::sim::mutated(crate::sim::Mutation::ViewUnverified)
+                    && (WorkspaceDigest::of(&bytes) != digest || bytes.len() as u64 != *len)
+                {
                     return Err(GatesError::Facts(
                         "a workspace view does not match its hash and length".to_owned(),
                     ));

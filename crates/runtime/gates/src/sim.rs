@@ -1,5 +1,9 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use nanocode_workspace_fs::Digest;
+
+use crate::effects::Workspace;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mutation {
@@ -8,15 +12,21 @@ pub enum Mutation {
     RedispatchOnResume,
     RecoverSkipped,
     CompactionIgnored,
+    ViewInline,
+    ViewCurrent,
+    ViewUnverified,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
         Self::RecoverSkipped,
         Self::CompactionIgnored,
+        Self::ViewInline,
+        Self::ViewCurrent,
+        Self::ViewUnverified,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -26,6 +36,9 @@ impl Mutation {
             Self::RedispatchOnResume => "runtime_redispatch_on_resume",
             Self::RecoverSkipped => "runtime_recover_skipped",
             Self::CompactionIgnored => "runtime_compaction_ignored",
+            Self::ViewInline => "workspace_view_inline",
+            Self::ViewCurrent => "workspace_view_current",
+            Self::ViewUnverified => "workspace_view_unverified",
         }
     }
 }
@@ -38,4 +51,16 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub(crate) fn viewed(workspace: &dyn Workspace, path: &str, digest: Digest) -> Digest {
+    if mutated(Mutation::ViewCurrent) {
+        workspace
+            .manifest()
+            .get(path)
+            .and_then(nanocode_workspace_fs::Entry::digest)
+            .unwrap_or(digest)
+    } else {
+        digest
+    }
 }

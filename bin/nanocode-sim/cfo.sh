@@ -691,6 +691,10 @@ default_table='
 1 write_set_runtime_deferred pass --scenario write_set --subject runtime_deferred
 1 canary_write_set_deferred_notice_reopened canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_notice_reopened
 1 canary_write_set_deferred_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_journal_on_store
+1 write_set_runtime_workspace pass --scenario write_set --subject runtime_workspace
+1 canary_write_set_workspace_view_inline canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_inline
+1 canary_write_set_workspace_view_current canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_current
+1 canary_write_set_workspace_view_unverified canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_view_unverified
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
 # write_set records and disk
