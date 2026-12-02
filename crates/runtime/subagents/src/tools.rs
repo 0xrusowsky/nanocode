@@ -74,7 +74,7 @@ fn answered(result: ToolResult) -> ToolOutput {
     result.unwrap_or_else(|error| ToolOutput::error(error.to_string()))
 }
 pub(crate) const SPAWN_AGENT_TOOL: &str = "spawn_agent";
-const SUBMIT_RESULT_TOOL: &str = "submit_result";
+pub(crate) const SUBMIT_RESULT_TOOL: &str = "submit_result";
 pub(crate) const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
 const LIST_AGENTS_TOOL: &str = "list_agents";
 const LIST_MODELS_TOOL: &str = "list_models";
@@ -771,7 +771,7 @@ pub async fn reopen_facts(
         start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
         if settled {
             registry
-                .facts_settled(root_session_id, child.of.agent_id)
+                .facts_settled(root_session_id, child.of.agent_id, child.output.clone())
                 .await;
         }
     }

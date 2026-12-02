@@ -3776,7 +3776,12 @@ impl Registry {
         });
     }
 
-    pub(crate) async fn facts_settled(&self, root_session_id: &str, id: AgentId) {
+    pub(crate) async fn facts_settled(
+        &self,
+        root_session_id: &str,
+        id: AgentId,
+        output: serde_json::Value,
+    ) {
         let root = root_session_id.to_owned();
         self.state
             .call(move |state| {
@@ -3786,9 +3791,7 @@ impl Registry {
                     .and_then(|scope| scope.sessions.get_mut(&id))
                     .filter(|session| matches!(session.status, AgentStatus::Pending))
                 {
-                    session.status = AgentStatus::Completed {
-                        output: serde_json::Value::Null,
-                    };
+                    session.status = AgentStatus::Completed { output };
                 }
             })
             .await;

@@ -4998,6 +4998,28 @@ impl State {
         )
     }
 
+    async fn facts_child(
+        &self,
+        recipe: ClaudeBuilder,
+        child_id: &str,
+    ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
+        let Some(store) = self
+            .policy
+            .as_ref()
+            .and_then(|parent| parent.facts_store())
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsChildInMemory))
+        else {
+            return Ok(Err(recipe));
+        };
+        let session =
+            nanocode_durability::DurableSession::open_shared(store, child_id.to_owned(), None)
+                .await
+                .map_err(nanocode_durability::agent_error)?;
+        nanocode_durability::DurableAgentExt::durability(recipe, session)
+            .await
+            .map(Ok)
+    }
+
     fn durable_child(
         &self,
         recipe: &mut ClaudeBuilder,

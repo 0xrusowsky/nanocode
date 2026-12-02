@@ -459,4 +459,9 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     fn branch(&self, _child: &SessionInfo) -> Result<Option<Arc<dyn ClaudeExecutionPolicy>>> {
         Ok(None)
     }
+
+    #[doc(hidden)]
+    fn facts_store(&self) -> Option<nanocode_durability::SharedStore> {
+        None
+    }
 }

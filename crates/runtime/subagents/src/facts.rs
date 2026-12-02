@@ -17,6 +17,8 @@ pub const SPAWN: &str = crate::tools::SPAWN_AGENT_TOOL;
 
 pub const SEND: &str = crate::tools::SEND_AGENT_MESSAGE_TOOL;
 
+pub const SUBMIT: &str = crate::tools::SUBMIT_RESULT_TOOL;
+
 pub struct Use {
     pub id: String,
     pub tool: String,
@@ -56,6 +58,18 @@ struct Report {
     agent_id: AgentId,
 }
 
+#[derive(Deserialize)]
+struct Receipt {
+    accepted: bool,
+    #[serde(default)]
+    decoded_json_text: bool,
+}
+
+#[derive(Deserialize)]
+struct Submitted {
+    output: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Child {
     pub state: String,
@@ -66,6 +80,7 @@ pub struct Child {
     pub turns: u64,
     pub finished: u64,
     pub open: Option<(String, Vec<u8>)>,
+    pub output: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -248,6 +263,8 @@ struct Session {
     finished: u64,
     inputs: Vec<(String, Vec<u8>)>,
     closed: BTreeSet<String>,
+    submits: Vec<(String, Vec<u8>)>,
+    output: serde_json::Value,
 }
 
 fn read(
@@ -279,6 +296,8 @@ impl Session {
         finished: 0,
         inputs: Vec::new(),
         closed: BTreeSet::new(),
+        submits: Vec::new(),
+        output: serde_json::Value::Null,
         }
     }
 }
@@ -336,6 +355,7 @@ fn read_fact<'a>(
                 match call.tool.as_str() {
                     SPAWN => session.spawns.push((call.id, call.input)),
                     SEND => session.sends.push((call.id, call.input)),
+                    SUBMIT => session.submits.push((call.id, call.input)),
                     _ => {}
                 }
             }
@@ -353,6 +373,29 @@ fn read_fact<'a>(
                 session
                     .reports
                     .insert(result.call_id.clone(), report.agent_id);
+            }
+        }
+        Fact::EffectResult(result)
+            if session.submits.iter().any(|(id, _)| *id == result.call_id) =>
+        {
+            let bytes = calls
+                .bytes(values.get(&result.output)?)
+                .map_err(|error| invalid("holds a submitted result it cannot read", error))?;
+            if let Ok(receipt) = serde_json::from_slice::<Receipt>(&bytes)
+                && receipt.accepted
+                && !mutated(Mutation::FactsSettledUnsubmitted)
+                && let Some((_, input)) = session
+                    .submits
+                    .iter()
+                    .find(|(id, _)| *id == result.call_id)
+            {
+                let submitted = serde_json::from_slice::<Submitted>(input)
+                    .map_err(|error| invalid("holds a submit_result it cannot read", error))?;
+                session.output = match (receipt.decoded_json_text, submitted.output) {
+                    (true, serde_json::Value::String(text)) => serde_json::from_str(&text)
+                        .map_err(|error| invalid("holds a decoded result it cannot read", error))?,
+                    (_, output) => output,
+                };
             }
         }
         Fact::Marker(Marker::Status {
@@ -436,6 +479,7 @@ pub async fn rebuild(
                 turns: child.turns.len() as u64,
                 finished: child.finished,
                 open,
+                output: child.output,
             });
         }
     }

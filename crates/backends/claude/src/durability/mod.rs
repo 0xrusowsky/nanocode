@@ -340,7 +340,7 @@ impl ClaudeBuilder {
             state_id,
             owner,
             branches: Branches {
-                store: scratch.shared_store(),
+                store: state.shared_store(),
                 record: None,
             },
             session: scratch,
@@ -712,7 +712,7 @@ impl LazyClaudeExecution {
                 state_id: self.record.session_id.clone(),
                 owner,
                 branches: Branches {
-                    store: scratch.shared_store(),
+                    store: self.store.clone(),
                     record: None,
                 },
                 session: scratch,
@@ -728,6 +728,11 @@ impl LazyClaudeExecution {
             reopened,
         })
     }
+}
+
+fn facts_store(branches: &Branches) -> Option<SharedStore> {
+    Some(branches.store.clone())
+        .filter(|store| branches.record.is_none() && nanocode_durability::StateStore::facts_only(store))
 }
 
 fn branch_child(
@@ -1117,6 +1122,10 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
             child,
         )
     }
+
+    fn facts_store(&self) -> Option<SharedStore> {
+        Some(self.store.clone()).filter(|_| self.facts_only)
+    }
 }
 
 impl ClaudeExecution {
@@ -1157,6 +1166,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         child: &nanocode_agent_core::SessionInfo,
     ) -> AgentResult<Option<Arc<dyn ClaudeExecutionPolicy>>> {
         branch_child(&self.branches, child)
+    }
+
+    fn facts_store(&self) -> Option<SharedStore> {
+        facts_store(&self.branches)
     }
 
     fn admit(
