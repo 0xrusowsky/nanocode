@@ -16,7 +16,9 @@ use nanocode::{
         durability::{ClaudeExtract, ClaudeFold},
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
-    durability::DurableSession,
+    durability::{
+        DurableSession, OwnedState, OwnerId, OwnerToken, StateStore, StoreRecord, StoredState,
+    },
     session_host::{Submission, Submitted, TurnLog, TurnState},
 };
 use nanocode_durability_core::{DurableFold, StoreError, StoreFuture, fold_facts};
@@ -61,9 +63,10 @@ pub enum Mutation {
     CompactionIgnored,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
+    JournalOnStore,
 }
 
-pub const ALL: [Mutation; 8] = [
+pub const ALL: [Mutation; 9] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -72,6 +75,7 @@ pub const ALL: [Mutation; 8] = [
     Mutation::CompactionIgnored,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
+    Mutation::JournalOnStore,
 ];
 
 impl Mutation {
@@ -81,6 +85,7 @@ impl Mutation {
             Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
             Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
             Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
+            Self::JournalOnStore => "runtime_journal_on_store",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -97,6 +102,7 @@ impl Mutation {
             | Self::ResumeEstimatesContext => Invariant::D3,
             Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
             Self::CompactionIgnored => Invariant::D7,
+            Self::JournalOnStore => Invariant::D6,
         }
     }
 
@@ -109,9 +115,8 @@ impl Mutation {
             Self::ExecUngated
             | Self::FoldResumeReadmits
             | Self::ResumeEstimatesContext
-            | Self::ResumeForgetsUsage => {
-                nanocode_gates::sim::Mutation::None
-            }
+            | Self::ResumeForgetsUsage
+            | Self::JournalOnStore => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -124,7 +129,22 @@ impl Mutation {
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::ExecUngated
-            | Self::CompactionIgnored => nanocode::claude::sim::Mutation::None,
+            | Self::CompactionIgnored
+            | Self::JournalOnStore => nanocode::claude::sim::Mutation::None,
+        }
+    }
+
+    const fn durability(self) -> nanocode_durability::sim::Mutation {
+        match self {
+            Self::JournalOnStore => nanocode_durability::sim::Mutation::FactsOnlyHidden,
+            Self::ReplyBeforeGate
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped
+            | Self::ExecUngated
+            | Self::FoldResumeReadmits
+            | Self::CompactionIgnored
+            | Self::ResumeEstimatesContext
+            | Self::ResumeForgetsUsage => nanocode_durability::sim::Mutation::None,
         }
     }
 }
@@ -157,6 +177,7 @@ struct Shared {
     marks: Atom<Vec<u64>>,
     compact: Option<(u64, u64)>,
     compactions: AtomicU64,
+    writes: AtomicU64,
 }
 
 impl Shared {
@@ -399,6 +420,77 @@ impl GateStore for CrashGates {
     }
 }
 
+struct Watched {
+    inner: GateStateStore,
+    shared: Arc<Shared>,
+}
+
+impl Watched {
+    fn wrote(&self) {
+        self.shared.writes.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl StateStore for Watched {
+    fn facts(&self) -> Option<Arc<dyn nanocode_durability_core::FactLogs>> {
+        self.inner.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        self.inner.facts_only()
+    }
+
+    fn payload_kept(&mut self, state_id: &str) {
+        self.wrote();
+        self.inner.payload_kept(state_id);
+    }
+
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        self.inner.read_record(state_id, key)
+    }
+
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        self.inner.peek(state_id)
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.inner.acquire(state_id, owner_id)
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.wrote();
+        self.inner
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.wrote();
+        self.inner.put_records(state_id, records)
+    }
+}
+
 fn config(
     store: Arc<dyn GateStore + Send + Sync>,
     effect: EffectClass,
@@ -472,9 +564,15 @@ async fn session(
     let gate = plan
         .receipts
         .then(|| Arc::new(GateEffects::new(facts.log(SESSION))));
-    let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), SESSION)
-        .await
-        .map_err(|error| format!("open the session: {error}"))?;
+    let state = DurableSession::open(
+        Watched {
+            inner: GateStateStore::new(Arc::clone(&facts)),
+            shared: Arc::clone(&shared),
+        },
+        SESSION,
+    )
+    .await
+    .map_err(|error| format!("open the session: {error}"))?;
     let client = ClaudeClient::messages_api(
         "http://model.sim/v1",
         "sk-sim",
@@ -643,6 +741,17 @@ fn d6(run: &mut Run, gates: &[Vec<u8>]) {
     }
 }
 
+fn judge_writes(run: &mut Run, what: &str, shared: &Shared) {
+    run.checked(Invariant::D6);
+    let writes = shared.writes.load(Ordering::Acquire);
+    if writes > 0 {
+        run.fail(
+            Invariant::D6,
+            format!("runtime: {what} wrote {writes} times to the facts-only session store"),
+        );
+    }
+}
+
 fn finished<T>(what: &str, outcome: (Ended, Option<Result<T, String>>)) -> Result<T, String> {
     match outcome {
         (Ended::Finished, Some(Ok(value))) => Ok(value),
@@ -680,21 +789,20 @@ fn reference(
     let shared = plan.shared();
     let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never, &shared);
     let per_turn = RefCell::new(Vec::new());
-    finished(
-        "the crash-free run",
-        crate::host::entered(seed, clock, || {
-            epoch(
-                seed,
-                clock,
-                session(
-                    Arc::clone(&live),
-                    Arc::clone(&shared),
-                    plan,
-                    Some(&per_turn),
-                ),
-            )
-        }),
-    )?;
+    let ran = crate::host::entered(seed, clock, || {
+        epoch(
+            seed,
+            clock,
+            session(
+                Arc::clone(&live),
+                Arc::clone(&shared),
+                plan,
+                Some(&per_turn),
+            ),
+        )
+    });
+    judge_writes(run, "the crash-free run", &shared);
+    finished("the crash-free run", ran)?;
     for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
@@ -1034,19 +1142,21 @@ fn trial(
     let reads = memory.reads();
     let before = shared.compactions.load(Ordering::Acquire);
     let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never, &shared);
+    let ran = crate::host::entered(seed, clock, || {
+        epoch(
+            seed,
+            clock,
+            session(reopened, Arc::clone(&shared), plan, None),
+        )
+    });
+    judge_writes(run, "the crashed and reopened runs", &shared);
     let existing = finished(
         &format!(
             "the reopened run (crash {} gate append {at} of {total}, rounds {:?}, external {external})",
             if after { "after" } else { "before" },
             plan.rounds
         ),
-        crate::host::entered(seed, clock, || {
-            epoch(
-                seed,
-                clock,
-                session(reopened, Arc::clone(&shared), plan, None),
-            )
-        }),
+        ran,
     )?;
     run.checked(Invariant::D4);
     if let Err(error) = stale_fenced(&memory) {
@@ -1144,9 +1254,14 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
     nanocode::claude::sim::mutate(
         mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
     );
+    nanocode_durability::sim::mutate(mutation.map_or(
+        nanocode_durability::sim::Mutation::None,
+        Mutation::durability,
+    ));
     let scenario = scenario(run, mutation == Some(Mutation::ExecUngated));
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    nanocode_durability::sim::mutate(nanocode_durability::sim::Mutation::None);
     if let Err(error) = scenario {
         run.fail(Invariant::D1, format!("runtime: {error}"));
     }

@@ -1553,7 +1553,7 @@ impl StateStore for SharedStore {
     }
 
     fn facts_only(&self) -> bool {
-        self.facts_only
+        self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsOnlyHidden)
     }
 
     fn batches_companion_acquisition(&self) -> bool {
