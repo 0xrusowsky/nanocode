@@ -35,9 +35,9 @@ mod prefetch;
 mod referenced;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
-pub(crate) use fold::{Rendering, Restored};
+pub(crate) use fold::{Rendering, Restored, Standing};
 pub(crate) use fold::tool_output;
-pub use fold::{ClaudeDecision, ClaudeFold};
+pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
@@ -327,6 +327,7 @@ impl ClaudeBuilder {
         })?;
         let facts = ClaudeFacts::opened(log, true)?;
         let restored = facts.read(ClaudeFold::restored).await?;
+        let standing = facts.read(ClaudeFold::standing).await?;
         let state_id = state.state_id().to_owned();
         let scratch = DurableSession::open(
             nanocode_durability::MemoryStore::new().map_err(agent_error)?,
@@ -354,6 +355,7 @@ impl ClaudeBuilder {
         });
         self.child_journal(journal)
             .folded_execution_policy(policy, restored)
+            .map(|builder| builder.folded_standing(standing))
     }
 
     pub(crate) async fn deferred_durability(

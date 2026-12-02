@@ -598,7 +598,16 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         context_window_tokens: builder.context_window_tokens,
         auto_compact_window_tokens: builder.auto_compact_window_tokens,
         auto_compact_token_limit: Atom::default(),
-        images: builder.images,
+        images: match builder
+            .policy
+            .as_deref()
+            .and_then(ClaudeExecutionPolicy::facts)
+            .is_some_and(crate::durability::ClaudeFacts::facts_only)
+            && !crate::sim::mutated(crate::sim::Mutation::ImagesKeptAsBlobs)
+        {
+            true => builder.images.inlined(),
+            false => builder.images,
+        },
         session_id,
         lineage,
         conversation_id,

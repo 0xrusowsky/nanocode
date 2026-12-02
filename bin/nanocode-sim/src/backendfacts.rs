@@ -30,6 +30,7 @@ mod gates;
 mod prefetch;
 mod retry;
 mod session;
+mod standing;
 mod stream;
 
 const SCOPE: &str = "backend-facts";
@@ -68,10 +69,12 @@ pub enum BackendFactsMutation {
     CompactionStaysHarness,
     UnresolvedReadReportedUnknown,
     RetryReadmits,
+    StandingUnrestored,
+    ImagesKeptAsBlobs,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -87,6 +90,8 @@ impl BackendFactsMutation {
         Self::CompactionStaysHarness,
         Self::UnresolvedReadReportedUnknown,
         Self::RetryReadmits,
+        Self::StandingUnrestored,
+        Self::ImagesKeptAsBlobs,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -107,6 +112,8 @@ impl BackendFactsMutation {
             Self::CompactionStaysHarness => "compaction_stays_harness",
             Self::UnresolvedReadReportedUnknown => "unresolved_read_reported_unknown",
             Self::RetryReadmits => "retry_readmits",
+            Self::StandingUnrestored => "standing_unrestored",
+            Self::ImagesKeptAsBlobs => "images_kept_as_blobs",
         }
     }
 
@@ -902,6 +909,14 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::RetryReadmits,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::StandingUnrestored => (
+            nanocode::claude::sim::Mutation::StandingUnrestored,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::ImagesKeptAsBlobs => (
+            nanocode::claude::sim::Mutation::ImagesKeptAsBlobs,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -929,6 +944,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let cursor_tools = cursor_tools::run(seed)?;
         let gated = gates::run(seed)?;
         let retried = retry::run(seed)?;
+        let standing = standing::run(seed)?;
         Ok([
             owned.to_le_bytes(),
             prefetched.to_le_bytes(),
@@ -937,6 +953,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             cursor_tools.to_le_bytes(),
             gated.to_le_bytes(),
             retried.to_le_bytes(),
+            standing.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

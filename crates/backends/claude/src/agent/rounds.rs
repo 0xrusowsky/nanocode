@@ -426,6 +426,12 @@ pub(super) fn run_rounds<'a>(
                         &pending,
                     )
                     .await?;
+                state
+                    .sync_standing(
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        conversation,
+                    )
+                    .await?;
                 let effect = cursor.effect(state, &step);
                 let scope = [
                     (stripped_thinking, "unsigned-thinking"),

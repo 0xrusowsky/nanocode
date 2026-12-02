@@ -59,6 +59,14 @@ pub enum ClaudeDecision {
         previous_message_id: Option<String>,
     },
     Indexed,
+
+    Course(ClaudeCourse),
+    Tasks(Value),
+    CodeCalls {
+        total: u64,
+        omitted: u64,
+        rounds: Vec<Value>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,6 +116,12 @@ pub struct ClaudeFold {
     phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open: Option<Open>,
+    #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
+    course: ClaudeCourse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tasks: Option<Value>,
+    #[serde(default, skip_serializing_if = "CodeCalls::is_empty")]
+    code_calls: CodeCalls,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1093,6 +1107,22 @@ impl ClaudeFold {
                 seq,
                 "a rendered Claude tool result arrived outside a tool round",
             )),
+            (ClaudeDecision::Course(course), _) => {
+                self.course = course.clone();
+                Ok(())
+            }
+            (ClaudeDecision::Tasks(tasks), _) => {
+                self.tasks = Some(tasks.clone());
+                Ok(())
+            }
+            (
+                ClaudeDecision::CodeCalls {
+                    total,
+                    omitted,
+                    rounds,
+                },
+                _,
+            ) => self.code_calls.extend(seq, *total, *omitted, rounds),
         }
     }
 
@@ -1212,4 +1242,124 @@ pub(crate) fn tool_output(
     output.success = !is_error;
     output.metadata = metadata.map(serde_json::value::to_raw_value).transpose()?;
     output.into_wire()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ClaudeCourse {
+    #[serde(default, skip_serializing_if = "crate::agent::FallbackLatch::is_main")]
+    pub(crate) fallback_latch: crate::agent::FallbackLatch,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) escalated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) tool_error_streak: u32,
+}
+
+impl ClaudeCourse {
+    fn is_initial(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct CodeCalls {
+    total: u64,
+    omitted: u64,
+    rounds: VecDeque<Value>,
+}
+
+impl CodeCalls {
+    const fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    fn extend(
+        &mut self,
+        seq: u64,
+        total: u64,
+        omitted: u64,
+        rounds: &[Value],
+    ) -> Result<(), FoldError> {
+        let added = total
+            .checked_sub(self.total)
+            .ok_or_else(|| rejected(seq, "Claude code rounds count backwards"))?;
+        let carried = rounds.len() as u64;
+        let held = total
+            .checked_sub(omitted)
+            .filter(|held| carried <= added && carried <= *held)
+            .ok_or_else(|| rejected(seq, "Claude code rounds hold more rounds than they add"))?;
+        if carried < added {
+            self.rounds.clear();
+        }
+        self.rounds.extend(rounds.iter().cloned());
+        let held = usize::try_from(held).expect("held code rounds fit usize");
+        let Some(dropped) = self.rounds.len().checked_sub(held) else {
+            return Err(rejected(
+                seq,
+                "Claude code rounds keep rounds the fold never saw",
+            ));
+        };
+        self.rounds.drain(..dropped);
+        self.total = total;
+        self.omitted = omitted;
+        Ok(())
+    }
+}
+
+pub(crate) struct Standing {
+    pub(crate) course: ClaudeCourse,
+    pub(crate) effort_pin: crate::agent::EffortPin,
+    pub(crate) active_context_tokens: u64,
+    pub(crate) tasks: Option<Value>,
+    pub(crate) code_rounds: Vec<Value>,
+    pub(crate) code_omitted: u64,
+}
+
+impl ClaudeFold {
+    pub(crate) fn standing(&self) -> Standing {
+        let effort_pin = match &self.template {
+            Some(template) if template.request.effort_updates => crate::agent::EffortPin::Pinned(
+                template
+                    .request
+                    .output_config
+                    .as_ref()
+                    .and_then(|config| config.effort),
+            ),
+            _ => crate::agent::EffortPin::Unpinned,
+        };
+        let active_context_tokens = self.template.as_ref().map_or(0, |template| {
+            let messages = self
+                .messages
+                .iter()
+                .filter_map(Kept::message)
+                .collect::<Vec<_>>();
+            crate::agent::estimate_text_tokens(
+                &serde_json::json!({"system": template.request.system, "tools": template.request.tools, "messages": messages})
+                    .to_string(),
+            )
+        });
+        Standing {
+            course: self.course.clone(),
+            effort_pin,
+            active_context_tokens,
+            tasks: self.tasks.clone(),
+            code_rounds: self.code_calls.rounds.iter().cloned().collect(),
+            code_omitted: self.code_calls.omitted,
+        }
+    }
+
+    pub(crate) const fn course(&self) -> &ClaudeCourse {
+        &self.course
+    }
+
+    pub(crate) const fn tasks(&self) -> Option<&Value> {
+        self.tasks.as_ref()
+    }
+
+    pub(crate) const fn code_rounds_total(&self) -> u64 {
+        self.code_calls.total
+    }
 }

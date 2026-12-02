@@ -3291,6 +3291,124 @@ fn unavailable(name: &str, tools: &[ClaudeToolSpec]) -> String {
     format!("<tool_use_error>Error: No such tool available: {name}{hint}</tool_use_error>")
 }
 
+impl ClaudeBuilder {
+    pub(crate) fn folded_standing(mut self, standing: crate::durability::Standing) -> Self {
+        if crate::sim::mutated(crate::sim::Mutation::StandingUnrestored) {
+            return self;
+        }
+        let Some(snapshot) = self.restored.as_mut() else {
+            return self;
+        };
+        let crate::durability::Standing {
+            course,
+            effort_pin,
+            active_context_tokens,
+            tasks,
+            code_rounds,
+            code_omitted,
+        } = standing;
+        snapshot.tasks = tasks;
+        let conversation = &mut snapshot.conversation;
+        conversation.effort_pin = effort_pin;
+        conversation.fallback_latch = course.fallback_latch;
+        conversation.escalated = course.escalated;
+        conversation.active_context_tokens = active_context_tokens;
+        conversation.tool_error_streak = course.tool_error_streak;
+        conversation.code_calls = code_rounds
+            .into_iter()
+            .map(history::CodeRound::from)
+            .collect();
+        conversation.code_calls_omitted_rounds = code_omitted;
+        self
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn fresh_tasks(tasks: &Value) -> bool {
+    crate::tools::tasks::ClaudeTasks::new()
+        .snapshot()
+        .is_ok_and(|fresh| fresh == *tasks)
+}
+
+#[cfg(target_family = "wasm")]
+const fn fresh_tasks(_: &Value) -> bool {
+    true
+}
+
+impl State {
+    pub(super) async fn sync_standing(
+        &self,
+        turn: &str,
+        conversation: &Conversation,
+    ) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        if conversation.code_call_pages.is_some() {
+            return Err(provider_error(
+                "a facts-only Claude session keeps every code round in memory",
+            ));
+        }
+        let course = crate::durability::ClaudeCourse {
+            fallback_latch: conversation.fallback_latch.clone(),
+            escalated: conversation.escalated,
+            tool_error_streak: conversation.tool_error_streak,
+        };
+        let tasks = self
+            .task_snapshot()?
+            .map(|tasks| (fresh_tasks(&tasks), tasks));
+        let (course, tasks, written) = facts
+            .read(move |fold| {
+                let tasks = tasks.and_then(|(fresh, tasks)| {
+                    let changed = fold.tasks().map_or(!fresh, |kept| *kept != tasks);
+                    changed.then_some(tasks)
+                });
+                (
+                    (*fold.course() != course).then_some(course),
+                    tasks,
+                    fold.code_rounds_total(),
+                )
+            })
+            .await?;
+        if let Some(course) = course {
+            facts
+                .decide(turn, crate::durability::ClaudeDecision::Course(course))
+                .await?;
+        }
+        if let Some(tasks) = tasks {
+            facts
+                .decide(turn, crate::durability::ClaudeDecision::Tasks(tasks))
+                .await?;
+        }
+        let held = conversation.code_calls.len();
+        let omitted = conversation.code_calls_omitted_rounds;
+        let total = omitted + held as u64;
+        if total == written {
+            return Ok(());
+        }
+        let added = total
+            .checked_sub(written)
+            .ok_or_else(|| provider_error("Claude code rounds count backwards"))?;
+        let carried = usize::try_from(added).map_or(held, |added| added.min(held));
+        let rounds = conversation.code_calls[held - carried..]
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()
+            .map_err(provider_error)?;
+        facts
+            .decide(
+                turn,
+                crate::durability::ClaudeDecision::CodeCalls {
+                    total,
+                    omitted,
+                    rounds,
+                },
+            )
+            .await
+            .map(drop)
+    }
+}
+
 #[cfg(test)]
 mod thinking_tests {
     use super::*;

@@ -74,7 +74,7 @@ use std::{
     time::Duration,
 };
 
-fn estimate_text_tokens(text: &str) -> u64 {
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     (text.encode_utf16().count() as u64).div_ceil(4)
 }
 
@@ -2977,7 +2977,7 @@ fn tools_used(messages: &[HistoryMessage]) -> String {
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum EffortPin {
+pub(crate) enum EffortPin {
     #[default]
     Unpinned,
     Pinned(Option<crate::Effort>),
@@ -2989,9 +2989,9 @@ impl EffortPin {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FallbackLatch {
+pub(crate) enum FallbackLatch {
     Latched(String),
     #[default]
     Main,
@@ -3003,7 +3003,7 @@ enum FallbackLatch {
 }
 
 impl FallbackLatch {
-    const fn is_main(&self) -> bool {
+    pub(crate) const fn is_main(&self) -> bool {
         matches!(self, Self::Main)
     }
 

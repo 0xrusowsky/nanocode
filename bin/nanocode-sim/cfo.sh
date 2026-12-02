@@ -933,6 +933,8 @@ default_table='
 1 canary_backend_facts_fold_resume_readmits canary:20 --scenario backend_facts --mutation fold_resume_readmits
 1 canary_backend_facts_compaction_stays_harness canary:20 --scenario backend_facts --mutation compaction_stays_harness
 1 canary_backend_facts_unresolved_read_reported_unknown canary:20 --scenario backend_facts --mutation unresolved_read_reported_unknown
+1 canary_backend_facts_standing_unrestored canary:20 --scenario backend_facts --mutation standing_unrestored
+1 canary_backend_facts_images_kept_as_blobs canary:20 --scenario backend_facts --mutation images_kept_as_blobs
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored
