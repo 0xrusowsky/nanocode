@@ -5,6 +5,8 @@ use serde_json::value::RawValue;
 
 use crate::client::responses::ResponseItem;
 
+const TOOL_SEARCH: &str = "tool_search";
+
 pub struct CodexExtract {
     stored: bool,
     tools: Vec<String>,
@@ -57,6 +59,14 @@ fn called(item: &ResponseItem) -> Option<(&str, String)> {
         } => Some((
             call_id,
             crate::client::tower::qualified_tool_name(name, namespace.as_deref()),
+        )),
+        ResponseItem::ToolSearchCall {
+            call_id: Some(call_id),
+            execution,
+            ..
+        } if &**execution == "client" => Some((
+            call_id,
+            crate::client::tower::qualified_tool_name(TOOL_SEARCH, None),
         )),
         _ => None,
     }
