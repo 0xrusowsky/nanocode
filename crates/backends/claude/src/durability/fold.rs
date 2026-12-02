@@ -45,6 +45,10 @@ pub enum ClaudeDecision {
     Compacting {
         retained: u32,
     },
+    Compacted {
+        messages: Vec<Message>,
+        container: Option<String>,
+    },
     Splice {
         from: u32,
         to: u32,
@@ -118,6 +122,7 @@ pub(crate) struct Restored {
     pub(crate) previous_message_id: Option<String>,
     pub(crate) container: Option<String>,
     pub(crate) open: Option<(String, u32)>,
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -147,6 +152,10 @@ enum Phase {
     Ready,
     Compacting {
         retained: u32,
+    },
+    Replacing {
+        messages: Vec<Message>,
+        container: Option<String>,
     },
     Tools {
         model_out: u64,
@@ -458,7 +467,7 @@ impl ClaudeFold {
                 .iter()
                 .map(|call| (call.id.clone(), call.result.clone()))
                 .collect(),
-            Phase::Ready | Phase::Compacting { .. } => Vec::new(),
+            Phase::Ready | Phase::Compacting { .. } | Phase::Replacing { .. } => Vec::new(),
         };
         Restored {
             messages: self
@@ -474,6 +483,10 @@ impl ClaudeFold {
                 .open
                 .as_ref()
                 .map(|open| (open.turn.clone(), open.calls)),
+            model: self
+                .template
+                .as_ref()
+                .map(|template| template.request.model.clone()),
         }
     }
 
@@ -524,7 +537,7 @@ impl ClaudeFold {
                 .filter(|call| call.result.is_none())
                 .map(|call| call.id.clone())
                 .collect(),
-            Phase::Ready | Phase::Compacting { .. } => Vec::new(),
+            Phase::Ready | Phase::Compacting { .. } | Phase::Replacing { .. } => Vec::new(),
         }
     }
 
@@ -646,6 +659,17 @@ impl ClaudeFold {
                 Ok(())
             }
             Phase::Compacting { retained } => self.compacted(seq, retained, &response.content),
+            Phase::Replacing {
+                messages,
+                container,
+            } => {
+                self.messages = messages
+                    .into_iter()
+                    .map(|message| self.kept(message))
+                    .collect();
+                self.container = container;
+                Ok(())
+            }
             phase @ Phase::Tools { .. } => {
                 self.phase = phase;
                 Err(rejected(
@@ -707,7 +731,7 @@ impl ClaudeFold {
                 );
                 Ok(())
             }
-            phase @ Phase::Compacting { .. } => {
+            phase @ (Phase::Compacting { .. } | Phase::Replacing { .. }) => {
                 self.phase = phase;
                 Err(rejected(
                     seq,
@@ -1040,12 +1064,26 @@ impl ClaudeFold {
                 };
                 Ok(())
             }
+            (
+                ClaudeDecision::Compacted {
+                    messages,
+                    container,
+                },
+                Phase::Ready,
+            ) => {
+                self.phase = Phase::Replacing {
+                    messages: messages.clone(),
+                    container: container.clone(),
+                };
+                Ok(())
+            }
             (ClaudeDecision::Rendered(block), Phase::Tools { .. }) => self.rendered(seq, block),
             (
                 ClaudeDecision::Message(_)
                 | ClaudeDecision::Admitted { .. }
                 | ClaudeDecision::Admit { .. }
-                | ClaudeDecision::Compacting { .. },
+                | ClaudeDecision::Compacting { .. }
+                | ClaudeDecision::Compacted { .. },
                 _,
             ) => Err(rejected(
                 seq,

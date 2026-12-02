@@ -134,16 +134,20 @@ impl ClaudeFacts {
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
+        let session = match &decision {
+            super::ClaudeDecision::Rendering { .. } => true,
+            super::ClaudeDecision::Compacted { .. } => {
+                !crate::sim::mutated(crate::sim::Mutation::CompactionStaysHarness)
+            }
+            _ => false,
+        };
         let fact = match (self.facts_only, &decision) {
             (true, super::ClaudeDecision::Template { .. }) => {
                 return Err(NanocodeError::InvalidRequest(
                     "a facts-only Claude session renders from a rendering template".into(),
                 ));
             }
-            (false, _) | (true, super::ClaudeDecision::Rendering { .. }) => {
-                Fact::Decision(Decision::Backend(decision))
-            }
-            (true, _) => Fact::Input(Input {
+            (true, _) if !session => Fact::Input(Input {
                 turn: turn.to_owned(),
                 kind: InputKind::Harness,
                 value: raw(&decision)?,
@@ -151,6 +155,7 @@ impl ClaudeFacts {
                 hand: None,
                 first: None,
             }),
+            _ => Fact::Decision(Decision::Backend(decision)),
         };
         self.commit(fact).await
     }

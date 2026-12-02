@@ -3109,6 +3109,8 @@ struct Conversation {
     tool_error_streak: u32,
     #[serde(skip)]
     deferred: Option<durable::Deferred>,
+    #[serde(skip)]
+    unresolved: Option<Box<crate::MessageResponse>>,
 }
 impl Conversation {
     const CODE_CALL_ROUNDS: usize = 256;

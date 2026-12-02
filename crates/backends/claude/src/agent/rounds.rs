@@ -404,6 +404,17 @@ pub(super) fn run_rounds<'a>(
             let mut compacted = false;
             let mut attempted_scope = String::new();
             let response = loop {
+                if let Some((_, message)) =
+                    cursor.unresolved.as_ref().filter(|(at, _)| *at == index)
+                {
+                    break Ok(ResponseOutcome {
+                        hedge: HedgeOutcome::Unneeded,
+                        message: message.clone(),
+                        record: None,
+                        upgrade: None,
+                        replayed: true,
+                    });
+                }
                 state
                     .sync_facts(
                         cursor.operation.as_deref().unwrap_or_default(),

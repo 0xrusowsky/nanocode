@@ -471,7 +471,7 @@ impl State {
         retained: usize,
         response: &crate::MessageResponse,
     ) -> Result<()> {
-        let Some(facts) = self.facts() else {
+        let Some(facts) = self.facts().filter(|facts| !facts.facts_only()) else {
             return Ok(());
         };
         let retained =
@@ -485,6 +485,32 @@ impl State {
             content: None,
         });
         facts.commit(fact).await.map(drop)
+    }
+
+    pub(super) async fn fact_compacted(
+        &self,
+        turn: &str,
+        response: &crate::MessageResponse,
+        replacement: &[HistoryMessage],
+        container: Option<&str>,
+    ) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        let decision = ClaudeDecision::Compacted {
+            messages: self.typed_messages(replacement).await?,
+            container: container.map(str::to_owned),
+        };
+        facts.decide(turn, decision).await?;
+        let fact = Fact::ModelOut(ModelOut {
+            turn: turn.to_owned(),
+            response: raw(response)?,
+            content: None,
+        });
+        facts.commit(fact).await?;
+        facts
+            .put_synced(replacement.iter().map(HistoryMessage::wire).collect())
+            .await
     }
 
     pub(super) async fn abandoned(&self, id: &str) -> Result<Option<ContentBlock>> {
@@ -536,11 +562,15 @@ impl State {
                 let id = id.to_owned();
                 move |fold| {
                     fold.open_call(&id)
-                        .filter(|call| !call.intended)
-                        .map(|call| (call.block, call.name.to_owned()))
+                        .map(|call| (call.block, call.name.to_owned(), call.intended, call.output))
                 }
             })
             .await?;
+        let open = match open {
+            Some((_, _, true, false)) if facts.facts_only() => return Ok(()),
+            Some((block, tool, false, _)) => Some((block, tool)),
+            Some(_) | None => None,
+        };
         let Some((block, tool)) = open else {
             return Err(durable::recovery_error(
                 "the Claude fact log holds no open call for a tool about to run",

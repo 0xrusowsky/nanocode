@@ -510,9 +510,17 @@ pub(super) fn summarize_locked<'a>(
                 .take(dropped)
                 .filter(|message| !summary_message(message)),
         );
-        context.previous_message_id = Some(response.id);
+        context.previous_message_id = Some(response.id.clone());
         context.summary = continued;
         context.recovery_notices.drain(..summarized_notices);
+        state
+            .fact_compacted(
+                cursor.operation.as_deref().unwrap_or_default(),
+                &response,
+                &context.packed_messages(),
+                context.container.as_deref(),
+            )
+            .await?;
 
         let packed = json!({
             "system": cursor.template.system,

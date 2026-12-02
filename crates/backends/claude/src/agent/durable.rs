@@ -20,8 +20,25 @@ impl ClaudeBuilder {
             round,
             previous_message_id,
             container,
+            model,
             ..
         } = restored;
+        let unresolved = match (
+            round.iter().any(|(_, result)| result.is_none()),
+            messages.last(),
+        ) {
+            (true, Some(assistant)) => Some(Box::new(MessageResponse {
+                id: previous_message_id.clone().unwrap_or_default(),
+                role: Role::Assistant,
+                model: model.unwrap_or_default(),
+                content: assistant.content.clone(),
+                stop_reason: Some(StopReason::ToolUse),
+                stop_details: None,
+                usage: Usage::default(),
+                container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
+            })),
+            _ => None,
+        };
         if !round.is_empty() {
             messages.push(Message::tool_results(
                 round
@@ -46,6 +63,7 @@ impl ClaudeBuilder {
                 messages: messages.into_iter().map(HistoryMessage::from).collect(),
                 previous_message_id,
                 container,
+                unresolved,
                 ..Conversation::default()
             },
             ..Snapshot::default()
@@ -235,6 +253,8 @@ struct Loaded {
 pub(super) struct Cursor {
     #[serde(skip)]
     pub(super) recovered_code_index: Option<u32>,
+    #[serde(skip)]
+    pub(super) unresolved: Option<(u32, crate::MessageResponse)>,
     pub(super) snapshot: Snapshot,
     pub(super) template: MessagesRequest,
     #[serde(default)]
@@ -839,6 +859,7 @@ impl State {
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut cursor = Cursor {
             recovered_code_index: None,
+            unresolved: None,
             lifecycle_turn_id: candidate_id("lifecycle"),
             stop_hook_active: false,
             finish_checked: false,
@@ -887,6 +908,19 @@ impl State {
         {
             cursor.prepared = true;
             cursor.index = calls;
+            if let Some(round) = conversation.unresolved.take()
+                && let Some(index) = calls.checked_sub(1)
+                && !crate::sim::mutated(crate::sim::Mutation::UnresolvedReadReportedUnknown)
+            {
+                let results = conversation.messages.pop();
+                let assistant = conversation.messages.pop();
+                assert!(
+                    results.is_some() && assistant.is_some(),
+                    "an unresolved round ends the restored conversation"
+                );
+                cursor.index = index;
+                cursor.unresolved = Some((index, *round));
+            }
             cursor.pending = conversation.packed_messages();
             journal.operation.clone_from(&cursor.operation);
         }
@@ -1262,7 +1296,13 @@ impl State {
                 (cursor, cancel, Some(reply)),
             )
             .await?
-        } else if interrupted && let Some(settled) = self.settled_fact(id).await? {
+        } else if (interrupted
+            || cursor
+                .unresolved
+                .as_ref()
+                .is_some_and(|(at, _)| *at == index))
+            && let Some(settled) = self.settled_fact(id).await?
+        {
             settled
         } else if interrupted {
             ContentBlock::tool_result_content(

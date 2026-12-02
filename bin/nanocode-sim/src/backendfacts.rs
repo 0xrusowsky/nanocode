@@ -64,10 +64,12 @@ pub enum BackendFactsMutation {
     SteerWaitsConversation,
     CodeOnlyToolsStayStatic,
     FoldResumeReadmits,
+    CompactionStaysHarness,
+    UnresolvedReadReportedUnknown,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -80,6 +82,8 @@ impl BackendFactsMutation {
         Self::SteerWaitsConversation,
         Self::CodeOnlyToolsStayStatic,
         Self::FoldResumeReadmits,
+        Self::CompactionStaysHarness,
+        Self::UnresolvedReadReportedUnknown,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -97,6 +101,8 @@ impl BackendFactsMutation {
             Self::SteerWaitsConversation => "steer_waits_conversation",
             Self::CodeOnlyToolsStayStatic => "code_only_tools_stay_static",
             Self::FoldResumeReadmits => "fold_resume_readmits",
+            Self::CompactionStaysHarness => "compaction_stays_harness",
+            Self::UnresolvedReadReportedUnknown => "unresolved_read_reported_unknown",
         }
     }
 
@@ -878,6 +884,14 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::FoldResumeReadmits => (
             nanocode::claude::sim::Mutation::FoldResumeReadmits,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionStaysHarness => (
+            nanocode::claude::sim::Mutation::CompactionStaysHarness,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::UnresolvedReadReportedUnknown => (
+            nanocode::claude::sim::Mutation::UnresolvedReadReportedUnknown,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (
