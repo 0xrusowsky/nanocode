@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 
 use crate::{
-    Digest, DurableFold, FactSink, FoldError, Folded, OwnedFact, Snapshot, StoreError, StoreFuture,
-    StoredFact, Values,
+    Digest, DurableFold, FactSink, FoldError, Folded, InputKind, OwnedFact, Snapshot, StoreError,
+    StoreFuture, StoredFact, Values,
 };
 
 pub struct Replay {
@@ -79,6 +79,10 @@ pub trait FactLog: Send + Sync {
 
     fn resend_turns(&self) -> Option<u64> {
         None
+    }
+
+    fn holds<'a>(&'a self, _input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async { Ok(false) })
     }
 
     fn remember(&self, _snapshot: Snapshot) {}

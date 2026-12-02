@@ -228,6 +228,25 @@ async fn gated(
             window(&live)
         ));
     }
+    if compactions <= 1 {
+        for (seq, fact) in facts {
+            let Fact::Input(input) = fact else {
+                continue;
+            };
+            if !matches!(input.kind, InputKind::Steer { message_id: Some(_) }) {
+                continue;
+            }
+            let held = nanocode_durability_core::FactLog::holds(&reopened, &input.kind)
+                .await
+                .map_err(|error| format!("codex_gates_steer_unreadable: {error}"))?;
+            if !held {
+                return Err(format!(
+                    "codex_gates_steer_forgotten: the session reopened from its gates does not hold the steer receipt of fact {seq} ({:?})",
+                    input.kind
+                ));
+            }
+        }
+    }
     let tip = store
         .tip(&Session::new(state))
         .await

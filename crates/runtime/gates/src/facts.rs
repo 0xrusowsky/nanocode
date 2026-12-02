@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use nanocode_durability_core::{
-    Append, Decision, Digest, Fact, FactLog, FactLogs, FactSink, FoldError, IntentTarget, Marker,
+    Append, Decision, Digest, Fact, FactLog, FactLogs, FactSink, FoldError, InputKind, IntentTarget,
+    Marker,
     Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId, OwnerToken, Replay, StateStore,
     StoreError, StoreFuture, StoreRecord, StoredFact, StoredState, TurnStatus, Value,
 };
@@ -17,7 +18,7 @@ use serde_json::value::RawValue;
 use crate::compact::Window;
 use crate::effects::{Tools, Workspace};
 use crate::extract::{Decided, Extract};
-use crate::input::framed;
+use crate::input::{framed, keyed_id};
 use crate::task::GateTask;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
@@ -664,6 +665,13 @@ impl GateFactLog {
         self.last.load(Ordering::Acquire)
     }
 
+    async fn held(&self, input: &InputKind) -> Result<bool, StoreError> {
+        let Some(id) = keyed_id(input).filter(|_| !crate::sim::mutated(crate::sim::Mutation::SeenIgnored)) else {
+            return Ok(false);
+        };
+        self.task().await.map_err(stored)?.seen(id).await.map_err(stored)
+    }
+
     pub async fn task(&self) -> Result<&GateTask, GatesError> {
         self.task
             .get_or_try_init(|| {
@@ -756,6 +764,10 @@ impl FactLog for GateFactLog {
             Window::Turns(turns) => Some(turns),
         }
     }
+
+    fn holds<'a>(&'a self, input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(self.held(input))
+    }
 }
 
 struct GateReader {
@@ -791,6 +803,10 @@ impl FactLog for GateReader {
 
     fn resend_turns(&self) -> Option<u64> {
         self.log.resend_turns()
+    }
+
+    fn holds<'a>(&'a self, input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(self.log.held(input))
     }
 }
 

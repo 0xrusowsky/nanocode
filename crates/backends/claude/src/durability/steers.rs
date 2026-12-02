@@ -28,21 +28,32 @@ fn same(held: &str, input_json: &str) -> bool {
 enum Held {
     Placed(String),
     Unplaced(String),
+    Seen,
 }
 
 async fn held(facts: &ClaudeFacts, message_id: &str) -> AgentResult<Option<Held>> {
     if crate::sim::mutated(crate::sim::Mutation::FactsSteerFoldIgnored) {
         return Ok(None);
     }
+    let message_id_owned = message_id.to_owned();
     let message_id = message_id.to_owned();
-    facts
+    let folded = facts
         .read(move |fold| {
             fold.steer(&message_id).map(|receipt| match receipt {
                 SteerReceipt::Placed(input) => Held::Placed(input.to_owned()),
                 SteerReceipt::Unplaced(input) => Held::Unplaced(input.to_owned()),
             })
         })
-        .await
+        .await?;
+    if folded.is_some() {
+        return Ok(folded);
+    }
+    let seen = facts
+        .holds(InputKind::Steer {
+            message_id: Some(message_id_owned),
+        })
+        .await?;
+    Ok(seen.then_some(Held::Seen))
 }
 
 async fn journaled(
@@ -77,6 +88,7 @@ pub(super) async fn receipt(
         Some(Held::Placed(held) | Held::Unplaced(held)) if same(&held, &input_json) => {
             SteerReceiptStatus::Accepted
         }
+        Some(Held::Seen) => SteerReceiptStatus::Accepted,
         Some(_) => SteerReceiptStatus::Different,
         None => SteerReceiptStatus::Absent,
     })
@@ -94,13 +106,13 @@ pub(super) async fn carry(
             Some(Held::Placed(held) | Held::Unplaced(held)) if !same(&held, &input_json) => {
                 return Err(agent_error(Error::SteerConflict { message_id }));
             }
-            Some(Held::Placed(_))
+            Some(Held::Placed(_) | Held::Seen)
                 if !crate::sim::mutated(crate::sim::Mutation::FactsPlacedSteerCarried) =>
             {
                 carried.push(None);
                 continue;
             }
-            Some(Held::Placed(_) | Held::Unplaced(_)) | None => {}
+            Some(Held::Placed(_) | Held::Unplaced(_) | Held::Seen) | None => {}
         }
         let journal = journaled(owner, &message_id, &identity_json).await?;
         let identity = raw(&identity_json)?;

@@ -89,10 +89,11 @@ pub enum CarryMutation {
     ClaudeFactsSteerFoldIgnored,
     ClaudeFactsPlacedSteerCarried,
     ClaudeFactsSteersUnconsumed,
+    GatesSeenIgnored,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -123,6 +124,7 @@ impl CarryMutation {
         Self::ClaudeFactsSteerFoldIgnored,
         Self::ClaudeFactsPlacedSteerCarried,
         Self::ClaudeFactsSteersUnconsumed,
+        Self::GatesSeenIgnored,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -163,6 +165,7 @@ impl CarryMutation {
             Self::ClaudeFactsSteerFoldIgnored => "claude_facts_steer_fold_ignored",
             Self::ClaudeFactsPlacedSteerCarried => "claude_facts_placed_steer_carried",
             Self::ClaudeFactsSteersUnconsumed => "claude_facts_steers_unconsumed",
+            Self::GatesSeenIgnored => "gates_seen_ignored",
         }
     }
 
@@ -199,7 +202,15 @@ impl CarryMutation {
             | Self::ClaudeFactsSteerUnwritten
             | Self::ClaudeFactsSteerFoldIgnored
             | Self::ClaudeFactsPlacedSteerCarried
-            | Self::ClaudeFactsSteersUnconsumed => nanocode_durability::sim::Mutation::None,
+            | Self::ClaudeFactsSteersUnconsumed
+            | Self::GatesSeenIgnored => nanocode_durability::sim::Mutation::None,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::GatesSeenIgnored => nanocode_gates::sim::Mutation::SeenIgnored,
+            _ => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -765,7 +776,8 @@ async fn carry_turn(
         | CarryMutation::ClaudeFactsSteerUnwritten
         | CarryMutation::ClaudeFactsSteerFoldIgnored
         | CarryMutation::ClaudeFactsPlacedSteerCarried
-        | CarryMutation::ClaudeFactsSteersUnconsumed => {
+        | CarryMutation::ClaudeFactsSteersUnconsumed
+        | CarryMutation::GatesSeenIgnored => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -1582,6 +1594,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
     nanocode::claude::sim::mutate(mutation.claude());
     nanocode_backend_codex::sim::mutate(mutation.codex());
     nanocode::session_host::inbox_sim::mutate(mutation.inbox());
+    nanocode_gates::sim::mutate(mutation.gates());
     let mut stats = CarryStats {
         seeds: 1,
         ..CarryStats::default()

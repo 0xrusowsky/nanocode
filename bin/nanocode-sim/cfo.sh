@@ -300,6 +300,7 @@ default_table='
 1 canary_claude_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation claude_facts_steer_fold_ignored
 1 canary_claude_facts_placed_steer_carried canary:16 --scenario steer_carry --mutation claude_facts_placed_steer_carried
 1 canary_claude_facts_steers_unconsumed canary:16 --scenario steer_carry --mutation claude_facts_steers_unconsumed
+1 canary_steer_carry_gates_seen_ignored canary:16 --scenario steer_carry --mutation gates_seen_ignored
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
 1 canary_codex_facts_redispatches canary:16 --scenario steer_carry --mutation codex_facts_redispatches

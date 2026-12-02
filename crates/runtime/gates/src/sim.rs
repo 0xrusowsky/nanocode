@@ -17,10 +17,11 @@ pub enum Mutation {
     ViewUnverified,
     RootsIgnored,
     RootsKept,
+    SeenIgnored,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -31,6 +32,7 @@ impl Mutation {
         Self::ViewUnverified,
         Self::RootsIgnored,
         Self::RootsKept,
+        Self::SeenIgnored,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Mutation {
             Self::ViewUnverified => "workspace_view_unverified",
             Self::RootsIgnored => "workspace_roots_ignored",
             Self::RootsKept => "workspace_roots_kept",
+            Self::SeenIgnored => "gates_seen_ignored",
         }
     }
 }

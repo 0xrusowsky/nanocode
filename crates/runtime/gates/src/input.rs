@@ -45,6 +45,25 @@ pub fn prompt_id(turn: &str) -> ClientId {
     client_id(InputClass::Prompt, &[turn.as_bytes()])
 }
 
+pub(crate) fn keyed_id(kind: &InputKind) -> Option<ClientId> {
+    match kind {
+        InputKind::Steer {
+            message_id: Some(message),
+        } => Some(client_id(InputClass::Steer, &[message.as_bytes()])),
+        InputKind::Edit { edit_id } => Some(client_id(InputClass::Edit, &[edit_id.as_bytes()])),
+        InputKind::AgentMessage(message) => {
+            let AgentMessageInput { from, message_id } = &**message;
+            message_id.as_ref().map(|message| {
+                client_id(
+                    InputClass::AgentMessage,
+                    &[from.as_bytes(), message.as_bytes()],
+                )
+            })
+        }
+        InputKind::Prompt | InputKind::Steer { message_id: None } | InputKind::Harness => None,
+    }
+}
+
 pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
     let mut bytes = Vec::new();
     put_text(&mut bytes, &input.turn);

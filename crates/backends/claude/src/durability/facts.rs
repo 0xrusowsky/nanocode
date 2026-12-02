@@ -187,6 +187,13 @@ impl ClaudeFacts {
         replied.await.map_err(|_| stopped())
     }
 
+    pub(crate) async fn holds(&self, input: nanocode_durability::facts::InputKind) -> Result<bool> {
+        self.run(move |owner| {
+            Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
+        })
+        .await?
+    }
+
     #[doc(hidden)]
     pub async fn read<R: Send + 'static>(
         &self,
