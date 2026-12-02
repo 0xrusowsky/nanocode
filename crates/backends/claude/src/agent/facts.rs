@@ -501,9 +501,11 @@ impl State {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
         };
+        let lasting = facts.read(crate::durability::ClaudeFold::lasting).await?;
         let decision = ClaudeDecision::Compacted {
             messages: self.typed_messages(replacement).await?,
             container: container.map(str::to_owned),
+            lasting: Box::new(lasting),
         };
         facts.decide(turn, decision).await?;
         let fact = Fact::ModelOut(ModelOut {

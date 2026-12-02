@@ -48,6 +48,8 @@ pub enum ClaudeDecision {
     Compacted {
         messages: Vec<Message>,
         container: Option<String>,
+        #[serde(default)]
+        lasting: Box<Lasting>,
     },
     Splice {
         from: u32,
@@ -122,12 +124,34 @@ pub struct ClaudeFold {
     tasks: Option<Value>,
     #[serde(default, skip_serializing_if = "CodeCalls::is_empty")]
     code_calls: CodeCalls,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continuing: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Open {
     turn: String,
     calls: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    start: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Lasting {
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    inputs: VecDeque<Queued>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    nested: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    abandoned: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<Open>,
+    #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
+    course: ClaudeCourse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tasks: Option<Value>,
+    #[serde(default, skip_serializing_if = "CodeCalls::is_empty")]
+    code_calls: CodeCalls,
 }
 
 pub(crate) struct Restored {
@@ -137,6 +161,7 @@ pub(crate) struct Restored {
     pub(crate) container: Option<String>,
     pub(crate) open: Option<(String, u32)>,
     pub(crate) model: Option<String>,
+    pub(crate) summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -170,6 +195,7 @@ enum Phase {
     Replacing {
         messages: Vec<Message>,
         container: Option<String>,
+        lasting: Box<Lasting>,
     },
     Tools {
         model_out: u64,
@@ -260,10 +286,15 @@ const fn is_thinking(block: &ContentBlock) -> bool {
     )
 }
 
+const SUMMARY_SEPARATOR: &str = "\n\n";
+
 fn summarized(summary: &str, messages: Vec<Message>) -> Vec<Message> {
     let mut packed = vec![Message::text(
         Role::User,
-        format!("{}\n\n{summary}", crate::agent::COMPACT_CONTINUED),
+        format!(
+            "{}{SUMMARY_SEPARATOR}{summary}",
+            crate::agent::COMPACT_CONTINUED
+        ),
     )];
     packed.extend(messages.into_iter().filter_map(|mut message| {
         message.content.retain(|block| !is_thinking(block));
@@ -501,7 +532,77 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .map(|template| template.request.model.clone()),
+            summary: self.summary(),
         }
+    }
+
+    fn summary(&self) -> Option<String> {
+        if !self.continuing {
+            return None;
+        }
+        let Some(Kept::Message(Message {
+            role: Role::User,
+            content,
+            output_config: None,
+        })) = self.messages.first()
+        else {
+            return None;
+        };
+        let [ContentBlock::Text { text, .. }] = content.as_slice() else {
+            return None;
+        };
+        text.strip_prefix(crate::agent::COMPACT_CONTINUED)?
+            .strip_prefix(SUMMARY_SEPARATOR)
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn lasting(&self) -> Lasting {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionForgetsLasting) {
+            return Lasting::default();
+        }
+        Lasting {
+            inputs: self.inputs.clone(),
+            nested: self.nested.clone(),
+            abandoned: self.abandoned.clone(),
+            open: self.open.clone(),
+            course: self.course.clone(),
+            tasks: self.tasks.clone(),
+            code_calls: self.code_calls.clone(),
+        }
+    }
+
+    fn last(&mut self, lasting: Lasting) {
+        let Lasting {
+            inputs,
+            nested,
+            abandoned,
+            open,
+            course,
+            tasks,
+            code_calls,
+        } = lasting;
+        self.inputs = inputs;
+        self.nested = nested;
+        self.abandoned = abandoned;
+        self.open = open.map(|open| Open { start: 0, ..open });
+        self.course = course;
+        self.tasks = tasks;
+        self.code_calls = code_calls;
+        self.continuing = true;
+    }
+
+    fn estimate(&self, messages: &[&Message]) -> u64 {
+        self.template.as_ref().map_or(0, |template| {
+            crate::agent::estimate_text_tokens(
+                &serde_json::json!({"system": template.request.system, "tools": template.request.tools, "messages": messages})
+                    .to_string(),
+            )
+        })
+    }
+
+    fn context_tokens(&self, kept: &[Kept]) -> u64 {
+        let messages = kept.iter().filter_map(Kept::message).collect::<Vec<_>>();
+        self.estimate(&messages)
     }
 
     pub(crate) fn queued(&self) -> impl Iterator<Item = &Message> {
@@ -614,6 +715,7 @@ impl ClaudeFold {
                 self.open = Some(Open {
                     turn: input.turn.clone(),
                     calls: 0,
+                    start: self.messages.len(),
                 });
             }
             return self.backend(seq, &decision);
@@ -664,6 +766,7 @@ impl ClaudeFold {
         self.carried(&response.id, response.container.as_ref());
         match std::mem::take(&mut self.phase) {
             Phase::Ready => {
+                self.continuing = false;
                 if let Some(open) = &mut self.open
                     && open.turn == out.turn
                 {
@@ -676,12 +779,14 @@ impl ClaudeFold {
             Phase::Replacing {
                 messages,
                 container,
+                lasting,
             } => {
                 self.messages = messages
                     .into_iter()
                     .map(|message| self.kept(message))
                     .collect();
                 self.container = container;
+                self.last(*lasting);
                 Ok(())
             }
             phase @ Phase::Tools { .. } => {
@@ -1082,12 +1187,14 @@ impl ClaudeFold {
                 ClaudeDecision::Compacted {
                     messages,
                     container,
+                    lasting,
                 },
                 Phase::Ready,
             ) => {
                 self.phase = Phase::Replacing {
                     messages: messages.clone(),
                     container: container.clone(),
+                    lasting: lasting.clone(),
                 };
                 Ok(())
             }
@@ -1313,6 +1420,7 @@ pub(crate) struct Standing {
     pub(crate) course: ClaudeCourse,
     pub(crate) effort_pin: crate::agent::EffortPin,
     pub(crate) active_context_tokens: u64,
+    pub(crate) tokens_anchor: u64,
     pub(crate) tasks: Option<Value>,
     pub(crate) code_rounds: Vec<Value>,
     pub(crate) code_omitted: u64,
@@ -1330,21 +1438,13 @@ impl ClaudeFold {
             ),
             _ => crate::agent::EffortPin::Unpinned,
         };
-        let active_context_tokens = self.template.as_ref().map_or(0, |template| {
-            let messages = self
-                .messages
-                .iter()
-                .filter_map(Kept::message)
-                .collect::<Vec<_>>();
-            crate::agent::estimate_text_tokens(
-                &serde_json::json!({"system": template.request.system, "tools": template.request.tools, "messages": messages})
-                    .to_string(),
-            )
-        });
         Standing {
             course: self.course.clone(),
             effort_pin,
-            active_context_tokens,
+            active_context_tokens: self.context_tokens(&self.messages),
+            tokens_anchor: self.open.as_ref().map_or(0, |open| {
+                self.context_tokens(self.messages.get(..open.start).unwrap_or_default())
+            }),
             tasks: self.tasks.clone(),
             code_rounds: self.code_calls.rounds.iter().cloned().collect(),
             code_omitted: self.code_calls.omitted,

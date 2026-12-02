@@ -1,4 +1,4 @@
-use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, Turn};
+use nanocode_gatelog::{ClientId, Committed, Content, Entry, Hash, InputClass, Turn};
 use serde_json::value::RawValue;
 
 use crate::extract::Extract;
@@ -14,6 +14,13 @@ impl Window {
         match self {
             Self::Turns(turns) => now.saturating_sub(turn) < turns,
         }
+    }
+}
+
+pub(crate) const fn client(entry: &Entry) -> bool {
+    match entry {
+        Entry::Input { class, .. } => !matches!(class, InputClass::Harness),
+        _ => false,
     }
 }
 
@@ -50,26 +57,19 @@ impl GateSession {
         self.flush().await
     }
 
-    async fn retained(&self, template: Hash) -> Result<Vec<Entry>, GatesError> {
+    async fn retained(&self) -> Result<Vec<Entry>, GatesError> {
         let writer = self.writer()?;
         let turn = writer.ordinal();
         let open: Vec<Entry> = writer
             .live()
             .entries()
             .iter()
-            .filter(|live| live.turn == turn)
-            .filter(|live| match &live.entry {
-                Entry::Summary(_) | Entry::Seen(_) | Entry::Close(_) => false,
-                Entry::Template(digest) => *digest != template,
-                _ => true,
-            })
+            .filter(|live| live.turn == turn && client(&live.entry))
             .map(|live| live.entry.clone())
             .collect();
         let mut retained = Vec::with_capacity(open.len());
         for mut entry in open {
-            if let Entry::Input { content, .. } | Entry::Result { content, .. } = &mut entry
-                && !matches!(content, Content::Workspace { .. })
-            {
+            if let Entry::Input { content, .. } = &mut entry {
                 *content = Content::Inline(self.bytes(content).await?);
             }
             retained.push(entry);
@@ -104,7 +104,7 @@ impl GateSession {
             self.writing()?.at_risk()?;
             self.flush().await?;
         }
-        let retained = self.retained(template).await?;
+        let retained = self.retained().await?;
         self.compact(template, &summary, retained).await
     }
 }

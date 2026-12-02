@@ -73,10 +73,11 @@ pub enum BackendFactsMutation {
     StandingUnrestored,
     ImagesKeptAsBlobs,
     ReceiptsBelowWindow,
+    CompactionForgetsLasting,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -95,6 +96,7 @@ impl BackendFactsMutation {
         Self::StandingUnrestored,
         Self::ImagesKeptAsBlobs,
         Self::ReceiptsBelowWindow,
+        Self::CompactionForgetsLasting,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -118,6 +120,7 @@ impl BackendFactsMutation {
             Self::StandingUnrestored => "standing_unrestored",
             Self::ImagesKeptAsBlobs => "images_kept_as_blobs",
             Self::ReceiptsBelowWindow => "receipts_below_window",
+            Self::CompactionForgetsLasting => "compaction_forgets_lasting",
         }
     }
 
@@ -923,6 +926,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         ),
         BackendFactsMutation::ReceiptsBelowWindow => (
             nanocode::claude::sim::Mutation::ReceiptsBelowWindow,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionForgetsLasting => (
+            nanocode::claude::sim::Mutation::CompactionForgetsLasting,
             nanocode_backend_codex::sim::Mutation::None,
         ),
         _ => (

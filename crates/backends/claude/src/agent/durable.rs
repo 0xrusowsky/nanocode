@@ -21,8 +21,16 @@ impl ClaudeBuilder {
             previous_message_id,
             container,
             model,
+            summary,
             ..
         } = restored;
+        let summary = match summary {
+            Some(summary) => {
+                messages.remove(0);
+                summary
+            }
+            None => String::new(),
+        };
         let unresolved = match (
             round.iter().any(|(_, result)| result.is_none()),
             messages.last(),
@@ -55,12 +63,18 @@ impl ClaudeBuilder {
                     .collect(),
             ));
         }
-        if messages.is_empty() && previous_message_id.is_none() && container.is_none() {
+        if messages.is_empty()
+            && summary.is_empty()
+            && previous_message_id.is_none()
+            && container.is_none()
+        {
             return self.restored_execution_policy(policy, None);
         }
         let snapshot = Snapshot {
             conversation: Conversation {
                 messages: messages.into_iter().map(HistoryMessage::from).collect(),
+                auto_compaction_suppressed: !summary.is_empty(),
+                summary,
                 previous_message_id,
                 container,
                 unresolved,
@@ -3334,6 +3348,7 @@ impl ClaudeBuilder {
             course,
             effort_pin,
             active_context_tokens,
+            tokens_anchor,
             tasks,
             code_rounds,
             code_omitted,
@@ -3344,6 +3359,7 @@ impl ClaudeBuilder {
         conversation.fallback_latch = course.fallback_latch;
         conversation.escalated = course.escalated;
         conversation.active_context_tokens = active_context_tokens;
+        conversation.tokens_anchor = tokens_anchor;
         conversation.tool_error_streak = course.tool_error_streak;
         conversation.code_calls = code_rounds
             .into_iter()

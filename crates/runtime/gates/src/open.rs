@@ -13,6 +13,7 @@ use nanocode_tool_host::effects::Recovered;
 use nanocode_workspace_fs::Digest as WorkspaceDigest;
 use serde_json::value::RawValue;
 
+use crate::compact::client;
 use crate::effects::Tools;
 use crate::extract::{Decided, Extract, Summarized};
 use crate::facts::FactState;
@@ -298,6 +299,9 @@ impl GateSession {
         let mut summarized: Option<Summarized> = None;
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
         for (at, entry) in entries {
+            if summarized.is_some() && !matches!(entry, Entry::Seen(_)) && !client(&entry) {
+                continue;
+            }
             match entry {
                 Entry::Input { class, content, .. } => {
                     let bytes = self.bytes(&content).await?;
