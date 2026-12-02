@@ -746,10 +746,11 @@ pub enum MemoryMutation {
     RestoredOwnersHeld,
     AdmittedBaseKept,
     CommittedKeysOwned,
+    ShelvedKeysWhole,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -777,6 +778,7 @@ impl MemoryMutation {
         Self::RestoredOwnersHeld,
         Self::AdmittedBaseKept,
         Self::CommittedKeysOwned,
+        Self::ShelvedKeysWhole,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -814,6 +816,7 @@ impl MemoryMutation {
             Self::RestoredOwnersHeld => "restored_owners_held",
             Self::AdmittedBaseKept => "admitted_base_kept",
             Self::CommittedKeysOwned => "committed_keys_owned",
+            Self::ShelvedKeysWhole => "shelved_keys_whole",
         }
     }
 
@@ -832,7 +835,7 @@ impl MemoryMutation {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
-            Self::CommittedKeysOwned => entry.case.slope.is_some(),
+            Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
             Self::RowsUnsplit => entry.case.row_bytes.is_some(),
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
@@ -920,7 +923,7 @@ impl MemoryMutation {
             | Self::MergedResident
             | Self::AdmittedBaseKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
-            Self::CommittedKeysOwned => &["SLOPE"],
+            Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
         }
@@ -938,7 +941,8 @@ impl MemoryMutation {
             | Self::ResumableReadsHistory
             | Self::BatchReadsDropped
             | Self::MergedResident
-            | Self::CommittedKeysOwned => ClaudeMutation::None,
+            | Self::CommittedKeysOwned
+            | Self::ShelvedKeysWhole => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -985,6 +989,7 @@ impl MemoryMutation {
             | Self::RestoredOwnersHeld
             | Self::AdmittedBaseKept
             | Self::CommittedKeysOwned => TurnLogMutation::None,
+            Self::ShelvedKeysWhole => TurnLogMutation::ShelvedKeysWhole,
         }
     }
 
@@ -1252,7 +1257,10 @@ impl Report {
     /// session keeps for each record it has written, when its agent is closed and reopened.
     fn slope_ppm(&self) -> Option<u64> {
         let (history, retained) = self.kept_first?;
-        let grown = self.history.checked_sub(history).filter(|grown| *grown > 0)?;
+        let grown = self
+            .history
+            .checked_sub(history)
+            .filter(|grown| *grown > 0)?;
         let kept = self.retained.saturating_sub(retained) as u128;
         u64::try_from(kept * 1_000_000 / grown as u128).ok()
     }
@@ -1284,7 +1292,11 @@ impl Report {
     /// share of it, breaches when its later half of reopens peaks more than a quarter above its
     /// earlier half: the heap may climb toward the budget, but must level off.
     fn grew(&self) -> bool {
-        let heaps = self.reopens.iter().map(|(_, heap)| *heap).collect::<Vec<_>>();
+        let heaps = self
+            .reopens
+            .iter()
+            .map(|(_, heap)| *heap)
+            .collect::<Vec<_>>();
         if self.plateau {
             let (early, late) = heaps.split_at(heaps.len() / 2);
             let (Some(early), Some(late)) = (early.iter().max(), late.iter().max()) else {
@@ -1931,7 +1943,10 @@ impl Model {
 
     /// Keeps every request body it answers, for a caller that reads what the agent sent.
     pub(crate) fn keeping(self) -> Self {
-        *self.kept.lock().expect("the kept bodies are never poisoned") = Some(Vec::new());
+        *self
+            .kept
+            .lock()
+            .expect("the kept bodies are never poisoned") = Some(Vec::new());
         self
     }
 
@@ -1961,8 +1976,17 @@ impl Model {
             .is_some()
     }
 
-    pub(crate) fn thinking_sized(mut self, thinking: (usize, usize), signature: (usize, usize), input: (usize, usize)) -> Self {
-        self.thought = Some(thought::Thought { thinking, signature, input });
+    pub(crate) fn thinking_sized(
+        mut self,
+        thinking: (usize, usize),
+        signature: (usize, usize),
+        input: (usize, usize),
+    ) -> Self {
+        self.thought = Some(thought::Thought {
+            thinking,
+            signature,
+            input,
+        });
         self
     }
 

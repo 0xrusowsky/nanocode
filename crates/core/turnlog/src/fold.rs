@@ -430,24 +430,106 @@ pub(crate) struct Plan {
     pub(crate) superseded: Vec<std::ops::Range<u64>>,
 }
 
+/// The owners of a placed row a fold keeps cold until its next snapshot, in key order. A key
+/// whose tail is an even run of at least 32 lowercase hex digits (a content key, such as
+/// c:<64 hex>) keeps its head once per shelf and its tail packed two digits to a byte: a long
+/// session places hundreds of such keys a turn, each of them about a hundred bytes as text.
 #[derive(Clone, Debug)]
 struct Shelf {
     bytes: Box<[u64]>,
-    ends: Box<[usize]>,
-    keys: Box<str>,
+    heads: Box<[Box<str>]>,
+    head: Box<[u32]>,
+    ends: Box<[u32]>,
+    tails: Box<[u8]>,
+}
+
+const PACKED_TAIL_DIGITS: usize = 32;
+
+fn hex_tail(key: &str) -> usize {
+    let digits = key
+        .bytes()
+        .rev()
+        .take_while(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        .count();
+    let digits = digits & !1;
+    if digits < PACKED_TAIL_DIGITS || crate::sim::mutated(crate::sim::Mutation::ShelvedKeysWhole) {
+        0
+    } else {
+        digits
+    }
+}
+
+fn nibble(digit: u8) -> u8 {
+    match digit {
+        b'0'..=b'9' => digit - b'0',
+        _ => digit - b'a' + 10,
+    }
 }
 
 impl Shelf {
-    fn key(&self, index: usize) -> &str {
-        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.keys[start..self.ends[index]]
+    fn new<'a>(owners: impl Iterator<Item = (&'a String, u64)>) -> Self {
+        let mut heads: Vec<Box<str>> = Vec::new();
+        let (mut head, mut ends, mut tails, mut bytes) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut previous: Option<&str> = None;
+        for (owner, full) in owners {
+            assert!(
+                previous.is_none_or(|previous| previous < owner.as_str()),
+                "a shelf takes its owners in key order"
+            );
+            previous = Some(owner);
+            let digits = hex_tail(owner);
+            let (kept, tail) = owner.split_at(owner.len() - digits);
+            let at = match heads.iter().position(|known| &**known == kept) {
+                Some(at) => at,
+                None => {
+                    heads.push(kept.into());
+                    heads.len() - 1
+                }
+            };
+            head.push(u32::try_from(at).expect("a shelf's heads fit in u32"));
+            for pair in tail.as_bytes().chunks_exact(2) {
+                tails.push(nibble(pair[0]) << 4 | nibble(pair[1]));
+            }
+            ends.push(u32::try_from(tails.len()).expect("a shelf's tails fit in u32"));
+            bytes.push(full);
+        }
+        Self {
+            bytes: bytes.into_boxed_slice(),
+            heads: heads.into_boxed_slice(),
+            head: head.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+            tails: tails.into_boxed_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn key_bytes(&self, index: usize) -> impl Iterator<Item = u8> + '_ {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |before| self.ends[before] as usize);
+        let tail = &self.tails[start..self.ends[index] as usize];
+        self.heads[self.head[index] as usize].bytes().chain(
+            tail.iter()
+                .flat_map(|byte| [byte >> 4, byte & 0x0f])
+                .map(|nibble| b"0123456789abcdef"[usize::from(nibble)]),
+        )
+    }
+
+    fn key(&self, index: usize) -> String {
+        let key = String::from_utf8(self.key_bytes(index).collect())
+            .expect("a shelved key decodes to the text it was shelved from");
+        key
     }
 
     fn position(&self, owner: &str) -> Result<usize, usize> {
-        let (mut low, mut high) = (0, self.ends.len());
+        let (mut low, mut high) = (0, self.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.key(middle).cmp(owner) {
+            match self.key_bytes(middle).cmp(owner.bytes()) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
                 std::cmp::Ordering::Equal => return Ok(middle),
@@ -457,9 +539,25 @@ impl Shelf {
     }
 
     fn holds_state(&self, state: &str) -> bool {
-        let prefix = format!("{state}\n");
+        let prefix = format!(
+            "{state}
+"
+        );
         let at = self.position(&prefix).unwrap_or_else(|at| at);
-        at < self.ends.len() && self.key(at).starts_with(&prefix)
+        at < self.len() && self.key_bytes(at).take(prefix.len()).eq(prefix.bytes())
+    }
+
+    fn held_bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of_val(&*self.bytes)
+            + size_of_val(&*self.head)
+            + size_of_val(&*self.ends)
+            + self.tails.len()
+            + self
+                .heads
+                .iter()
+                .map(|head| size_of::<Box<str>>() + head.len())
+                .sum::<usize>()
     }
 }
 
@@ -2077,19 +2175,19 @@ impl Fold {
             panic!("turn log shelved row {row}, which it did not place since the last snapshot");
         };
         assert!(
-            count == shelf.ends.len() as u64,
+            count == shelf.len() as u64,
             "turn log shelved {} owners of row {row}, which holds {count}",
-            shelf.ends.len()
+            shelf.len()
         );
         let section = Section { row, rows };
         for (index, bytes) in shelf.bytes.iter().enumerate() {
             let owner = shelf.key(index);
             assert!(
-                !self.owners.contains_key(owner),
+                !self.owners.contains_key(&owner),
                 "turn log owner {owner} is resident while its row {row} is shelved"
             );
             self.owners.insert(
-                owner.to_owned(),
+                owner,
                 Owner::Cold {
                     entry: Entry {
                         checkpoint: false,
@@ -2159,26 +2257,11 @@ impl Fold {
             if !clean || placed != Some(owners.len() as u64) {
                 continue;
             }
-            let mut keys = String::with_capacity(owners.iter().map(|(owner, _)| owner.len()).sum());
-            let mut ends = Vec::with_capacity(owners.len());
-            let mut bytes = Vec::with_capacity(owners.len());
-            for (owner, full) in owners {
-                keys.push_str(owner);
-                ends.push(keys.len());
-                bytes.push(full);
-            }
-            shelves.push((
-                row,
-                Shelf {
-                    bytes: bytes.into_boxed_slice(),
-                    ends: ends.into_boxed_slice(),
-                    keys: keys.into_boxed_str(),
-                },
-            ));
+            shelves.push((row, Shelf::new(owners.into_iter())));
         }
         for (row, shelf) in shelves {
-            for index in 0..shelf.ends.len() {
-                self.owners.remove(shelf.key(index));
+            for index in 0..shelf.len() {
+                self.owners.remove(&shelf.key(index));
             }
             self.shelved.insert(row, shelf);
         }
@@ -3607,7 +3690,12 @@ impl Fold {
         let groups = self.groups.len() * size_of::<(u64, (u64, u64))>();
         let retired = self.retired.len() * size_of::<(u128, Retired)>();
         let facts = self.facts.capacity() * size_of::<StoredFact>();
-        self.resident_bytes() + owners + pages + chains + groups + retired + facts
+        let shelved = self
+            .shelved
+            .values()
+            .map(|shelf| size_of::<u64>() + shelf.held_bytes())
+            .sum::<usize>();
+        self.resident_bytes() + owners + pages + chains + groups + retired + facts + shelved
     }
 
     #[must_use]

@@ -112,6 +112,7 @@ pub enum Mutation {
     FactRowsUnlisted,
     ReleasedBlobsEmpty,
     LinkerFlushesLines,
+    ShelvedKeysWhole,
     UnindexedInteriorsUnloaded,
 }
 
