@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nanocode_durability_core::{
     BlockRef, Decision, EffectResult, Fact, InputKind, Intent, IntentTarget, Marker, ModelOut,
@@ -279,6 +279,7 @@ impl GateSession {
             .collect();
         let mut state = FactState::default();
         let mut started: Option<String> = None;
+        let mut ungated: HashMap<(u64, u64), Intent<Box<RawValue>>> = HashMap::new();
         let mut summarized: Option<Summarized> = None;
         let mut facts: Vec<OwnedFact<Box<RawValue>>> = Vec::with_capacity(entries.len());
         for (at, entry) in entries {
@@ -304,9 +305,7 @@ impl GateSession {
                     }));
                     let model_out = facts.len() as u64;
                     state.output(call, &blocks);
-                    if !at.is_some_and(|at| gated.contains(&at)) {
-                        continue;
-                    }
+                    let effect = at.is_some_and(|at| gated.contains(&at));
                     for (index, block) in blocks.iter().enumerate() {
                         let Block::ToolUse { id, .. } = block else {
                             continue;
@@ -314,10 +313,7 @@ impl GateSession {
                         let Some(intended) = extract.intended(&blocks, index) else {
                             continue;
                         };
-                        if !tools.effect(&intended.tool).needs_row() {
-                            continue;
-                        }
-                        facts.push(Fact::Intent(Intent {
+                        let intent = Intent {
                             turn: Some(state.turn.clone()),
                             call_id: id.clone(),
                             tool: intended.tool,
@@ -325,7 +321,12 @@ impl GateSession {
                                 model_out,
                                 block: intended.block,
                             }),
-                        }));
+                        };
+                        if effect && tools.effect(&intent.tool).needs_row() {
+                            facts.push(Fact::Intent(intent));
+                        } else {
+                            ungated.insert((call, index as u64), intent);
+                        }
                     }
                 }
                 Entry::Result {
@@ -345,6 +346,9 @@ impl GateSession {
                         _ => extract.output(status, &bytes),
                     }
                     .map_err(GatesError::Facts)?;
+                    if let Some(intent) = ungated.remove(&(call, block)) {
+                        facts.push(Fact::Intent(intent));
+                    }
                     state.resulted.insert((call, block));
                     facts.push(Fact::EffectResult(EffectResult { call_id, output }));
                 }
