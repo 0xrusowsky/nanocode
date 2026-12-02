@@ -3,8 +3,8 @@ use std::time::Instant;
 
 use nanocode_bytes::Bytes;
 use nanocode_durability_core::{
-    BlockRef, Decision, DurableFold, EffectResult, Fact, FactLog, FoldError, Folded, Input,
-    InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Seen, TurnStatus,
+    BlockRef, Decision, DurableFold, EffectResult, Fact, FactLog, FactLogs, FoldError, Folded,
+    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Seen, TurnStatus,
     commit_fact, fold_facts,
 };
 use nanocode_gatelog::{AtRisk, Codec, Dictionary, Level, MemoryGates, ThinkingRetention};
@@ -307,21 +307,24 @@ async fn run(
 ) -> Run {
     let store = Arc::new(MemoryGates::new());
     let facts = GateFacts::new(config(store.clone(), codec, workspace));
-    let log = facts.log(SESSION);
-    let mut backend: Folded<Count> = fold_facts(&*log).await.unwrap();
-    let mut turn_log: Folded<Count> = fold_facts(&*log).await.unwrap();
+    let backend_log = facts.scoped(SESSION, true);
+    let turns_log = facts.scoped(SESSION, true);
+    let mut backend: Folded<Count> = fold_facts(&*backend_log).await.unwrap();
+    let mut turn_log: Folded<Count> = fold_facts(&*turns_log).await.unwrap();
     let started = Instant::now();
     for turn in 0..turns {
         for (writer, mut fact) in turn_facts(turn, shape, every) {
             match writer {
-                Writer::Turns => turn_log = commit_fact(&*log, turn_log, fact).await.unwrap().0,
+                Writer::Turns => {
+                    turn_log = commit_fact(&*turns_log, turn_log, fact).await.unwrap().0;
+                }
                 Writer::Backend => {
                     if let Fact::Intent(intent) = &mut fact
                         && let IntentTarget::ToolUse(block) = &mut intent.target
                     {
                         block.model_out = backend.seq();
                     }
-                    backend = commit_fact(&*log, backend, fact).await.unwrap().0;
+                    backend = commit_fact(&*backend_log, backend, fact).await.unwrap().0;
                 }
             }
         }

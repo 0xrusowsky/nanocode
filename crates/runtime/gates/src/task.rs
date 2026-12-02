@@ -9,6 +9,7 @@ use nanocode_sync::{Actor, AtomMap};
 
 use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
+use crate::facts::Frontier;
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy};
 
@@ -155,17 +156,19 @@ impl GateTask {
 
     pub(crate) async fn replay(
         &self,
+        reader: Frontier,
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<(Replay, u64), GatesError> {
         owned!(self, |session| session
-            .replayed(&*extract, &*tools, &keys)
+            .replayed(&reader, &*extract, &*tools, &keys)
             .await)
     }
 
     pub(crate) async fn append(
         &self,
+        reader: Frontier,
         after: u64,
         write: Append,
         extract: Arc<dyn Extract>,
@@ -173,7 +176,7 @@ impl GateTask {
         keys: Arc<AtomMap<String, Key>>,
     ) -> Result<(u64, u64), GatesError> {
         owned!(self, |session| session
-            .appended(after, write, &*extract, &*tools, &keys)
+            .appended(&reader, after, write, &*extract, &*tools, &keys)
             .await)
     }
 }

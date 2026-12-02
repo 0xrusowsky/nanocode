@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use nanocode_durability_core::{
     Append, Decision, Digest, Fact, FactLog, FactLogs, FactSink, FoldError, IntentTarget, Marker,
@@ -22,6 +22,14 @@ use crate::writer::{Batch, GateSession, GatesError, Policy};
 use nanocode_tool_host::effects::EffectClass;
 
 pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
+
+pub(crate) type Frontier = Arc<AtomicU64>;
+
+const UNREAD: u64 = u64::MAX;
+
+fn frontier() -> Frontier {
+    Arc::new(AtomicU64::new(UNREAD))
+}
 
 #[derive(Clone)]
 pub struct GateConfig {
@@ -99,6 +107,8 @@ pub(crate) struct FactSeq {
     digests: Vec<Digest>,
     blobs: BTreeMap<Digest, Box<RawValue>>,
     buffered: Vec<Appended>,
+    readers: Vec<Weak<AtomicU64>>,
+    trimmed: Option<u64>,
 }
 
 impl FactSeq {
@@ -112,6 +122,42 @@ impl FactSeq {
         self.blobs.retain(|digest, _| named.contains(digest));
         self.floor = through;
         self.retained = Retained::Compacted;
+    }
+
+    fn read_by(&mut self, reader: &Frontier) {
+        let known = self
+            .readers
+            .iter()
+            .any(|held| std::ptr::eq(held.as_ptr(), Arc::as_ptr(reader)));
+        if !known {
+            self.readers.push(Arc::downgrade(reader));
+        }
+    }
+
+    fn trim(&mut self) {
+        self.readers.retain(|reader| reader.strong_count() > 0);
+        let Some(through) = self
+            .readers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|reader| reader.load(Ordering::Acquire))
+            .filter(|seq| *seq != UNREAD)
+            .min()
+        else {
+            return;
+        };
+        let held = self.prefix.len() + self.tail.len();
+        self.prefix.retain(|(seq, _)| *seq > through);
+        self.tail.retain(|(seq, _)| *seq > through);
+        if self.prefix.len() + self.tail.len() == held {
+            return;
+        }
+        self.trimmed = Some(self.trimmed.map_or(through, |trimmed| trimmed.max(through)));
+        let mut named = HashSet::new();
+        for (_, fact) in &self.tail {
+            self.named(fact, &mut named);
+        }
+        self.blobs.retain(|digest, _| named.contains(digest));
     }
 
     fn named(&self, fact: &StoredFact, named: &mut HashSet<Digest>) {
@@ -321,8 +367,9 @@ impl GateSession {
             }) => {
                 self.reply(closing(&outcome)).await?;
                 self.published()?;
-                if let Some(through) = self.facts.compacted {
-                    self.log.compacted(through);
+                match self.facts.compacted {
+                    Some(through) => self.log.compacted(through),
+                    None => self.log.trim(),
                 }
                 self.facts.closed();
                 keys.update(nanocode_sync::Map::clear);
@@ -358,16 +405,18 @@ impl GateSession {
         self.log.digests.clear();
         self.log.blobs.clear();
         self.log.retained = Retained::Held;
+        self.log.trimmed = None;
         Ok(())
     }
 
     pub(crate) async fn replayed(
         &mut self,
+        reader: &Frontier,
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(Replay, u64), GatesError> {
-        if !matches!(self.log.retained, Retained::Held) {
+        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
         let facts = self
@@ -382,11 +431,14 @@ impl GateSession {
             facts,
             blobs: self.log.blobs.clone(),
         };
+        self.log.read_by(reader);
+        reader.store(self.log.last, Ordering::Release);
         Ok((replay, self.log.last))
     }
 
     pub(crate) async fn appended(
         &mut self,
+        reader: &Frontier,
         after: u64,
         write: Append,
         extract: &dyn Extract,
@@ -396,12 +448,18 @@ impl GateSession {
         if matches!(self.log.retained, Retained::Unread) {
             self.reopened(extract, tools, keys).await?;
         }
-        if after < self.log.floor || after > self.log.last {
+        let floor = self
+            .log
+            .trimmed
+            .map_or(self.log.floor, |trimmed| trimmed.max(self.log.floor));
+        if after < floor || after > self.log.last {
             return Err(GatesError::Store(StoreError::NotCommitted(format!(
-                "a fold at fact {after} appends to a gate log holding facts {} through {}; replay it",
-                self.log.floor, self.log.last
+                "a fold at fact {after} appends to a gate log holding facts {floor} through {}; replay it",
+                self.log.last
             ))));
         }
+        self.log.read_by(reader);
+        reader.store(after, Ordering::Release);
         let unseen: Vec<(u64, StoredFact)> = self
             .log
             .tail
@@ -577,6 +635,7 @@ pub struct GateFactLog {
     session: Session,
     task: OnceCell<GateTask>,
     last: AtomicU64,
+    frontier: Frontier,
     pub(crate) keys: Arc<AtomMap<String, Key>>,
 }
 
@@ -588,6 +647,7 @@ impl GateFactLog {
             session,
             task: OnceCell::new(),
             last: AtomicU64::new(0),
+            frontier: frontier(),
             keys: Arc::new(AtomMap::new()),
         }
     }
@@ -621,10 +681,11 @@ impl GateFactLog {
         .await
     }
 
-    async fn replayed(&self) -> Result<(Replay, u64), StoreError> {
+    async fn replayed(&self, reader: &Frontier) -> Result<(Replay, u64), StoreError> {
         let task = self.task().await.map_err(stored)?;
         let (replay, last) = task
             .replay(
+                Arc::clone(reader),
                 Arc::clone(&self.config.extract),
                 Arc::clone(&self.config.tools),
                 Arc::clone(&self.keys),
@@ -634,11 +695,37 @@ impl GateFactLog {
         self.last.store(last, Ordering::Release);
         Ok((replay, last))
     }
+
+    async fn appended(
+        &self,
+        reader: &Frontier,
+        after: u64,
+        write: Append,
+    ) -> Result<u64, StoreError> {
+        let task = self.task().await.map_err(stored)?;
+        let (seq, last) = task
+            .append(
+                Arc::clone(reader),
+                after,
+                write,
+                Arc::clone(&self.config.extract),
+                Arc::clone(&self.config.tools),
+                Arc::clone(&self.keys),
+            )
+            .await
+            .map_err(stored)?;
+        self.last.store(last, Ordering::Release);
+        Ok(seq)
+    }
 }
 
 impl FactLog for GateFactLog {
     fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
-        Box::pin(async move { self.replayed().await.map(|(replay, _)| replay) })
+        Box::pin(async move {
+            self.replayed(&self.frontier)
+                .await
+                .map(|(replay, _)| replay)
+        })
     }
 
     fn replay_head<'a>(
@@ -646,25 +733,43 @@ impl FactLog for GateFactLog {
         _family: &'a str,
         _format: u32,
     ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
-        Box::pin(self.replayed())
+        Box::pin(self.replayed(&self.frontier))
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
+        Box::pin(self.appended(&self.frontier, after, write))
+    }
+
+    fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+struct GateReader {
+    log: Arc<GateFactLog>,
+    frontier: Frontier,
+}
+
+impl FactLog for GateReader {
+    fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>> {
         Box::pin(async move {
-            let task = self.task().await.map_err(stored)?;
-            let (seq, last) = task
-                .append(
-                    after,
-                    write,
-                    Arc::clone(&self.config.extract),
-                    Arc::clone(&self.config.tools),
-                    Arc::clone(&self.keys),
-                )
+            self.log
+                .replayed(&self.frontier)
                 .await
-                .map_err(stored)?;
-            self.last.store(last, Ordering::Release);
-            Ok(seq)
+                .map(|(replay, _)| replay)
         })
+    }
+
+    fn replay_head<'a>(
+        &'a self,
+        _family: &'a str,
+        _format: u32,
+    ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
+        Box::pin(self.log.replayed(&self.frontier))
+    }
+
+    fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
+        Box::pin(self.log.appended(&self.frontier, after, write))
     }
 
     fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
@@ -707,7 +812,10 @@ impl GateFacts {
 
 impl FactLogs for GateFacts {
     fn scoped(&self, state: &str, _turns: bool) -> Arc<dyn FactLog> {
-        self.log(state)
+        Arc::new(GateReader {
+            log: self.log(state),
+            frontier: frontier(),
+        })
     }
 }
 
