@@ -24,6 +24,7 @@ impl ClaudeBuilder {
             summary,
             tokens,
             settled,
+            answer,
             ..
         } = restored;
         let summary = match summary {
@@ -40,7 +41,11 @@ impl ClaudeBuilder {
                 .len()
                 .checked_sub(2)
                 .and_then(|at| messages.get(at)),
-            (false, false) => None,
+            (false, false) => answer.as_ref().and_then(|_| messages.last()),
+        };
+        let (stop_reason, stop_details) = match answer {
+            Some((stop, details)) => (stop, details),
+            None => (StopReason::ToolUse, None),
         };
         let unresolved = match replayed {
             Some(assistant) => Some(Box::new(MessageResponse {
@@ -48,8 +53,8 @@ impl ClaudeBuilder {
                 role: Role::Assistant,
                 model: model.unwrap_or_default(),
                 content: assistant.content.clone(),
-                stop_reason: Some(StopReason::ToolUse),
-                stop_details: None,
+                stop_reason: Some(stop_reason),
+                stop_details,
                 usage: Usage {
                     input_tokens: match crate::sim::mutated(
                         crate::sim::Mutation::ResumeForgetsUsage,
@@ -1169,11 +1174,19 @@ impl State {
                 && let Some(index) = calls.checked_sub(1)
                 && !crate::sim::mutated(crate::sim::Mutation::UnresolvedReadReportedUnknown)
             {
-                let results = conversation.messages.pop();
+                let answered = conversation
+                    .messages
+                    .last()
+                    .is_some_and(|last| last.role() == Role::Assistant);
+                let results = if answered {
+                    None
+                } else {
+                    conversation.messages.pop()
+                };
                 let assistant = conversation.messages.pop();
                 assert!(
-                    results.is_some() && assistant.is_some(),
-                    "an unresolved round ends the restored conversation"
+                    (answered || results.is_some()) && assistant.is_some(),
+                    "an unresolved round or a final answer ends the restored conversation"
                 );
                 cursor.index = index;
                 cursor.unresolved = Some((index, *round));

@@ -15,7 +15,7 @@ use serde_json::{Value, value::RawValue};
 use super::Referenced;
 use crate::agent::RenderPolicy;
 use crate::{
-    ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role,
+    ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role, StopReason,
     ToolResultContent,
 };
 
@@ -138,13 +138,17 @@ pub struct ClaudeFold {
     unplaced: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Answered {
     at: usize,
     tools: bool,
     tokens: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     coursed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_details: Option<Value>,
 }
 
 pub(crate) enum SteerReceipt<'a> {
@@ -190,6 +194,7 @@ pub(crate) struct Restored {
     pub(crate) summary: Option<String>,
     pub(crate) tokens: u64,
     pub(crate) settled: bool,
+    pub(crate) answer: Option<(StopReason, Option<Value>)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -575,14 +580,29 @@ impl ClaudeFold {
                 .as_ref()
                 .map(|template| template.request.model.clone()),
             summary: self.summary(),
-            tokens: self.answered.map_or(0, |answered| answered.tokens),
+            tokens: self.answered.as_ref().map_or(0, |answered| answered.tokens),
             settled: self.settled(),
+            answer: self
+                .final_answer()
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FinalAnswerAsked)),
         }
+    }
+
+    fn final_answer(&self) -> Option<(StopReason, Option<Value>)> {
+        if !matches!(self.phase, Phase::Ready)
+            || self.open.as_ref().is_none_or(|open| open.calls == 0)
+        {
+            return None;
+        }
+        let answered = self.answered.as_ref().filter(|answered| {
+            !answered.tools && !answered.coursed && self.messages.len() == answered.at + 1
+        })?;
+        Some((answered.stop?, answered.stop_details.clone()))
     }
 
     fn settled(&self) -> bool {
         matches!(self.phase, Phase::Ready)
-            && self.answered.is_some_and(|answered| {
+            && self.answered.as_ref().is_some_and(|answered| {
                 answered.tools
                     && !answered.coursed
                     && self.messages.len() == answered.at + SETTLED_ROUND
@@ -590,7 +610,10 @@ impl ClaudeFold {
     }
 
     fn replays(&self) -> bool {
-        self.open.is_some() && (matches!(self.phase, Phase::Tools { .. }) || self.settled())
+        self.open.is_some()
+            && (matches!(self.phase, Phase::Tools { .. })
+                || self.settled()
+                || self.final_answer().is_some())
     }
 
     fn summary(&self) -> Option<String> {
@@ -663,7 +686,7 @@ impl ClaudeFold {
     }
 
     fn context(&self) -> u64 {
-        match self.answered {
+        match &self.answered {
             Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
                 let last = self.messages.last().and_then(Kept::message);
                 answered.tokens.saturating_add(last.map_or(0, |last| {
@@ -896,6 +919,8 @@ impl ClaudeFold {
                         .saturating_add(usage.cache_creation_input_tokens)
                         .saturating_add(usage.output_tokens),
                     coursed: false,
+                    stop: response.stop_reason,
+                    stop_details: response.stop_details,
                 });
                 if let Some(open) = &mut self.open
                     && open.turn == out.turn

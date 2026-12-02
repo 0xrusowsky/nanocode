@@ -60,6 +60,7 @@ pub enum Mutation {
     FactsChildInMemory,
     FactsRedispatches,
     FactsReconcileIgnored,
+    FinalAnswerAsked,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
