@@ -142,6 +142,10 @@ impl ModelRun {
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
                     sent: sent.full().clone(),
+                    turn: execution_steps
+                        .as_ref()
+                        .map(|steps| steps.operation_id().to_owned())
+                        .unwrap_or_default(),
                     render: facts
                         .keeps_only_facts()
                         .then(|| {

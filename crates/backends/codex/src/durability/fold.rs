@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use nanocode_durability_core::{
-    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, Intent,
-    IntentTarget, ModelOut, Seen,
+    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind,
+    Intent, IntentTarget, ModelOut, Seen,
 };
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
@@ -296,6 +296,10 @@ impl CodexFold {
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
+        if matches!(input.kind, InputKind::Harness) {
+            let decision: CodexDecision = decode(seq, "harness decision", input.value)?;
+            return self.backend(seq, &decision);
+        }
         let prompt: Prompt = decode(seq, "prompt", input.value)?;
         match text_content(&prompt.instruction) {
             Some(content) => {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::durability::{CodexDecision, CodexFacts};
 use nanocode_durability::facts::{
-    Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact,
+    Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact,
 };
 use nanocode_tool_host::contract::ToolOutputWire;
 
@@ -11,8 +11,25 @@ fn raw(value: &impl Serialize) -> Result<Box<RawValue>> {
     })
 }
 
-const fn decided(decision: CodexDecision) -> OwnedFact<CodexDecision> {
-    Fact::Decision(Decision::Backend(decision))
+fn decided(
+    facts: &CodexFacts,
+    turn: &str,
+    decision: CodexDecision,
+) -> Result<OwnedFact<CodexDecision>> {
+    Ok(match decision {
+        CodexDecision::Template { .. } | CodexDecision::Render(_) => {
+            Fact::Decision(Decision::Backend(decision))
+        }
+        decision if facts.keeps_only_facts() => Fact::Input(Input {
+            turn: turn.to_owned(),
+            kind: InputKind::Harness,
+            value: raw(&decision)?,
+            metadata: raw(&())?,
+            hand: None,
+            first: None,
+        }),
+        decision => Fact::Decision(Decision::Backend(decision)),
+    })
 }
 
 fn same(left: &ResponseItem, right: &ResponseItem) -> bool {
@@ -52,6 +69,7 @@ pub(super) struct FactRequest {
     pub(super) prefix: Arc<[ResponseItem]>,
     pub(super) sent: ResponseHistory,
     pub(super) render: Option<(RenderTemplate, u64)>,
+    pub(super) turn: String,
 }
 
 pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Result<()> {
@@ -61,6 +79,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         prefix,
         sent,
         render,
+        turn,
     } = request;
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
@@ -107,21 +126,36 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             request: raw(&template)?,
             tool_output_tokens,
         };
-        facts.commit(decided(decision)).await?;
+        facts.commit(decided(facts, &turn, decision)?).await?;
     }
     if synced.prefix {
         facts
-            .commit(decided(CodexDecision::Prefix(prefix.to_vec())))
+            .commit(decided(
+                facts,
+                &turn,
+                CodexDecision::Prefix(prefix.to_vec()),
+            )?)
             .await?;
     }
-    if let Some((template, _, turn)) = render {
+    let turn_id = turn.clone();
+    if let Some((template, _, logical)) = render {
         if synced.render.0 {
             facts
-                .commit(decided(CodexDecision::Render(Box::new(template))))
+                .commit(decided(
+                    facts,
+                    &turn,
+                    CodexDecision::Render(Box::new(template)),
+                )?)
                 .await?;
         }
         if synced.render.1 {
-            facts.commit(decided(CodexDecision::LogicalTurn(turn))).await?;
+            facts
+                .commit(decided(
+                    facts,
+                    &turn_id,
+                    CodexDecision::LogicalTurn(logical),
+                )?)
+                .await?;
         }
     }
     if synced.from == synced.to && synced.ready {
@@ -130,7 +164,9 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 .iter()
                 .map(|item| (*item).clone())
                 .collect();
-            facts.commit(decided(CodexDecision::Items(items))).await?;
+            facts
+                .commit(decided(facts, &turn, CodexDecision::Items(items))?)
+                .await?;
         }
         return Ok(());
     }
@@ -142,7 +178,10 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
             .map(|item| (*item).clone())
             .collect(),
     };
-    facts.commit(decided(decision)).await.map(drop)
+    facts
+        .commit(decided(facts, &turn, decision)?)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn fact_model(

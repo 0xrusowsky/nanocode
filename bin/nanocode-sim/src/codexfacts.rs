@@ -1,5 +1,7 @@
 use nanocode_backend_codex::durability::CodexFold;
-use nanocode_durability_core::{Decision, Digest, Fact, FoldError, Folded, Marker, StoredFact};
+use nanocode_durability_core::{
+    Decision, Digest, Fact, FoldError, Folded, InputKind, Marker, StoredFact,
+};
 use serde_json::Value;
 
 const RESPONSE_PREFIX: &str = "resp_carry";
@@ -57,7 +59,15 @@ pub async fn check(
     if let Some(kinds) = drop_decision
         && let Some(at) = facts
             .iter()
-            .position(|(_, fact)| matches!(fact, Fact::Decision(Decision::Backend(decision)) if kinds.iter().any(|kind| decision.get().starts_with(kind))))
+            .position(|(_, fact)| match fact {
+                Fact::Decision(Decision::Backend(decision)) => {
+                    kinds.iter().any(|kind| decision.get().starts_with(kind))
+                }
+                Fact::Input(input) if matches!(input.kind, InputKind::Harness) => {
+                    matches!(&input.value, nanocode_durability_core::Value::Inline(json) if kinds.iter().any(|kind| json.get().starts_with(kind)))
+                }
+                _ => false,
+            })
     {
         facts.remove(at);
     }
