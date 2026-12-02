@@ -67,14 +67,14 @@ const HEX_DIGITS: u64 = 2;
 
 const TAIL: i64 = -(CHECK_BYTES as i64);
 
-fn int(columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
+pub(crate) fn int(columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
     std::str::from_utf8(present(columns, at)?)
         .ok()
         .and_then(|text| text.parse().ok())
         .ok_or_else(|| invalid(format!("a mws row's column {at} is not an integer")))
 }
 
-fn blob<'c>(
+pub(crate) fn blob<'c>(
     rows: Rows,
     columns: &[Option<&'c [u8]>],
     at: usize,

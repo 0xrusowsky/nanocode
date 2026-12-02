@@ -6,6 +6,7 @@ mod dictionary;
 mod gate;
 mod live;
 mod memory;
+mod shard;
 mod sql;
 mod sqlite;
 mod store;
@@ -24,6 +25,7 @@ pub use gate::{
 };
 pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
+pub use shard::{Flushed, ShardGates, ShardPolicy};
 pub use sql::{Retire, SqlGates};
 pub use store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Resolution, Session, Tip, check,

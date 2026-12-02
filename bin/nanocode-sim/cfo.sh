@@ -717,6 +717,9 @@ default_table='
 1 canary_write_set_workspace_roots_kept canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_roots_kept
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
+1 write_set_shard pass --scenario write_set --subject shard
+1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
+1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame
 # write_set records and disk
 1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
 1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail

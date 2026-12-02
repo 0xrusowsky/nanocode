@@ -330,6 +330,23 @@ pub const fn var_len(mut value: u64) -> usize {
     len
 }
 
+pub(crate) fn take_var(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0_u64;
+    let mut shift = 0;
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if shift >= u64::BITS {
+            return None;
+        }
+        value |= u64::from(byte & VARINT_LOW as u8) << shift;
+        if byte & VARINT_MORE == 0 {
+            return Some(value);
+        }
+        shift += VARINT_PAYLOAD_BITS;
+    }
+}
+
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_var(out, bytes.len() as u64);
     out.extend_from_slice(bytes);

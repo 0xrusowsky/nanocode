@@ -10,16 +10,20 @@ pub enum Mutation {
     SqlFenceUnchecked,
     SqlGateSplit,
     ClosedThinkingWritten,
+    ShardAcksBeforeFlush,
+    ShardRowPerFrame,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
         Self::SqlFenceUnchecked,
         Self::SqlGateSplit,
         Self::ClosedThinkingWritten,
+        Self::ShardAcksBeforeFlush,
+        Self::ShardRowPerFrame,
     ];
 
     #[must_use]
@@ -32,6 +36,8 @@ impl Mutation {
             Self::SqlFenceUnchecked => "sql_fence_unchecked",
             Self::SqlGateSplit => "sql_gate_split",
             Self::ClosedThinkingWritten => "closed_thinking_written",
+            Self::ShardAcksBeforeFlush => "shard_acks_before_flush",
+            Self::ShardRowPerFrame => "shard_row_per_frame",
         }
     }
 
