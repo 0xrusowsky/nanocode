@@ -61,18 +61,20 @@ pub enum Mutation {
     ExecUngated,
     FoldResumeReadmits,
     CompactionIgnored,
+    CompactionFlushed,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
     JournalOnStore,
 }
 
-pub const ALL: [Mutation; 9] = [
+pub const ALL: [Mutation; 10] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
     Mutation::ExecUngated,
     Mutation::FoldResumeReadmits,
     Mutation::CompactionIgnored,
+    Mutation::CompactionFlushed,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
     Mutation::JournalOnStore,
@@ -89,7 +91,8 @@ impl Mutation {
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
-            | Self::CompactionIgnored => self.gates().name(),
+            | Self::CompactionIgnored
+            | Self::CompactionFlushed => self.gates().name(),
         }
     }
 
@@ -101,7 +104,7 @@ impl Mutation {
             | Self::ExecUngated
             | Self::ResumeEstimatesContext => Invariant::D3,
             Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
-            Self::CompactionIgnored => Invariant::D7,
+            Self::CompactionIgnored | Self::CompactionFlushed => Invariant::D7,
             Self::JournalOnStore => Invariant::D6,
         }
     }
@@ -112,6 +115,7 @@ impl Mutation {
             Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
             Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
+            Self::CompactionFlushed => nanocode_gates::sim::Mutation::CompactionFlushed,
             Self::ExecUngated
             | Self::FoldResumeReadmits
             | Self::ResumeEstimatesContext
@@ -130,6 +134,7 @@ impl Mutation {
             | Self::RecoverSkipped
             | Self::ExecUngated
             | Self::CompactionIgnored
+            | Self::CompactionFlushed
             | Self::JournalOnStore => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -143,6 +148,7 @@ impl Mutation {
             | Self::ExecUngated
             | Self::FoldResumeReadmits
             | Self::CompactionIgnored
+            | Self::CompactionFlushed
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage => nanocode_durability::sim::Mutation::None,
         }
@@ -807,7 +813,7 @@ fn reference(
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
         let compactions = u64::from(plan.compact.is_some_and(|(at, _)| at == turn as u64));
-        if commits != batches + 2 * compactions + 1 {
+        if commits != batches + compactions + 1 {
             run.fail(
                 Invariant::D7,
                 format!(

@@ -52,7 +52,14 @@ impl GateSession {
         retained: Vec<Entry>,
     ) -> Result<Committed, GatesError> {
         let seen = self.seen_window()?;
-        self.writing()?.compact(template, summary, retained, seen)?;
+        let missing = self.writer()?.carried_chunks();
+        let bodies = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.plain_chunks(&missing).await?
+        };
+        self.writing()?
+            .compact(template, summary, retained, seen, &bodies)?;
         self.flush().await
     }
 
@@ -99,7 +106,10 @@ impl GateSession {
             .pending()
             .iter()
             .any(|entry| entry.content().is_some());
-        if unplaced && *writer.turn() == Turn::Pending {
+        if unplaced
+            && *writer.turn() == Turn::Pending
+            && crate::sim::mutated(crate::sim::Mutation::CompactionFlushed)
+        {
             self.writing()?.at_risk()?;
             self.flush().await?;
         }

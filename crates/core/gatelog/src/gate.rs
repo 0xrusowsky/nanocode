@@ -450,12 +450,77 @@ impl Writer {
         self.send(Kind::Reply, Turn::Replied { seq })
     }
 
+    fn carried(&self) -> impl Iterator<Item = &Entry> {
+        self.pending.entries.iter().filter(|entry| {
+            matches!(entry, Entry::Input { class, .. } if *class != InputClass::Harness)
+        })
+    }
+
+    #[must_use]
+    pub fn carried_chunks(&self) -> Vec<Hash> {
+        let mut missing = Vec::new();
+        for entry in self.carried() {
+            let Some(Content::Chunks { chunks, .. }) = entry.content() else {
+                continue;
+            };
+            for chunk in chunks {
+                if !self.pending.rows.iter().any(|row| row.hash == chunk.hash)
+                    && !missing.contains(&chunk.hash)
+                {
+                    missing.push(chunk.hash);
+                }
+            }
+        }
+        missing
+    }
+
+    fn carried_bytes(
+        &self,
+        content: &Content,
+        bodies: &[ChunkRow],
+    ) -> Result<Option<Vec<u8>>, WriterError> {
+        let unresolved = || WriterError::Unresolved(content.clone());
+        match content {
+            Content::Inline(bytes) => Ok(Some(bytes.clone())),
+            Content::Same { seq, entry } => {
+                let first = if *seq == self.next_seq() {
+                    usize::try_from(*entry)
+                        .ok()
+                        .and_then(|entry| self.pending.entries.get(entry))
+                        .and_then(Entry::content)
+                } else {
+                    Some(self.live.resolve(content))
+                };
+                match first {
+                    Some(Content::Inline(bytes)) => Ok(Some(bytes.clone())),
+                    _ => Err(unresolved()),
+                }
+            }
+            Content::Chunks { chunks, .. } => {
+                let mut bytes = Vec::new();
+                for chunk in chunks {
+                    let row = self
+                        .pending
+                        .rows
+                        .iter()
+                        .chain(bodies)
+                        .find(|row| row.hash == chunk.hash)
+                        .ok_or_else(unresolved)?;
+                    bytes.extend_from_slice(&row.body);
+                }
+                Ok(Some(bytes))
+            }
+            Content::Workspace { .. } => Ok(None),
+        }
+    }
+
     pub fn compact(
         &mut self,
         template: Hash,
         summary: &[u8],
         retained: Vec<Entry>,
         seen: Vec<(u64, ClientId)>,
+        bodies: &[ChunkRow],
     ) -> Result<&Encoded, WriterError> {
         self.idle()?;
         let then = match self.turn {
@@ -468,10 +533,16 @@ impl Writer {
                 }));
             }
         };
-        if let Some(content) = self.pending.entries.iter().find_map(Entry::content) {
-            return Err(WriterError::Unresolved(content.clone()));
-        }
-        let carried = std::mem::take(&mut self.pending.entries);
+        let carried = self
+            .carried()
+            .map(|entry| {
+                let bytes = match entry.content() {
+                    Some(content) => self.carried_bytes(content, bodies)?,
+                    None => None,
+                };
+                Ok((entry.clone(), bytes))
+            })
+            .collect::<Result<Vec<_>, WriterError>>()?;
         let seq = self.next_seq();
         let mut index = ContentIndex::default();
         let mut rows = Vec::new();
@@ -511,10 +582,18 @@ impl Writer {
             }
             entries.push(entry);
         }
-        entries.extend(carried);
+        for (mut entry, bytes) in carried {
+            if let (Entry::Input { content, .. }, Some(bytes)) = (&mut entry, bytes) {
+                *content = place(&bytes, entries.len(), &mut rows);
+            }
+            entries.push(entry);
+        }
         entries.push(Entry::Seen(seen));
-        self.pending.entries = entries;
-        self.pending.rows = rows;
+        self.pending = Pending {
+            entries,
+            rows,
+            cost: 0,
+        };
         self.send(Kind::Compaction, then)
     }
 

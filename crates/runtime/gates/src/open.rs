@@ -5,8 +5,8 @@ use nanocode_durability_core::{
     Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus,
 };
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, Key, Kind, LiveContext, Outcome, Status,
-    Turn, ValueKind, chunk_body,
+    Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, Hash, Key, Kind, LiveContext, Outcome,
+    Status, Turn, ValueKind, chunk_body,
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
@@ -142,36 +142,51 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
 }
 
 impl GateSession {
+    pub(crate) async fn plain_chunks(&self, hashes: &[Hash]) -> Result<Vec<ChunkRow>, GatesError> {
+        let live = self.live()?;
+        let keys = hashes
+            .iter()
+            .map(|hash| {
+                live.chunk(hash).ok_or_else(|| {
+                    GatesError::Facts("a chunk is outside the live context".to_owned())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bodies = Bodies { rows: Vec::new() };
+        self.chunks(&keys, &mut bodies).await?;
+        let live = self.live()?;
+        bodies
+            .rows
+            .into_iter()
+            .map(|(key, body)| {
+                let row = ChunkRow {
+                    hash: key.hash,
+                    body,
+                };
+                chunk_body(&row, live.compressed(key.seq))
+                    .map(|body| ChunkRow {
+                        hash: key.hash,
+                        body,
+                    })
+                    .map_err(|error| GatesError::Facts(error.to_string()))
+            })
+            .collect()
+    }
+
     pub(crate) async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
         let live = self.live()?;
         match live.resolve(content) {
             Content::Inline(bytes) => Ok(bytes.clone()),
             Content::Chunks { chunks, .. } => {
-                let keys = chunks
-                    .iter()
-                    .map(|chunk| {
-                        live.chunk(&chunk.hash).ok_or_else(|| {
-                            GatesError::Facts("a chunk is outside the live context".to_owned())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut bodies = Bodies { rows: Vec::new() };
-                self.chunks(&keys, &mut bodies).await?;
-                let live = self.live()?;
+                let hashes: Vec<Hash> = chunks.iter().map(|chunk| chunk.hash).collect();
+                let rows = self.plain_chunks(&hashes).await?;
                 let mut bytes = Vec::new();
                 for chunk in chunks {
-                    let (key, body) = bodies
-                        .rows
+                    let row = rows
                         .iter()
-                        .find(|(key, _)| key.hash == chunk.hash)
+                        .find(|row| row.hash == chunk.hash)
                         .ok_or_else(|| GatesError::Facts("a chunk row is missing".to_owned()))?;
-                    let row = ChunkRow {
-                        hash: key.hash,
-                        body: body.clone(),
-                    };
-                    let plain = chunk_body(&row, live.compressed(key.seq))
-                        .map_err(|error| GatesError::Facts(error.to_string()))?;
-                    bytes.extend_from_slice(&plain);
+                    bytes.extend_from_slice(&row.body);
                 }
                 Ok(bytes)
             }

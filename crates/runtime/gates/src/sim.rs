@@ -18,10 +18,11 @@ pub enum Mutation {
     RootsIgnored,
     RootsKept,
     SeenIgnored,
+    CompactionFlushed,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -33,6 +34,7 @@ impl Mutation {
         Self::RootsIgnored,
         Self::RootsKept,
         Self::SeenIgnored,
+        Self::CompactionFlushed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -48,6 +50,7 @@ impl Mutation {
             Self::RootsIgnored => "workspace_roots_ignored",
             Self::RootsKept => "workspace_roots_kept",
             Self::SeenIgnored => "gates_seen_ignored",
+            Self::CompactionFlushed => "runtime_compaction_flushed",
         }
     }
 }
