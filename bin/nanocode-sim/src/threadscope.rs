@@ -149,7 +149,7 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 23] = [
     ),
 ];
 
-const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [
+const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
     (
         "agent_reopen_reads_history",
         ClaudeMutation::AgentReopenReadsHistory,
@@ -162,6 +162,7 @@ const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [
         "first_turn_rehydrates_conversation",
         ClaudeMutation::FirstTurnRehydratesConversation,
     ),
+    ("kept_tools_stay_static", ClaudeMutation::KeptToolsStayStatic),
 ];
 
 const DURABILITY_MUTATIONS: [(&str, DurabilityMutation); 1] = [(

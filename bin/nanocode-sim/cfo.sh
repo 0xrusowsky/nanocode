@@ -821,6 +821,7 @@ default_table='
 1 canary_thread_scope_stored_never_pruned canary:16:1:2 --scenario thread_scope --mutation stored_never_pruned
 1 canary_thread_scope_pruned_before_cached canary:16:1:2 --scenario thread_scope --mutation pruned_before_cached
 1 canary_thread_scope_first_turn_rehydrates_conversation canary:16:1:2 --scenario thread_scope --mutation first_turn_rehydrates_conversation
+1 canary_thread_scope_kept_tools_stay_static canary:16:1:2 --scenario thread_scope --mutation kept_tools_stay_static
 1 canary_thread_scope_turn_rereads_session canary:16:1:2 --scenario thread_scope --mutation turn_rereads_session
 1 canary_thread_scope_stored_key_reads_old_sections canary:16:1:2 --scenario thread_scope --mutation stored_key_reads_old_sections
 1 canary_thread_scope_segment_ends_ignored canary:16:1:2 --scenario thread_scope --mutation segment_ends_ignored

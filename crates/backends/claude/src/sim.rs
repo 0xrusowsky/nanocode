@@ -33,6 +33,7 @@ pub enum Mutation {
     RecordsUnkept,
     FoldResumeReadmits,
     CodeCallsDropped,
+    KeptToolsStayStatic,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
