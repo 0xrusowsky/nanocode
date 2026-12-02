@@ -318,6 +318,11 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         None
     }
 
+    #[doc(hidden)]
+    fn journals_continuation(&self) -> bool {
+        true
+    }
+
     /// Record keys the last load read from the store, taken once.
     #[doc(hidden)]
     fn take_stored_records(&self) -> Option<std::collections::HashSet<String>> {

@@ -666,6 +666,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
         paging: Slot::default(),
+        held: Slot::default(),
         memory_budget,
         conversation: Desk::spawn(restored.conversation)?,
         round_boundary: Atom::new(round_boundary),

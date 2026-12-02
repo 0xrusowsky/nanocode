@@ -3778,6 +3778,7 @@ struct State {
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
+    held: Slot<durable::Cursor>,
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,

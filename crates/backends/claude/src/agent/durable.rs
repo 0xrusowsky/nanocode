@@ -248,7 +248,7 @@ struct Loaded {
     selected: HashSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cursor {
     #[serde(skip)]
@@ -712,9 +712,21 @@ impl State {
             .as_deref()
             .expect("a Claude continuation loads only under a policy");
         let mut conversation = None;
-        let cursor = match policy.continuation_paged(operation.clone()).await {
-            Ok(Some(continuation)) => self
+        let held = self.held_cursor(&operation);
+        let continuation = match held {
+            Some(held) => Ok(Some(Err(held))),
+            None => policy
+                .continuation_paged(operation.clone())
+                .await
+                .map(|continuation| continuation.map(Ok)),
+        };
+        let cursor = match continuation {
+            Ok(Some(Ok(continuation))) => self
                 .continued(policy, &operation, continuation, &mut conversation)
+                .await
+                .map(Some),
+            Ok(Some(Err(held))) => self
+                .resume_cursor(policy, &operation, held, &mut conversation)
                 .await
                 .map(Some),
             Ok(None) => self
@@ -755,6 +767,24 @@ impl State {
                 .chain(std::mem::take(&mut cursor.pending))
                 .collect();
         }
+        self.resume_cursor(policy, operation, cursor, restored)
+            .await
+    }
+
+    fn held_cursor(&self, operation: &str) -> Option<Cursor> {
+        let held = self.held.take()?;
+        let resumed = (held.operation.as_deref() == Some(operation)).then(|| held.clone());
+        self.held.put(held);
+        resumed
+    }
+
+    async fn resume_cursor(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        operation: &str,
+        mut cursor: Cursor,
+        restored: &mut Option<Conversation>,
+    ) -> Result<Cursor> {
         cursor.recovered_code_index = Some(cursor.index);
 
         if cursor.model_receipt_start.is_none() {
@@ -955,6 +985,12 @@ impl State {
             .is_some_and(|policy| policy.pages_messages())
     }
 
+    fn journals_continuation(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_none_or(|policy| policy.journals_continuation())
+    }
+
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
         if self.persists(cursor) {
             cursor.pending = pending.to_vec();
@@ -972,7 +1008,17 @@ impl State {
             cursor.tool_search = false;
         }
 
-        if self.persists(cursor) {
+        if self.persists(cursor) && !self.journals_continuation() {
+            let mut snapshot = self.snapshot(conversation).await?;
+            snapshot.context = None;
+            let mut held = cursor.clone();
+            held.snapshot = snapshot;
+            if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                drop(self.held.put(held));
+            }
+            journal.operation.clone_from(&cursor.operation);
+            self.persistence_ready.notify_waiters();
+        } else if self.persists(cursor) {
             cursor.snapshot = self.snapshot(&Conversation::default()).await?;
             cursor.snapshot.context = None;
             cursor.snapshot.conversation = std::mem::take(conversation);
@@ -1132,6 +1178,20 @@ impl State {
         policy: &Arc<dyn ClaudeExecutionPolicy>,
         result: &Result<TurnResult>,
     ) -> Result<(EncodedState, Settlement)> {
+        if !policy.journals_continuation() {
+            let settlement = settlement_of(result, None)?;
+            if !matches!(settlement, Settlement::FailAttempt(_)) {
+                drop(self.held.take());
+            }
+            let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
+            return Ok((
+                EncodedState {
+                    json,
+                    records: Vec::new(),
+                },
+                settlement,
+            ));
+        }
         let mut snapshot = self.snapshot(&Conversation::default()).await?;
         snapshot.conversation = std::mem::take(conversation);
         let mut paging = self.paging.take().unwrap_or_default();
@@ -1140,21 +1200,13 @@ impl State {
         self.paging.put(paging);
         *conversation = snapshot.conversation;
         let checkpoint = checkpoint?;
-        let settlement = match result {
-            Ok(result) => Settlement::Complete(turn_output(
-                result,
-                conversation
-                    .messages
-                    .last()
-                    .filter(|_| policy.pages_messages()),
-            )?),
-            Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
-            Err(error @ NanocodeError::TurnStopped) => Settlement::FailAttempt(error.to_string()),
-            Err(NanocodeError::Response(error)) if error.retryable() => {
-                Settlement::FailAttempt(error.to_string())
-            }
-            Err(error) => Settlement::Fail(error.to_string()),
-        };
+        let settlement = settlement_of(
+            result,
+            conversation
+                .messages
+                .last()
+                .filter(|_| policy.pages_messages()),
+        )?;
         Ok((checkpoint, settlement))
     }
 
@@ -2874,6 +2926,18 @@ fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Resul
             records: Vec::new(),
         })
         .map_err(provider_error)
+}
+
+fn settlement_of(result: &Result<TurnResult>, last: Option<&HistoryMessage>) -> Result<Settlement> {
+    Ok(match result {
+        Ok(result) => Settlement::Complete(turn_output(result, last)?),
+        Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
+        Err(error @ NanocodeError::TurnStopped) => Settlement::FailAttempt(error.to_string()),
+        Err(NanocodeError::Response(error)) if error.retryable() => {
+            Settlement::FailAttempt(error.to_string())
+        }
+        Err(error) => Settlement::Fail(error.to_string()),
+    })
 }
 
 fn turn_output(result: &TurnResult, last: Option<&HistoryMessage>) -> Result<Box<RawValue>> {

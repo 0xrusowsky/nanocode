@@ -1031,10 +1031,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     // live conversation already holds; Null tells the agent to
                     // reuse it rather than hydrate a second full copy.
                     checkpoint: match checkpoint {
-                        Some(checkpoint) => {
+                        Some(checkpoint) if self.pages => {
                             hydrate(reader, checkpoint, &mut HashSet::new()).await?
                         }
-                        None => Value::Null,
+                        _ => Value::Null,
                     },
                     output: format::hydrate_output(reader, output)
                         .await
@@ -1553,6 +1553,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn pages_messages(&self) -> bool {
+        self.pages
+    }
+
+    fn journals_continuation(&self) -> bool {
         self.pages
     }
 

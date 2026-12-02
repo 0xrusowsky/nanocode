@@ -28,6 +28,7 @@ mod abandoned;
 mod cursor_tools;
 mod gates;
 mod prefetch;
+mod retry;
 mod session;
 mod stream;
 
@@ -66,10 +67,11 @@ pub enum BackendFactsMutation {
     FoldResumeReadmits,
     CompactionStaysHarness,
     UnresolvedReadReportedUnknown,
+    RetryReadmits,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -84,6 +86,7 @@ impl BackendFactsMutation {
         Self::FoldResumeReadmits,
         Self::CompactionStaysHarness,
         Self::UnresolvedReadReportedUnknown,
+        Self::RetryReadmits,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -103,6 +106,7 @@ impl BackendFactsMutation {
             Self::FoldResumeReadmits => "fold_resume_readmits",
             Self::CompactionStaysHarness => "compaction_stays_harness",
             Self::UnresolvedReadReportedUnknown => "unresolved_read_reported_unknown",
+            Self::RetryReadmits => "retry_readmits",
         }
     }
 
@@ -894,6 +898,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::UnresolvedReadReportedUnknown,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::RetryReadmits => (
+            nanocode::claude::sim::Mutation::RetryReadmits,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -920,6 +928,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let streamed = stream::run(seed)?;
         let cursor_tools = cursor_tools::run(seed)?;
         let gated = gates::run(seed)?;
+        let retried = retry::run(seed)?;
         Ok([
             owned.to_le_bytes(),
             prefetched.to_le_bytes(),
@@ -927,6 +936,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             streamed.to_le_bytes(),
             cursor_tools.to_le_bytes(),
             gated.to_le_bytes(),
+            retried.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

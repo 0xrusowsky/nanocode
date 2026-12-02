@@ -924,6 +924,7 @@ default_table='
 1 canary_backend_facts_abandoned_commit_poisons canary:20 --scenario backend_facts --mutation abandoned_commit_poisons
 1 canary_backend_facts_demand_waits_any_prefetch canary:20 --scenario backend_facts --mutation demand_waits_any_prefetch
 1 canary_backend_facts_persistence_on_admission_lane canary:20 --scenario backend_facts --mutation persistence_on_admission_lane
+1 canary_backend_facts_retry_readmits canary:20 --scenario backend_facts --mutation retry_readmits
 1 canary_backend_facts_persist_ignores_revision canary:20 --scenario backend_facts --mutation persist_ignores_revision
 1 canary_backend_facts_abandoned_persist_keeps_revision canary:20 --scenario backend_facts --mutation abandoned_persist_keeps_revision
 1 canary_backend_facts_lend_blocks_owner canary:20 --scenario backend_facts --mutation lend_blocks_owner
