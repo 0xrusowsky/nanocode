@@ -842,12 +842,11 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
-    let receipts = external && run.rng.below(2) == 0;
     let plan = Plan {
         turns,
         rounds,
         external,
-        receipts,
+        receipts: false,
         gated: if external && !ungated {
             EffectClass::External
         } else {
@@ -855,15 +854,34 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
         },
     };
     let clock = Clock::new();
-    let seed = run.seed;
     let (total, live, carried) = reference(run, &plan, &clock)?;
-    let aimed = !carried.is_empty() && run.rng.below(LEANS) != 0;
-    let (at, after) = if aimed {
-        run.cover("runtime_crash_after_run");
-        (carried[run.rng.below(carried.len() as u64) as usize], false)
-    } else {
-        (run.rng.below(total), run.rng.below(2) == 0)
-    };
+    for at in 0..total {
+        for after in [false, true] {
+            let plan = Plan {
+                receipts: external && run.rng.below(2) == 0,
+                rounds: plan.rounds.clone(),
+                ..plan
+            };
+            if !after && carried.contains(&at) {
+                run.cover("runtime_crash_after_run");
+            }
+            if let Err(error) = trial(run, &plan, &clock, (total, &live), at, after) {
+                run.fail(Invariant::D1, format!("runtime: {error}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn trial(
+    run: &mut Run,
+    plan: &Plan,
+    clock: &Arc<Clock>,
+    (total, live): (u64, &Bodies),
+    at: u64,
+    after: bool,
+) -> Result<(), String> {
+    let (turns, external, seed) = (plan.turns, plan.external, run.seed);
     run.cover(if after {
         "runtime_crash_after_gate"
     } else {
@@ -880,11 +898,11 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
         },
         &shared,
     );
-    let first = crate::host::entered(seed, &clock, || {
+    let first = crate::host::entered(seed, clock, || {
         epoch(
             seed,
-            &clock,
-            session(crashing, Arc::clone(&shared), &plan, None),
+            clock,
+            session(crashing, Arc::clone(&shared), plan, None),
         )
     });
     if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
@@ -897,10 +915,10 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     let sent = shared.bodies.read(Vec::len);
     let expected = finished(
         "the refold",
-        crate::host::entered(seed, &clock, || {
+        crate::host::entered(seed, clock, || {
             epoch(
                 seed,
-                &clock,
+                clock,
                 refolded(
                     &memory,
                     plan.gated,
@@ -917,11 +935,11 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
             if after { "after" } else { "before" },
             plan.rounds
         ),
-        crate::host::entered(seed, &clock, || {
+        crate::host::entered(seed, clock, || {
             epoch(
                 seed,
-                &clock,
-                session(reopened, Arc::clone(&shared), &plan, None),
+                clock,
+                session(reopened, Arc::clone(&shared), plan, None),
             )
         }),
     )?;
@@ -948,12 +966,12 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     if undispatched {
         run.cover("runtime_not_dispatched");
     }
-    let unknown = judge_effects(run, &plan, &runs, last) || undispatched;
+    let unknown = judge_effects(run, plan, &runs, last) || undispatched;
     let rerun = undispatched;
     if shared.recovered.load(Ordering::Acquire) > 0 {
         run.cover("runtime_receipt_recovered");
     }
-    judge_render(run, expected.as_deref(), resumed, &live, unknown, rerun);
+    judge_render(run, expected.as_deref(), resumed, live, unknown, rerun);
     let read = memory.reads().gate_bytes - reads.gate_bytes;
     let stored = memory.meter().gate_bytes;
     run.checked(Invariant::D8);
