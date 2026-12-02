@@ -23,12 +23,10 @@ nanocode-process-contracts.workspace = true
 nanocode-agent.workspace = true
 nanocode-scope.workspace = true
 nanocode-agent-host.workspace = true
-nanocode-backend-codex = { workspace = true, optional = true }
 nanocode-backend-codex-client.workspace = true
 nanocode-tools.workspace = true
 nanocode-tool-host.workspace = true
 nanocode-backend-claude = { workspace = true }
-nanocode-backend-antigravity = { workspace = true, optional = true }
 nanocode-durability = { workspace = true   }
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
@@ -52,10 +50,12 @@ nanocode-executor.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nanocode-sys.workspace = true
 
+[target.'cfg(not(nanocode_claude_only))'.dependencies]
+nanocode-backend-codex.workspace = true
+nanocode-backend-antigravity.workspace = true
+
 [features]
-default = ["antigravity", "codex", "local-cells", "cua"]
-antigravity = ["dep:nanocode-backend-antigravity"]
-codex = ["dep:nanocode-backend-codex"]
+default = ["local-cells", "cua"]
 # Computer use: re-exports nanocode-computer and lets agents use it.
 cua = ["dep:nanocode-computer", "nanocode-agent-host/cua"]
 local-cells = ["nanocode-code-mode/local-cells"]
