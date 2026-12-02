@@ -211,6 +211,7 @@ macro_rules! ranges_read {
 }
 const RANGES: &str = ranges_read!("nanocode_log.seq");
 const RANGES_TEXT_ORDER: &str = ranges_read!("seq");
+const RANGES_SQLITE: &str = "SELECT CAST(seq AS TEXT), body FROM nanocode_log WHERE scope = ?1 AND seq IN (SELECT l.seq FROM json_each(?2) AS r CROSS JOIN nanocode_log AS l ON l.scope = ?1 AND l.seq >= CAST(json_extract(r.value, '$[0]') AS INTEGER) AND l.seq < CAST(json_extract(r.value, '$[1]') AS INTEGER)) ORDER BY seq";
 const APPEND: Dialects = [
     "INSERT INTO nanocode_log (scope, seq, body) SELECT ?1, CAST(?2 AS INTEGER), ?3 WHERE COALESCE((SELECT max(seq) FROM nanocode_log WHERE scope = ?1) < CAST(?2 AS INTEGER), true) RETURNING CAST(seq AS TEXT)",
     "INSERT INTO nanocode_log (scope, seq, body) SELECT $1::text, CAST($2::text AS BIGINT), $3::text WHERE COALESCE((SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) < CAST($2::text AS BIGINT), true) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)",
@@ -466,14 +467,28 @@ impl<H: Sql + ?Sized> SqlLog<H> {
             format!("{{{}}}", bounds.join(","))
         };
         let (from, to) = (list(|range| range.start), list(|range| range.end));
-        let sql = if crate::sim::mutated(crate::sim::Mutation::RangesTextOrder) {
-            RANGES_TEXT_ORDER
+        let pairs = format!(
+            "[{}]",
+            ranges
+                .iter()
+                .map(|range| format!("[{},{}]", range.start, range.end))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let statements = [if self.binary() {
+            SqlStatement {
+                sql: if crate::sim::mutated(crate::sim::Mutation::RangesTextOrder) {
+                    RANGES_TEXT_ORDER
+                } else {
+                    RANGES
+                },
+                params: vec![scope, &from, &to],
+            }
         } else {
-            RANGES
-        };
-        let statements = [SqlStatement {
-            sql,
-            params: vec![scope, &from, &to],
+            SqlStatement {
+                sql: RANGES_SQLITE,
+                params: vec![scope, &pairs],
+            }
         }];
         let answered = self
             .host
@@ -651,7 +666,7 @@ impl<H: Sql + Send + Sync + ?Sized> LogHost for SqlLog<H> {
                 return Ok(Vec::new());
             }
             self.prepare().await?;
-            if self.binary() && !crate::sim::mutated(crate::sim::Mutation::RangesPerStatement) {
+            if !crate::sim::mutated(crate::sim::Mutation::RangesPerStatement) {
                 return self.ranged(scope, ranges).await;
             }
             let bounds: Vec<(String, String)> = ranges
