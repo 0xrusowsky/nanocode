@@ -179,6 +179,7 @@ dependencies = [
  "nanocode-backend-antigravity",
  "nanocode-backend-claude",
  "nanocode-backend-codex",
+ "nanocode-backend-codex-client",
  "nanocode-code-mode",
  "nanocode-computer",
  "nanocode-durability",

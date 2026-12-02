@@ -20,6 +20,7 @@ pub use nanocode_process_contracts as process;
 
 pub use nanocode_agent::HarnessRequest;
 pub use nanocode_backend_claude::ClaudeHarness;
+#[cfg(feature = "antigravity")]
 pub mod antigravity {
     pub use nanocode_backend_antigravity::{
         AntigravityHarness, Auth, AuthMethod, CacheConfig, Client, ClientError, DEFAULT_MODEL,
@@ -44,11 +45,13 @@ pub mod antigravity {
         }
     }
 }
+#[cfg(feature = "codex")]
 pub use nanocode_backend_codex::CodexHarness;
 pub type Harness = nanocode_agent::Harness<Defaults>;
 pub type HarnessBuilder = nanocode_agent::HarnessBuilder<Defaults>;
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_agent_host as runners;
+#[cfg(feature = "codex")]
 pub use nanocode_backend_codex::CodexBuilder;
 
 pub use nanocode_agent::{CustomModel, Model, ReasoningMode, Thinking};
@@ -59,6 +62,7 @@ pub use runners::{
     RunnerServer, RunnerServerConfig, RunnerSpec, RunnerStatus,
 };
 
+#[cfg(feature = "codex")]
 pub use nanocode_backend_codex::{Codex, client::OpenAi};
 pub use nanocode_code_mode::Tool;
 pub use nanocode_tool_host::image::{ImageHistory, SharedBlobStore};
@@ -81,7 +85,7 @@ pub use nanocode_tool_runtime::{
 
 pub use nanocode_durability::DurableAgentExt;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "codex"))]
 pub mod hand {
     use std::{net::SocketAddr, path::PathBuf};
 
@@ -177,21 +181,22 @@ pub use nanocode_subagents::{
     AgentContext, AgentDescriptor, AgentId, AgentMessageUpdate, AgentStatus, AgentUpdate,
     RunningSubagents, ScopedAgentUpdate, SubagentCompletion, SubagentControl, SubagentRuntimeId,
 };
-pub type Defaults =
-    nanocode_agent_host::Defaults<CodexHarness, ClaudeHarness, antigravity::AntigravityHarness>;
+#[cfg(feature = "codex")]
+type CodexBackend = CodexHarness;
+#[cfg(not(feature = "codex"))]
+type CodexBackend = Absent<ClaudeHarness>;
+#[cfg(feature = "antigravity")]
+type Formats = antigravity::AntigravityHarness;
+#[cfg(not(feature = "antigravity"))]
+type Formats = ();
+pub type Defaults = nanocode_agent_host::Defaults<CodexBackend, ClaudeHarness, Formats>;
 pub type Nanocode = nanocode_agent::Runtime<Defaults>;
 pub use nanocode_agent::{AgentRuntime, CheckpointFormats, Runtime, RuntimeBuilder};
 pub use nanocode_agent_config::configuration::{RuntimeBackend, RuntimeDefaults};
-pub type ClaudeDefaults = nanocode_agent_host::Defaults<
-    Absent<ClaudeHarness>,
-    ClaudeHarness,
-    antigravity::AntigravityHarness,
->;
-pub type CodexDefaults = nanocode_agent_host::Defaults<
-    CodexHarness,
-    Absent<CodexHarness>,
-    antigravity::AntigravityHarness,
->;
+pub type ClaudeDefaults =
+    nanocode_agent_host::Defaults<Absent<ClaudeHarness>, ClaudeHarness, Formats>;
+#[cfg(feature = "codex")]
+pub type CodexDefaults = nanocode_agent_host::Defaults<CodexHarness, Absent<CodexHarness>, Formats>;
 
 pub enum Absent<F> {
     Never(
@@ -269,6 +274,7 @@ pub use nanocode_scope as scope;
 pub mod gates {
     pub use nanocode_agent::GateLog;
     pub use nanocode_backend_claude::durability::ClaudeExtract;
+    #[cfg(feature = "codex")]
     pub use nanocode_backend_codex::durability::CodexExtract;
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
@@ -300,6 +306,7 @@ pub mod agent {
         Persistence, SessionCheckpoint, SessionInfo,
     };
 
+    #[cfg(feature = "codex")]
     pub use nanocode_backend_codex::{
         CodexBuilder, ExecutionEnvironment, durability::DurableSessionExt, execution,
     };
@@ -314,13 +321,20 @@ pub use nanocode_durability as durability;
 #[doc(inline)]
 pub use nanocode_subagents as subagents;
 
+#[cfg(feature = "codex")]
 #[doc(inline)]
 pub use nanocode_backend_codex::client as oai;
+#[cfg(not(feature = "codex"))]
+#[doc(inline)]
+pub use nanocode_backend_codex_client as oai;
 
+#[cfg(feature = "codex")]
 pub use nanocode_backend_codex::client as codex;
+#[cfg(not(feature = "codex"))]
+pub use nanocode_backend_codex_client as codex;
 
 #[doc(inline)]
-pub use nanocode_backend_codex::client::transport::layer as http;
+pub use nanocode_backend_codex_client::transport::layer as http;
 
 pub mod tools;
 
@@ -337,6 +351,7 @@ pub use nanocode_computer::{ComputerConfig, ComputerTools};
 
 pub mod prelude {
     pub use crate::ClaudeHarness;
+    #[cfg(feature = "codex")]
     pub use crate::CodexHarness;
 
     pub use crate::DurableAgentExt;
@@ -352,9 +367,12 @@ pub mod prelude {
     pub use crate::{Agent, ClaudeModel, HarnessFamily, Model, ModelSelection, Thinking};
     pub use crate::{Claude, ClaudeClient};
 
+    pub use crate::AgentEvents;
+    #[cfg(feature = "antigravity")]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
     pub use crate::durability::{MemoryStore, SessionStore};
-    pub use crate::{AgentEvents, CodexBuilder, OpenAi};
+    #[cfg(feature = "codex")]
+    pub use crate::{CodexBuilder, OpenAi};
     #[cfg(all(not(target_family = "wasm"), feature = "cua"))]
     pub use crate::{ComputerConfig, ComputerTools};
 }
@@ -364,6 +382,7 @@ pub mod __private {
     pub use nanocode_tool_runtime::__private::*;
 }
 
+#[cfg(feature = "codex")]
 pub mod codex_tools {
     #[cfg(not(target_family = "wasm"))]
     pub use crate::tools::attachment;

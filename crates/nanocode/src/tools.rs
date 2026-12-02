@@ -1,3 +1,4 @@
+#[cfg(feature = "codex")]
 pub use nanocode_backend_codex::tools::*;
 pub use nanocode_code_mode::code_mode::{cell_memory, set_cell_memory, set_interrupt_checks};
 
@@ -8,7 +9,7 @@ pub use nanocode_tool_runtime::{
     ForegroundOutput, ambient_sensitive_environment, mcp, remote, run_bash, shell,
 };
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "codex"))]
 pub mod attachment {
     pub use nanocode_tool_runtime::attachment::*;
 
