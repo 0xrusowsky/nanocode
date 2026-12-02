@@ -14,7 +14,8 @@ use nanocode::{
     codex::{Model, OpenAiAuth, transport::ResponsesTransport},
     durability::DurableSession,
 };
-use nanocode_agent_core::SpawnOptions;
+use nanocode_agent::configuration::{HostServices, NativeDefaults, RuntimeBackend, RuntimeDefaults};
+use nanocode_agent_core::{AgentHandle, BackendId, SpawnOptions, backend::BackendFuture};
 use nanocode_backend_codex::durability::CodexExtract;
 use nanocode_durability_core::{FactLogs, Outcome};
 use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
@@ -22,6 +23,7 @@ use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Tools as Gat
 use nanocode_subagents::facts;
 use nanocode_sync::Atom;
 use nanocode_tool_host::effects::EffectClass;
+use nanocode_tool_host::embedded::HostFuture;
 use serde_json::{Value, json};
 
 use super::{Invariant, Run, workload::Workload};
@@ -38,6 +40,7 @@ pub const COVERAGE: &[&str] = &[
     "codex_children_batch",
     "codex_children_reopened_other_model",
     "codex_children_fork",
+    "codex_children_deferred_parent",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,14 +50,16 @@ pub enum Mutation {
     BatchInMemory,
     ModelUnrestored,
     ForkInMemory,
+    DeferredInMemory,
 }
 
-pub const ALL: [Mutation; 5] = [
+pub const ALL: [Mutation; 6] = [
     Mutation::ChildInMemory,
     Mutation::PromptTwice,
     Mutation::BatchInMemory,
     Mutation::ModelUnrestored,
     Mutation::ForkInMemory,
+    Mutation::DeferredInMemory,
 ];
 
 impl Mutation {
@@ -65,6 +70,7 @@ impl Mutation {
             Self::BatchInMemory => "codex_children_batch_in_memory",
             Self::ModelUnrestored => "codex_children_model_unrestored",
             Self::ForkInMemory => "codex_children_fork_in_memory",
+            Self::DeferredInMemory => "codex_children_deferred_in_memory",
         }
     }
 
@@ -74,7 +80,7 @@ impl Mutation {
             Self::PromptTwice => Invariant::D2,
             Self::BatchInMemory => Invariant::D1,
             Self::ModelUnrestored => Invariant::D5,
-            Self::ForkInMemory => Invariant::D1,
+            Self::ForkInMemory | Self::DeferredInMemory => Invariant::D1,
         }
     }
 
@@ -85,6 +91,9 @@ impl Mutation {
             Self::BatchInMemory => nanocode_backend_codex::sim::Mutation::FactsBatchInMemory,
             Self::ModelUnrestored => nanocode_backend_codex::sim::Mutation::FactsModelUnrestored,
             Self::ForkInMemory => nanocode_backend_codex::sim::Mutation::FactsForkInMemory,
+            Self::DeferredInMemory => {
+                nanocode_backend_codex::sim::Mutation::FactsDeferredChildInMemory
+            }
         }
     }
 }
@@ -99,6 +108,7 @@ const MARK: &str = "CHILDTURN ";
 const PARENT_PROMPT: &str = "PARENTTURN";
 const PARENT_TURN: &str = "codex-parent-turn";
 const ARMS: u64 = 3;
+const NOTICE: &str = "Runner mounts currently available: /sim-runner (mode: Alongside, tools: 1).";
 const TURNS: (u64, u64) = (2, 4);
 const ROUNDS: u64 = 3;
 const SEEN_TURNS: u64 = 2;
@@ -114,6 +124,7 @@ enum Arm {
 struct Shared {
     rounds: Vec<u64>,
     arm: Arm,
+    deferred: bool,
     reopened_model: Option<Model>,
     spawned: Atom<Option<String>>,
     bodies: Atom<Vec<String>>,
@@ -280,6 +291,144 @@ fn catalog(shared: &Arc<Shared>) -> Result<nanocode::Tools, nanocode_tool_host::
         .build()
 }
 
+#[derive(Clone)]
+struct Announcing(nanocode::Defaults);
+
+impl Default for Announcing {
+    fn default() -> Self {
+        let mut inner = nanocode::Defaults::default();
+        inner.without_runners();
+        Self(inner)
+    }
+}
+
+struct Announced(Arc<<nanocode::Defaults as RuntimeDefaults>::Host>);
+
+impl RuntimeDefaults for Announcing {
+    type Codex = <nanocode::Defaults as RuntimeDefaults>::Codex;
+    type Claude = <nanocode::Defaults as RuntimeDefaults>::Claude;
+    type Host = Announced;
+    const BUILTIN_CODEC: bool = <nanocode::Defaults as RuntimeDefaults>::BUILTIN_CODEC;
+    const SUBAGENTS: bool = <nanocode::Defaults as RuntimeDefaults>::SUBAGENTS;
+
+    fn preferred_backend(existing: &[BackendId]) -> Option<BackendId> {
+        nanocode::Defaults::preferred_backend(existing)
+    }
+
+    fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+        nanocode::Defaults::default_backends(existing)
+    }
+
+    fn default_store() -> nanocode_durability::Result<nanocode::durability::SessionStore> {
+        nanocode::Defaults::default_store()
+    }
+
+    fn build(self) -> nanocode_agent_core::Result<Arc<Announced>> {
+        Ok(Arc::new(Announced(self.0.build()?)))
+    }
+
+    fn disable_machine_tools(&mut self) {
+        self.0.disable_machine_tools();
+    }
+}
+
+impl HostServices for Announced {
+    fn activate(&self) {
+        self.0.activate();
+    }
+
+    fn shared_tools(
+        &self,
+        remote: bool,
+    ) -> BackendFuture<nanocode_agent_core::Result<Vec<Arc<dyn nanocode::tools::Tool>>>> {
+        self.0.shared_tools(remote)
+    }
+
+    fn direct_code_tools(&self) -> Arc<[String]> {
+        self.0.direct_code_tools()
+    }
+
+    fn prepare_tools(
+        &self,
+        handle: &AgentHandle,
+        tools: nanocode::Tools,
+        store: Option<nanocode::durability::SharedStore>,
+    ) -> Result<nanocode::Tools, nanocode_tool_host::ToolsBuildError> {
+        self.0.prepare_tools(handle, tools, store)
+    }
+
+    fn process_executors(&self) -> Arc<dyn nanocode_process_contracts::ProcessExecutors> {
+        self.0.process_executors()
+    }
+
+    fn runner_routing(&self) -> Option<nanocode_tool_host::attachment::RunnerRouting> {
+        self.0.runner_routing()
+    }
+
+    fn process_routes(
+        &self,
+        store: nanocode::durability::SharedStore,
+    ) -> Arc<dyn nanocode_tool_host::attachment::ProcessRouteStore> {
+        self.0.process_routes(store)
+    }
+
+    fn register<'a>(
+        &'a self,
+        agent: &'a Agent,
+        initial: bool,
+    ) -> HostFuture<'a, nanocode_agent_core::Result<()>> {
+        self.0.register(agent, initial)
+    }
+
+    fn unregister(&self, session_id: &str) {
+        self.0.unregister(session_id);
+    }
+
+    fn initial_notice(&self, _session_id: &str, parent_session_id: Option<&str>) -> Option<String> {
+        parent_session_id.is_none().then(|| NOTICE.to_owned())
+    }
+
+    fn initial_notice_committed(&self, _agent: &Agent, _text: String) {}
+
+    fn unavailable(&self) -> Option<String> {
+        self.0.unavailable()
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+
+    fn shutdown(&self) -> BackendFuture<nanocode_agent_core::Result<()>> {
+        self.0.shutdown()
+    }
+}
+
+async fn deferred_parent(
+    gates: &Arc<GateFacts>,
+    shared: &Arc<Shared>,
+    openai: nanocode::OpenAi,
+) -> Result<(nanocode_agent::Runtime<Announcing>, Agent), String> {
+    let sessions = nanocode::session_store(GateStateStore::new(Arc::clone(gates)))
+        .map_err(|error| format!("session store: {error}"))?;
+    let runtime = nanocode_agent::Runtime::<Announcing>::builder()
+        .tools(catalog(shared).map_err(|error| format!("tools: {error}"))?)
+        .workspace(std::env::temp_dir())
+        .durability(sessions)
+        .openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))?;
+    let (parent, events) = runtime
+        .spawn()
+        .session_id(ROOT)
+        .backend::<nanocode::Codex>()
+        .model(Model::Luna)
+        .build()
+        .await
+        .map_err(|error| format!("deferred facts-only parent: {error}"))?;
+    drop(events);
+    Ok((runtime, parent))
+}
+
 async fn child(
     memory: Arc<MemoryGates>,
     shared: Arc<Shared>,
@@ -289,9 +438,6 @@ async fn child(
     reopened: bool,
 ) -> Result<(), String> {
     let gates = Arc::new(GateFacts::new(config(memory)));
-    let state = DurableSession::open(GateStateStore::new(Arc::clone(&gates)), ROOT)
-        .await
-        .map_err(|error| format!("open the parent session: {error}"))?;
     let openai = nanocode::OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
         .api_base_url(BASE_URL)
         .transport(ResponsesTransport::Https)
@@ -304,21 +450,33 @@ async fn child(
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
     let host = Arc::new(nanocode_sync::Slot::default());
-    let kept = Arc::clone(&host);
-    let tooled = Arc::clone(&shared);
-    let (parent, _) = nanocode::Agent::builder(openai)
-        .tools_factory(move |handle| {
-            if handle.session_id() == ROOT {
-                kept.put(handle.clone());
-            }
-            catalog(&tooled)
-        })
-        .workspace(std::env::temp_dir())
-        .durability(state)
-        .await
-        .map_err(|error| format!("facts-only parent: {error}"))?
-        .build()
-        .map_err(|error| format!("build the parent: {error}"))?;
+    let (_runtime, parent) = match shared.deferred {
+        true => {
+            let (runtime, parent) = deferred_parent(&gates, &shared, openai).await?;
+            (Some(runtime), parent)
+        }
+        false => {
+            let state = DurableSession::open(GateStateStore::new(Arc::clone(&gates)), ROOT)
+                .await
+                .map_err(|error| format!("open the parent session: {error}"))?;
+            let kept = Arc::clone(&host);
+            let tooled = Arc::clone(&shared);
+            let parent = nanocode::Agent::builder(openai)
+                .tools_factory(move |handle| {
+                    if handle.session_id() == ROOT {
+                        kept.put(handle.clone());
+                    }
+                    catalog(&tooled)
+                })
+                .workspace(std::env::temp_dir())
+                .durability(state)
+                .await
+                .map_err(|error| format!("facts-only parent: {error}"))?
+                .build()
+                .map_err(|error| format!("build the parent: {error}"))?;
+            (None, parent.0)
+        }
+    };
     let (child, _): (Agent, _) = match (shared.arm, reopened) {
         (Arm::Fork, false) => {
             let log = gates.scoped(ROOT, false);
@@ -484,10 +642,11 @@ fn prompt_ids(bodies: &[String]) -> BTreeMap<u64, String> {
     ids
 }
 
-fn shared(rounds: &[u64], arm: Arm, reopened_model: Option<Model>) -> Arc<Shared> {
+fn shared(rounds: &[u64], arm: Arm, deferred: bool, reopened_model: Option<Model>) -> Arc<Shared> {
     Arc::new(Shared {
         rounds: rounds.to_vec(),
         arm,
+        deferred,
         reopened_model,
         spawned: Atom::default(),
         bodies: Atom::default(),
@@ -531,12 +690,16 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         Arm::Fork => run.cover("codex_children_fork"),
         Arm::Spawn => {}
     }
+    let deferred = arm != Arm::Batch && run.rng.below(2) == 0;
+    if deferred {
+        run.cover("codex_children_deferred_parent");
+    }
     let reopened_model = (run.rng.below(2) == 0).then_some(Model::Sol);
     if reopened_model.is_some() {
         run.cover("codex_children_reopened_other_model");
     }
     let clock = Clock::new();
-    let reference = shared(&rounds, arm, reopened_model);
+    let reference = shared(&rounds, arm, deferred, reopened_model);
     finished(
         "the never-crashed child",
         epoch(
@@ -564,7 +727,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let crashed = run.rng.range(1, turns - 1);
     let in_call = run.rng.below(2) == 0;
     let memory = Arc::new(MemoryGates::new());
-    let live = shared(&rounds, arm, reopened_model);
+    let live = shared(&rounds, arm, deferred, reopened_model);
     let (resumed_from, kept) = if in_call {
         run.cover("codex_children_crash_in_model_call");
         let held = first_turns[usize::try_from(crashed).expect("a turn index fits in usize")];

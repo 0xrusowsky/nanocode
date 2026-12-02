@@ -1172,7 +1172,8 @@ impl ExecutionPolicy for LazyExecution {
     }
 
     fn facts_store(&self) -> Option<SharedStore> {
-        (self.facts_only && !crate::sim::mutated(crate::sim::Mutation::FactsChildInMemory))
+        (self.facts_only
+            && !crate::sim::mutated(crate::sim::Mutation::FactsDeferredChildInMemory))
             .then(|| self.store.clone())
     }
 
