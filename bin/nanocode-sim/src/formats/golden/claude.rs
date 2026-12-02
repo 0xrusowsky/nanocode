@@ -29,7 +29,7 @@ const CHECKPOINTS: &str = "checkpoints";
 const TEMP: &str = "$TMPDIR";
 const READER_REQUESTS: u64 = 1 << 20;
 
-fn versions() -> Vec<String> {
+pub(super) fn versions() -> Vec<String> {
     nanocode::claude::formats::releases()
         .into_iter()
         .filter(|(_, release)| release.is_some())
@@ -45,7 +45,7 @@ fn failed(error: impl std::fmt::Display) -> String {
 /// formats (code call pages); 3 adds a memory budget, under which the writer indexes its fold.
 /// The mock model calls a direct tool, never Code Mode, so 2 writes no code call pages and its
 /// fixture holds the same bytes as 1.
-fn writer(version: &str) -> Result<(bool, bool), String> {
+pub(super) fn writer(version: &str) -> Result<(bool, bool), String> {
     match version {
         "1" => Ok((false, false)),
         "2" => Ok((true, false)),
@@ -64,14 +64,14 @@ fn model() -> Model {
     )
 }
 
-async fn opened(host: Arc<MemoryLog>) -> Result<Arc<nanocode::turnlog::OneLog>, String> {
+pub(super) async fn opened(host: Arc<MemoryLog>) -> Result<Arc<nanocode::turnlog::OneLog>, String> {
     let host: Arc<dyn LogHost> = host;
     thread_scope_sim::open(host, THREAD, Policy::default())
         .await
         .map_err(|error| format!("the log does not open: {error}"))
 }
 
-async fn flushed(log: Arc<nanocode::turnlog::OneLog>) -> Result<(), String> {
+pub(super) async fn flushed(log: Arc<nanocode::turnlog::OneLog>) -> Result<(), String> {
     let mut store = log.store();
     store
         .flush()
@@ -102,6 +102,11 @@ async fn written(budgeted: bool) -> Result<Vec<u8>, String> {
     memory::close(agent.take()).await;
     drop(runtime.shutdown().await);
     flushed(log).await?;
+    image_bytes(&host)
+}
+
+/// A log's rows and checkpoints, as a golden fixture holds them.
+pub(super) fn image_bytes(host: &MemoryLog) -> Result<Vec<u8>, String> {
     let (scopes, checkpoints) = host.image();
     let checkpoints: Vec<Value> = checkpoints
         .into_iter()
@@ -121,7 +126,7 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
     fixture
 }
 
-fn imaged(bytes: &[u8]) -> Result<MemoryLog, String> {
+pub(super) fn imaged(bytes: &[u8]) -> Result<MemoryLog, String> {
     let stored: Value = serde_json::from_slice(bytes).map_err(failed)?;
     let scopes: Vec<(String, Vec<(u64, String)>)> =
         serde_json::from_value(stored[SCOPES].clone()).map_err(failed)?;
@@ -138,7 +143,7 @@ fn digest(bytes: &[u8]) -> String {
     blake3(bytes).to_hex().as_str().to_owned()
 }
 
-fn decision_tag(fact: &nanocode_durability_core::StoredFact) -> Option<String> {
+pub(super) fn decision_tag(fact: &nanocode_durability_core::StoredFact) -> Option<String> {
     let Fact::Decision(Decision::Backend(decision)) = fact else {
         return None;
     };
@@ -150,7 +155,7 @@ fn decision_tag(fact: &nanocode_durability_core::StoredFact) -> Option<String> {
     }
 }
 
-fn block_types(message: &Value) -> String {
+pub(super) fn block_types(message: &Value) -> String {
     match &message["content"] {
         Value::String(_) => "text".to_owned(),
         Value::Array(blocks) => blocks

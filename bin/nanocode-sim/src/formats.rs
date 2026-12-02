@@ -77,10 +77,11 @@ pub enum FormatsMutation {
     LinkerFlushesLines,
     StateFormatForgotten,
     MigrationReordered,
+    CodeCallsDropped,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -104,6 +105,7 @@ impl FormatsMutation {
         Self::LinkerFlushesLines,
         Self::StateFormatForgotten,
         Self::MigrationReordered,
+        Self::CodeCallsDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -137,6 +139,7 @@ impl FormatsMutation {
             Self::LinkerFlushesLines => "linker_flushes_lines",
             Self::StateFormatForgotten => "state_format_forgotten",
             Self::MigrationReordered => "migration_reordered",
+            Self::CodeCallsDropped => "code_calls_dropped",
         }
     }
 
@@ -165,7 +168,8 @@ impl FormatsMutation {
             | Self::ProbeReadsPartitions
             | Self::PartitionsInline
             | Self::StateFormatForgotten
-            | Self::MigrationReordered => Rule::None,
+            | Self::MigrationReordered
+            | Self::CodeCallsDropped => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -200,7 +204,8 @@ impl FormatsMutation {
             | Self::PartitionsInline
             | Self::LinkerFlushesLines
             | Self::StateFormatForgotten
-            | Self::MigrationReordered => Gate::Deployed,
+            | Self::MigrationReordered
+            | Self::CodeCallsDropped => Gate::Deployed,
         }
     }
 
@@ -215,7 +220,8 @@ impl FormatsMutation {
             | Self::SealUnverified
             | Self::PartsSnapshotted
             | Self::ClaudeFormatUnreleasedDefault
-            | Self::LinkerFlushesLines => durability_sim::Mutation::None,
+            | Self::LinkerFlushesLines
+            | Self::CodeCallsDropped => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -237,6 +243,7 @@ impl FormatsMutation {
     const fn claude(self) -> claude_sim::Mutation {
         match self {
             Self::ClaudeFormatUnreleasedDefault => claude_sim::Mutation::FormatUnreleasedDefault,
+            Self::CodeCallsDropped => claude_sim::Mutation::CodeCallsDropped,
             _ => claude_sim::Mutation::None,
         }
     }

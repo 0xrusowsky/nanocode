@@ -32,6 +32,7 @@ pub enum Mutation {
     HoldSubscribesFirst,
     RecordsUnkept,
     FoldResumeReadmits,
+    CodeCallsDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

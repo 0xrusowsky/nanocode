@@ -325,7 +325,10 @@ impl PagedConversation {
             compacted_pages: None,
             loaded_bytes: 0,
         };
-        if let Some(code_calls) = self.code_calls {
+        let code_calls = self
+            .code_calls
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::CodeCallsDropped));
+        if let Some(code_calls) = code_calls {
             let deferred = if lazy == Lazy::History {
                 crate::agent::CodeCallPages::new(
                     &code_calls,
@@ -423,7 +426,10 @@ impl PagedConversation {
             .iter()
             .map(EncodedPayload::decode)
             .collect::<Result<_>>()?;
-            if let Some(code_calls) = self.code_calls {
+            if let Some(code_calls) = self
+                .code_calls
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::CodeCallsDropped))
+            {
                 let rounds =
                     load_sequence_from(reader, code_calls, self.code_calls_skip, read).await?;
                 conversation.insert("code_calls".into(), Value::Array(rounds));
