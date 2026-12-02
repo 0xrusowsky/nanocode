@@ -1419,7 +1419,7 @@ impl CodeCalls {
 pub(crate) struct Standing {
     pub(crate) course: ClaudeCourse,
     pub(crate) effort_pin: crate::agent::EffortPin,
-    pub(crate) active_context_tokens: u64,
+    pub(crate) active_context_tokens: Option<u64>,
     pub(crate) tokens_anchor: u64,
     pub(crate) tasks: Option<Value>,
     pub(crate) code_rounds: Vec<Value>,
@@ -1441,7 +1441,10 @@ impl ClaudeFold {
         Standing {
             course: self.course.clone(),
             effort_pin,
-            active_context_tokens: self.context_tokens(&self.messages),
+            active_context_tokens: crate::sim::mutated(
+                crate::sim::Mutation::ResumeEstimatesContext,
+            )
+            .then(|| self.context_tokens(&self.messages)),
             tokens_anchor: self.open.as_ref().map_or(0, |open| {
                 self.context_tokens(self.messages.get(..open.start).unwrap_or_default())
             }),

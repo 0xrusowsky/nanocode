@@ -3513,7 +3513,9 @@ impl ClaudeBuilder {
         conversation.effort_pin = effort_pin;
         conversation.fallback_latch = course.fallback_latch;
         conversation.escalated = course.escalated;
-        conversation.active_context_tokens = active_context_tokens;
+        if let Some(tokens) = active_context_tokens {
+            conversation.active_context_tokens = tokens;
+        }
         conversation.tokens_anchor = tokens_anchor;
         conversation.tool_error_streak = course.tool_error_streak;
         conversation.code_calls = code_rounds

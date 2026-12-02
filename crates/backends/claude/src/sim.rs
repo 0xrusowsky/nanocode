@@ -44,6 +44,7 @@ pub enum Mutation {
     ReceiptsBelowWindow,
     CompactionForgetsLasting,
     RestoredOwnersHeld,
+    ResumeEstimatesContext,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

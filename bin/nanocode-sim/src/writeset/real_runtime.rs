@@ -59,15 +59,17 @@ pub enum Mutation {
     ExecUngated,
     FoldResumeReadmits,
     CompactionIgnored,
+    ResumeEstimatesContext,
 }
 
-pub const ALL: [Mutation; 6] = [
+pub const ALL: [Mutation; 7] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
     Mutation::ExecUngated,
     Mutation::FoldResumeReadmits,
     Mutation::CompactionIgnored,
+    Mutation::ResumeEstimatesContext,
 ];
 
 impl Mutation {
@@ -75,6 +77,7 @@ impl Mutation {
         match self {
             Self::ExecUngated => "runtime_exec_ungated",
             Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
+            Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -85,7 +88,10 @@ impl Mutation {
     pub const fn target(self) -> Invariant {
         match self {
             Self::ReplyBeforeGate => Invariant::D1,
-            Self::RedispatchOnResume | Self::RecoverSkipped | Self::ExecUngated => Invariant::D3,
+            Self::RedispatchOnResume
+            | Self::RecoverSkipped
+            | Self::ExecUngated
+            | Self::ResumeEstimatesContext => Invariant::D3,
             Self::FoldResumeReadmits => Invariant::D5,
             Self::CompactionIgnored => Invariant::D7,
         }
@@ -97,13 +103,16 @@ impl Mutation {
             Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
             Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
-            Self::ExecUngated | Self::FoldResumeReadmits => nanocode_gates::sim::Mutation::None,
+            Self::ExecUngated | Self::FoldResumeReadmits | Self::ResumeEstimatesContext => {
+                nanocode_gates::sim::Mutation::None
+            }
         }
     }
 
     const fn claude(self) -> nanocode::claude::sim::Mutation {
         match self {
             Self::FoldResumeReadmits => nanocode::claude::sim::Mutation::FoldResumeReadmits,
+            Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -121,6 +130,7 @@ const DONE: &str = "done";
 const TURNS: (u64, u64) = (2, 5);
 const ROUNDS: u64 = 3;
 const LEANS: u64 = 4;
+const WINDOW: u64 = 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
 
@@ -469,6 +479,7 @@ async fn session(
     let tools = Arc::clone(&shared);
     let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
         .session_id(SESSION)
+        .context_window_tokens(WINDOW)
         .tools_factory(move |_| Ok(catalog(Arc::clone(&tools), gate.clone())))
         .durability(state)
         .await
@@ -1035,6 +1046,18 @@ fn trial(
             run.fail(
                 Invariant::D2,
                 format!("runtime: the last request holds turn {turn}'s prompt {held} times"),
+            );
+        }
+    }
+    if plan.compact.is_none() {
+        run.checked(Invariant::D5);
+        let compactions = shared.compactions.load(Ordering::Acquire);
+        if compactions > 0 {
+            run.fail(
+                Invariant::D5,
+                format!(
+                    "runtime: the crash-free session never compacts, yet the reopened one compacted {compactions} times"
+                ),
             );
         }
     }
