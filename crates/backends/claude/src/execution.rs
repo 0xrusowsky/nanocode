@@ -313,6 +313,11 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
         false
     }
 
+    #[doc(hidden)]
+    fn resumed(&self, _id: &str) -> Option<u32> {
+        None
+    }
+
     /// Record keys the last load read from the store, taken once.
     #[doc(hidden)]
     fn take_stored_records(&self) -> Option<std::collections::HashSet<String>> {

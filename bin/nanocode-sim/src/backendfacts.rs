@@ -26,6 +26,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
 mod cursor_tools;
+mod gates;
 mod prefetch;
 mod session;
 mod stream;
@@ -62,10 +63,11 @@ pub enum BackendFactsMutation {
     LendBlocksOwner,
     SteerWaitsConversation,
     CodeOnlyToolsStayStatic,
+    FoldResumeReadmits,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -77,6 +79,7 @@ impl BackendFactsMutation {
         Self::LendBlocksOwner,
         Self::SteerWaitsConversation,
         Self::CodeOnlyToolsStayStatic,
+        Self::FoldResumeReadmits,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -93,6 +96,7 @@ impl BackendFactsMutation {
             Self::LendBlocksOwner => "lend_blocks_owner",
             Self::SteerWaitsConversation => "steer_waits_conversation",
             Self::CodeOnlyToolsStayStatic => "code_only_tools_stay_static",
+            Self::FoldResumeReadmits => "fold_resume_readmits",
         }
     }
 
@@ -872,6 +876,10 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::CodeOnlyToolsStayStatic,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::FoldResumeReadmits => (
+            nanocode::claude::sim::Mutation::FoldResumeReadmits,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -897,12 +905,14 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let session = session::run(seed)?;
         let streamed = stream::run(seed)?;
         let cursor_tools = cursor_tools::run(seed)?;
+        let gated = gates::run(seed)?;
         Ok([
             owned.to_le_bytes(),
             prefetched.to_le_bytes(),
             session.to_le_bytes(),
             streamed.to_le_bytes(),
             cursor_tools.to_le_bytes(),
+            gated.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

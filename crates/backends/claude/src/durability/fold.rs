@@ -36,6 +36,11 @@ pub enum ClaudeDecision {
     Admitted {
         input: u32,
     },
+    Admit {
+        input: u32,
+        before: Vec<ContentBlock>,
+        after: Vec<ContentBlock>,
+    },
     Rendered(ContentBlock),
     Compacting {
         retained: u32,
@@ -97,6 +102,22 @@ pub struct ClaudeFold {
     nested: BTreeSet<String>,
     abandoned: BTreeSet<String>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<Open>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Open {
+    turn: String,
+    calls: u32,
+}
+
+pub(crate) struct Restored {
+    pub(crate) messages: Vec<Message>,
+    pub(crate) round: Vec<(String, Option<ContentBlock>)>,
+    pub(crate) previous_message_id: Option<String>,
+    pub(crate) container: Option<String>,
+    pub(crate) open: Option<(String, u32)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -246,6 +267,9 @@ impl DurableFold for ClaudeFold {
                 status: TurnStatus::Finished { .. },
             }) => {
                 self.inputs.retain(|queued| queued.turn != turn);
+                if self.open.as_ref().is_some_and(|open| open.turn == turn) {
+                    self.open = None;
+                }
                 Ok(())
             }
             Fact::Marker(_) => Ok(()),
@@ -427,8 +451,49 @@ impl ClaudeFold {
             .find_map(|message| message.content.iter().find(answered))
     }
 
+    pub(crate) fn restored(&self) -> Restored {
+        assert!(!self.indexed, "a facts-only Claude fold keeps its messages");
+        let round = match &self.phase {
+            Phase::Tools { calls, .. } => calls
+                .iter()
+                .map(|call| (call.id.clone(), call.result.clone()))
+                .collect(),
+            Phase::Ready | Phase::Compacting { .. } => Vec::new(),
+        };
+        Restored {
+            messages: self
+                .messages
+                .iter()
+                .filter_map(Kept::message)
+                .cloned()
+                .collect(),
+            round,
+            previous_message_id: self.previous_message_id.clone(),
+            container: self.container.clone(),
+            open: self
+                .open
+                .as_ref()
+                .map(|open| (open.turn.clone(), open.calls)),
+        }
+    }
+
     pub(crate) fn queued(&self) -> impl Iterator<Item = &Message> {
         self.inputs.iter().map(|queued| &queued.message)
+    }
+
+    pub(crate) fn admits(&self, message: &Message) -> Option<(usize, std::ops::Range<usize>)> {
+        self.inputs.iter().enumerate().find_map(|(input, queued)| {
+            let queued = &queued.message;
+            if queued.role != message.role || queued.output_config != message.output_config {
+                return None;
+            }
+            let width = queued.content.len();
+            let spare = message.content.len().checked_sub(width)?;
+            (0..=spare)
+                .map(|at| at..at + width)
+                .find(|within| message.content[within.clone()] == queued.content[..])
+                .map(|within| (input, within))
+        })
     }
 
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall<'_>> {
@@ -514,6 +579,16 @@ impl ClaudeFold {
             ) {
                 return Err(rejected(seq, "a Claude template is not harness context"));
             }
+            if self
+                .open
+                .as_ref()
+                .is_none_or(|open| open.turn != input.turn)
+            {
+                self.open = Some(Open {
+                    turn: input.turn.clone(),
+                    calls: 0,
+                });
+            }
             return self.backend(seq, &decision);
         }
         let prompt: Prompt = decode(seq, "prompt", input.value)?;
@@ -562,6 +637,11 @@ impl ClaudeFold {
         self.carried(&response.id, response.container.as_ref());
         match std::mem::take(&mut self.phase) {
             Phase::Ready => {
+                if let Some(open) = &mut self.open
+                    && open.turn == out.turn
+                {
+                    open.calls += 1;
+                }
                 self.answer(seq, response.content);
                 Ok(())
             }
@@ -934,6 +1014,26 @@ impl ClaudeFold {
                 self.messages.push(message);
                 Ok(())
             }
+            (
+                ClaudeDecision::Admit {
+                    input,
+                    before,
+                    after,
+                },
+                Phase::Ready,
+            ) => {
+                let input = usize::try_from(*input).expect("u32 fits usize");
+                let mut queued = self
+                    .inputs
+                    .remove(input)
+                    .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?
+                    .message;
+                queued.content.splice(0..0, before.iter().cloned());
+                queued.content.extend(after.iter().cloned());
+                let message = self.kept(queued);
+                self.messages.push(message);
+                Ok(())
+            }
             (ClaudeDecision::Compacting { retained }, Phase::Ready) => {
                 self.phase = Phase::Compacting {
                     retained: *retained,
@@ -944,6 +1044,7 @@ impl ClaudeFold {
             (
                 ClaudeDecision::Message(_)
                 | ClaudeDecision::Admitted { .. }
+                | ClaudeDecision::Admit { .. }
                 | ClaudeDecision::Compacting { .. },
                 _,
             ) => Err(rejected(

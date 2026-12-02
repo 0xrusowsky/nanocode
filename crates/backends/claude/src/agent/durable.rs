@@ -7,6 +7,53 @@ use nanocode_durability::{EncodedPayload, Sequence, SequenceLog};
 use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 
+const HOST_CRASHED: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
+
+impl ClaudeBuilder {
+    pub(crate) fn folded_execution_policy(
+        self,
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        restored: crate::durability::Restored,
+    ) -> Result<Self> {
+        let crate::durability::Restored {
+            mut messages,
+            round,
+            previous_message_id,
+            container,
+            ..
+        } = restored;
+        if !round.is_empty() {
+            messages.push(Message::tool_results(
+                round
+                    .into_iter()
+                    .map(|(id, result)| {
+                        result.unwrap_or_else(|| {
+                            ContentBlock::tool_result_content(
+                                id,
+                                ToolResultContent::Text(HOST_CRASHED.into()),
+                                true,
+                            )
+                        })
+                    })
+                    .collect(),
+            ));
+        }
+        if messages.is_empty() && previous_message_id.is_none() && container.is_none() {
+            return self.restored_execution_policy(policy, None);
+        }
+        let snapshot = Snapshot {
+            conversation: Conversation {
+                messages: messages.into_iter().map(HistoryMessage::from).collect(),
+                previous_message_id,
+                container,
+                ..Conversation::default()
+            },
+            ..Snapshot::default()
+        };
+        self.restored_execution_policy(policy, Some(snapshot))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Deferred {
     messages: bool,
@@ -821,6 +868,15 @@ impl State {
         if self.policy.is_some() && self.task_board.is_some() {
             cursor.parallel = false;
         }
+        if let (Some(policy), Some(operation)) = (&self.policy, operation)
+            && let Some(calls) = policy.resumed(operation)
+            && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
+        {
+            cursor.prepared = true;
+            cursor.index = calls;
+            cursor.pending = conversation.packed_messages();
+            journal.operation.clone_from(&cursor.operation);
+        }
         Ok(cursor)
     }
 
@@ -1196,7 +1252,11 @@ impl State {
         } else if interrupted && let Some(settled) = self.settled_fact(id).await? {
             settled
         } else if interrupted {
-            ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
+            ContentBlock::tool_result_content(
+                id,
+                ToolResultContent::Text(HOST_CRASHED.into()),
+                true,
+            )
         } else if cancel.is_cancelled() {
             unknown()
         } else if handler.is_some()
@@ -1310,7 +1370,7 @@ impl State {
                     "call_id": id,
                     "tool": name,
                     "status": "unknown",
-                    "result": "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.",
+                    "result": HOST_CRASHED,
                     "outcome_unknown": true,
                     "duration_ns": 0,
                     "started_after_ns": null,

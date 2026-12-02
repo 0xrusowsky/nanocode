@@ -915,6 +915,7 @@ default_table='
 1 canary_backend_facts_lend_blocks_owner canary:20 --scenario backend_facts --mutation lend_blocks_owner
 1 canary_backend_facts_steer_waits_conversation canary:20 --scenario backend_facts --mutation steer_waits_conversation
 1 canary_backend_facts_code_only_tools_stay_static canary:8 --scenario backend_facts --mutation code_only_tools_stay_static
+1 canary_backend_facts_fold_resume_readmits canary:20 --scenario backend_facts --mutation fold_resume_readmits
 8 secrets pass --scenario secrets
 2 secrets_twice pass --scenario secrets --twice
 1 canary_secrets_paths_ignored canary:20 --scenario secrets --mutation paths_ignored

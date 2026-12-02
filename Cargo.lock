@@ -1293,6 +1293,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tls",
+ "nanocode-tool-host",
  "nanocode-tool-provider",
  "nanocode-tool-runtime",
  "nanocode-trace",

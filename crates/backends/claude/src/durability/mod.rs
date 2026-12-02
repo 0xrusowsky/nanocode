@@ -35,7 +35,7 @@ mod prefetch;
 mod referenced;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
-pub(crate) use fold::Rendering;
+pub(crate) use fold::{Rendering, Restored};
 pub(crate) use fold::tool_output;
 pub use fold::{ClaudeDecision, ClaudeFold};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
@@ -78,6 +78,9 @@ impl DurableBackendRegistration for Claude {
 
 impl DurableAgentExt for ClaudeBuilder {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
+        if state.facts_only() {
+            return self.folded(state).await;
+        }
         let state_id = state.state_id().to_owned();
         let journal = state.child_journal();
         let (owner, checkpoint) = async {
@@ -269,6 +272,8 @@ impl DurableAgentExt for ClaudeBuilder {
             stored: nanocode_sync::Slot::new(Some(read).filter(|read| !read.is_empty())),
             facts,
             deferred: stored,
+            pages: true,
+            resumes: nanocode_sync::Slot::default(),
         });
         let builder = builder.child_journal(journal);
         match (checkpoint, messages) {
@@ -314,6 +319,43 @@ async fn import_payload(
 }
 
 impl ClaudeBuilder {
+    async fn folded(self, state: DurableSession) -> AgentResult<Self> {
+        let log = state.facts().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only durable session keeps a fact log".to_owned(),
+            ))
+        })?;
+        let facts = ClaudeFacts::opened(log, true)?;
+        let restored = facts.read(ClaudeFold::restored).await?;
+        let state_id = state.state_id().to_owned();
+        let scratch = DurableSession::open(
+            nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+            state_id.clone(),
+        )
+        .await
+        .map_err(agent_error)?;
+        let journal = scratch.child_journal();
+        let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
+        let policy = Arc::new(ClaudeExecution {
+            state_id,
+            owner,
+            branches: Branches {
+                store: scratch.shared_store(),
+                record: None,
+            },
+            session: scratch,
+            hydrated: nanocode_sync::Slot::default(),
+            prefetching: Prefetches::default(),
+            stored: nanocode_sync::Slot::default(),
+            facts: Some(facts),
+            deferred: None,
+            pages: false,
+            resumes: nanocode_sync::Slot::new(restored.open.clone()),
+        });
+        self.child_journal(journal)
+            .folded_execution_policy(policy, restored)
+    }
+
     pub(crate) fn deferred_durability(
         self,
         state: &DurableSession,
@@ -357,6 +399,8 @@ struct ClaudeExecution {
     stored: nanocode_sync::Slot<HashSet<String>>,
     facts: Option<ClaudeFacts>,
     deferred: Option<Value>,
+    pages: bool,
+    resumes: nanocode_sync::Slot<(String, u32)>,
 }
 
 struct Deferred {
@@ -533,6 +577,8 @@ impl LazyClaudeExecution {
                         stored: nanocode_sync::Slot::default(),
                         facts,
                         deferred: None,
+                        pages: true,
+                        resumes: nanocode_sync::Slot::default(),
                     },
                     reopened,
                 })
@@ -1507,7 +1553,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn pages_messages(&self) -> bool {
-        true
+        self.pages
+    }
+
+    fn resumed(&self, id: &str) -> Option<u32> {
+        let (turn, calls) = self.resumes.take()?;
+        if turn == id {
+            return Some(calls);
+        }
+        self.resumes.put((turn, calls));
+        None
     }
 
     fn take_stored_records(&self) -> Option<HashSet<String>> {
@@ -1605,7 +1660,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
-        Some(self.session.memory_budget())
+        self.pages.then(|| self.session.memory_budget())
     }
 
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {

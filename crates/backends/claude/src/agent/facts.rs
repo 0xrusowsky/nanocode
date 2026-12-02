@@ -234,17 +234,37 @@ impl State {
             })
             .await?;
         if prefix == folded && !open {
+            let admits = facts.facts_only();
             for message in live.into_iter().skip(prefix) {
                 let (queued, message) = facts
                     .read(move |fold| {
-                        let queued = fold.queued().position(|queued| *queued == *message);
+                        let queued = match admits {
+                            true => fold.admits(&message),
+                            false => fold
+                                .queued()
+                                .position(|queued| *queued == *message)
+                                .map(|input| (input, 0..message.content.len())),
+                        };
                         (queued, message)
                     })
                     .await?;
-                let decision = match queued.map(u32::try_from).transpose() {
-                    Ok(Some(input)) => ClaudeDecision::Admitted { input },
-                    Ok(None) => ClaudeDecision::Message(owned(message)),
-                    Err(_) => return Err(provider_error("queued inputs outgrow u32")),
+                let decision = match queued {
+                    Some((input, within)) => {
+                        let input = u32::try_from(input)
+                            .map_err(|_| provider_error("queued inputs outgrow u32"))?;
+                        let mut message = owned(message);
+                        let after = message.content.split_off(within.end);
+                        message.content.truncate(within.start);
+                        match (message.content.is_empty(), after.is_empty()) {
+                            (true, true) => ClaudeDecision::Admitted { input },
+                            _ => ClaudeDecision::Admit {
+                                input,
+                                before: message.content,
+                                after,
+                            },
+                        }
+                    }
+                    None => ClaudeDecision::Message(owned(message)),
                 };
                 facts.decide(turn, decision).await?;
             }
