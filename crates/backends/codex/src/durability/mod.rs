@@ -29,12 +29,14 @@ use crate::{
 };
 
 mod context;
+mod extract;
 mod facts;
 mod fold;
 mod format;
 mod registration;
 mod session;
 
+pub use extract::CodexExtract;
 pub use facts::CodexFacts;
 pub use fold::{CodexDecision, CodexFold};
 pub use format::CodexCheckpointFormat;

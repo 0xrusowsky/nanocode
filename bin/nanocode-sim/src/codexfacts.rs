@@ -40,6 +40,74 @@ fn input(value: &Value) -> Value {
     input
 }
 
+fn extracted(
+    facts: &[(u64, StoredFact)],
+    digests: &[Digest],
+    blobs: &std::collections::BTreeMap<Digest, Box<serde_json::value::RawValue>>,
+) -> Result<(), String> {
+    use nanocode_gates::Extract as _;
+    let mut tools = facts
+        .iter()
+        .filter_map(|(_, fact)| match fact {
+            Fact::Intent(intent) => Some(intent.tool.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    tools.sort();
+    tools.dedup();
+    let extract = nanocode_backend_codex::durability::CodexExtract::new(false, tools);
+    let mut outputs = std::collections::BTreeMap::new();
+    for (seq, fact) in facts {
+        match fact {
+            Fact::ModelOut(out) => {
+                let response = crate::claudefacts::json(&out.response, digests, blobs).ok_or(
+                    "codex_extract_blob_missing: a model output names a blob the log lacks",
+                )?;
+                let extracted = extract
+                    .blocks(response)
+                    .map_err(|error| format!("codex_extract_unreadable at fact {seq}: {error}"))?;
+                let again = extract
+                    .response(&extracted.blocks)
+                    .map_err(|error| format!("codex_extract_unrendered at fact {seq}: {error}"))?;
+                if again.get() != response.get() {
+                    return Err(format!(
+                        "codex_extract_differs: fact {seq} holds {} and its blocks render {}",
+                        response.get(),
+                        again.get()
+                    ));
+                }
+                outputs.insert(*seq, extracted.blocks);
+            }
+            Fact::Intent(intent) => {
+                let nanocode_durability_core::IntentTarget::ToolUse(target) = &intent.target else {
+                    continue;
+                };
+                let blocks = outputs.get(&target.model_out).ok_or_else(|| {
+                    format!("codex_extract_intent_orphan: intent at fact {seq} names no output")
+                })?;
+                let at = blocks.iter().position(|block| {
+                    matches!(block, nanocode_gatelog::Block::ToolUse { id, .. } if *id == intent.call_id)
+                });
+                let intended = at.and_then(|at| extract.intended(blocks, at));
+                if intended
+                    .as_ref()
+                    .map(|intended| (intended.tool.as_str(), intended.block))
+                    != Some((intent.tool.as_str(), target.block))
+                {
+                    return Err(format!(
+                        "codex_extract_intent_differs: intent at fact {seq} names {} at block {} where its blocks give {:?}",
+                        intent.tool,
+                        target.block,
+                        intended.map(|intended| (intended.tool, intended.block))
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub async fn check(
     log: &std::sync::Arc<nanocode::turnlog::OneLog>,
     state: &str,
@@ -85,6 +153,7 @@ pub async fn check(
             .map(|json| &**json)
             .ok_or(FoldError::MissingBlob { digest: *digest })
     };
+    extracted(&facts, &digests, blobs)?;
     let mut checked = Checked {
         calls: 0,
         matched: 0,
@@ -123,7 +192,10 @@ pub async fn check(
             return Err(format!(
                 "codex_facts_body_differs: the fold of the log before response {number} (fact {}) renders {} where the model received {body}",
                 facts[at].0,
-                rendered.map_or_else(|| "nothing".to_owned(), |bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                rendered.map_or_else(
+                    || "nothing".to_owned(),
+                    |bytes| String::from_utf8_lossy(&bytes).into_owned()
+                ),
             ));
         }
         let request = rendered

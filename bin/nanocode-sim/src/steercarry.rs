@@ -52,6 +52,7 @@ pub enum CarryMutation {
     IgnoresPrunedReceipts,
     CodexFactDropped,
     CodexRenderTurnDropped,
+    CodexExtractUnshifted,
     GateDropped,
     SteerWaitsRound,
     PassEndSkipsSteerRead,
@@ -60,13 +61,14 @@ pub enum CarryMutation {
 }
 
 impl CarryMutation {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
         Self::IgnoresPrunedReceipts,
         Self::CodexFactDropped,
         Self::CodexRenderTurnDropped,
+        Self::CodexExtractUnshifted,
         Self::GateDropped,
         Self::SteerWaitsRound,
         Self::PassEndSkipsSteerRead,
@@ -88,6 +90,7 @@ impl CarryMutation {
             Self::IgnoresPrunedReceipts => "carry_ignores_pruned_receipts",
             Self::CodexFactDropped => "codex_fact_dropped",
             Self::CodexRenderTurnDropped => "codex_render_turn_dropped",
+            Self::CodexExtractUnshifted => "codex_extract_unshifted",
             Self::GateDropped => "carry_gate_dropped",
             Self::SteerWaitsRound => "steer_waits_round",
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
@@ -106,6 +109,7 @@ impl CarryMutation {
             | Self::CarryAsText
             | Self::CodexFactDropped
             | Self::CodexRenderTurnDropped
+            | Self::CodexExtractUnshifted
             | Self::GateDropped
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
@@ -127,6 +131,7 @@ impl CarryMutation {
                 nanocode_backend_codex::sim::Mutation::SamplingSteerPreemptsCell
             }
             Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
+            Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -529,6 +534,7 @@ async fn carry_turn(
         CarryMutation::None
         | CarryMutation::CodexFactDropped
         | CarryMutation::CodexRenderTurnDropped
+        | CarryMutation::CodexExtractUnshifted
         | CarryMutation::GateDropped
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
@@ -592,7 +598,9 @@ enum Store {
 
 struct FactsOnly<S>(S);
 
-impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateStore for FactsOnly<S> {
+impl<S: nanocode_durability_core::StateStore> nanocode_durability_core::StateStore
+    for FactsOnly<S>
+{
     fn child_scopes(&self) -> Option<Arc<dyn nanocode_durability_core::ChildScopes>> {
         self.0.child_scopes()
     }
@@ -946,9 +954,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 &bodies,
                 match mutation {
                     CarryMutation::CodexFactDropped => Some(&crate::codexfacts::AUTHORED[..]),
-                    CarryMutation::CodexRenderTurnDropped => {
-                        Some(&crate::codexfacts::RENDERED[..])
-                    }
+                    CarryMutation::CodexRenderTurnDropped => Some(&crate::codexfacts::RENDERED[..]),
                     _ => None,
                 },
                 case.store == Store::FactsLog,
