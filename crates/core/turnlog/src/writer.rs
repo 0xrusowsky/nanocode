@@ -282,15 +282,20 @@ impl Index {
             previous = key;
         }
         let target = total.div_ceil(total.div_ceil(WINDOW).max(1));
+        let split = crate::sim::interior_pages();
         let mut open: Option<(String, String, codec::Packer)> = None;
+        let mut listing = 0;
         for (key, page) in listed {
             let (_, previous, packer) = match &mut open {
                 Some(open) => open,
-                None => open.insert((
-                    key.clone(),
-                    String::new(),
-                    codec::Packer::new(spare, level, &[])?,
-                )),
+                None => {
+                    listing = 0;
+                    open.insert((
+                        key.clone(),
+                        String::new(),
+                        codec::Packer::new(spare, level, &[])?,
+                    ))
+                }
             };
             let at = shared(previous, &key);
             let section = page.section();
@@ -309,7 +314,8 @@ impl Index {
             }
             packer.write(&lines)?;
             previous.clone_from(&key);
-            if packer.plain() >= target
+            listing += 1;
+            if (packer.plain() >= target || split.is_some_and(|pages| listing >= pages))
                 && let Some((first, _, packer)) = open.take()
             {
                 self.seal_interior(spare, first, packer, limit)?;

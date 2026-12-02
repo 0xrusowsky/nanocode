@@ -109,6 +109,7 @@ pub enum Mutation {
     FactRowsUnlisted,
     ReleasedBlobsEmpty,
     LinkerFlushesLines,
+    UnindexedInteriorsUnloaded,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +135,7 @@ thread_local! {
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FACT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INTERIOR_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FACT_ROWS_WRITTEN: std::cell::RefCell<WrittenRows> = const { std::cell::RefCell::new(BTreeMap::new()) };
     static FACT_ROWS_STRAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FACT_ROWS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -548,6 +550,18 @@ pub fn release_index_runs(released: bool) {
         released,
         "a seed's thread holds the index runs it released"
     );
+}
+
+pub fn split_interiors(pages: Option<usize>) {
+    assert!(
+        pages != Some(0),
+        "an index interior lists at least one page"
+    );
+    INTERIOR_PAGES.set(pages);
+}
+
+pub(crate) fn interior_pages() -> Option<usize> {
+    INTERIOR_PAGES.get()
 }
 
 pub(crate) fn released(layout: crate::Layout) -> bool {

@@ -1112,6 +1112,11 @@ impl Fold {
     }
 
     pub(crate) fn unlisted_interiors(&self) -> Vec<(String, Section)> {
+        if self.runs_writing()
+            && crate::sim::mutated(crate::sim::Mutation::UnindexedInteriorsUnloaded)
+        {
+            return Vec::new();
+        }
         let written = if self.runs_writing() {
             Vec::new()
         } else {
