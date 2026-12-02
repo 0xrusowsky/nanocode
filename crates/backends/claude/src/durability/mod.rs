@@ -27,11 +27,13 @@ use crate::{
     },
 };
 
+mod extract;
 mod facts;
 mod fold;
 mod format;
 mod prefetch;
 mod referenced;
+pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::Rendering;
 pub(crate) use fold::tool_output;

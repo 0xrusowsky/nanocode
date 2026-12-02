@@ -360,6 +360,8 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
