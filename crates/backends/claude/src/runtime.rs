@@ -348,7 +348,9 @@ impl RuntimeBackend for ClaudeHarness {
                             host.initial_notice_committed(&agent, text);
                             return Ok((agent, events));
                         }
-                        Err(_) if existing.load(std::sync::atomic::Ordering::SeqCst) => {}
+                        Err(_) if existing.load(std::sync::atomic::Ordering::SeqCst) => {
+                            builder = crate::sim::reopened(builder, &text);
+                        }
                         Err(error) => return Err(error),
                     }
                 }

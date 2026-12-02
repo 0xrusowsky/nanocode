@@ -1,0 +1,1351 @@
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use nanocode::{
+    ClaudeClient, PromptRequest, Thinking, Tools,
+    claude::{
+        durability::{ClaudeExtract, ClaudeFold},
+        transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
+    },
+    durability::{
+        OwnedState, OwnerId, OwnerToken, SessionStore, SharedStore, StateStore, StoreRecord,
+        StoredState,
+    },
+    session_host::{Submission, Submitted, TurnLog, TurnState},
+};
+use nanocode_agent::configuration::{
+    HostServices, NativeDefaults, RuntimeBackend, RuntimeDefaults,
+};
+use nanocode_agent_core::{Agent, AgentHandle, BackendId, backend::BackendFuture};
+use nanocode_durability_core::{DurableFold, StoreError, StoreFuture, fold_facts};
+use nanocode_gatelog::{
+    AtRisk, ChunkKey, ChunkSink, Codec, Content, ENTRY_HEADER_MAX, Encoded, Entry,
+    GATE_ENVELOPE_MAX, GateError, GateStore, Hash, Head, InputClass, LiveSink, MemoryGates,
+    Session, ThinkingRetention, Tip,
+};
+use nanocode_gates::{
+    GateConfig, GateEffects, GateFacts, GateStateStore, Policy, Tools as GateTools,
+    UNKNOWN_OUTCOME, Window,
+};
+use nanocode_sync::Atom;
+use nanocode_tool_host::effects::{EffectClass, EffectGate, Recovered};
+use nanocode_tool_host::embedded::HostFuture;
+use serde_json::{Value, json};
+
+use super::{Invariant, Run, workload::Workload};
+use crate::{
+    executor::{Clock, Ended, Executor, Task},
+    rng::Rng,
+};
+
+pub const COVERAGE: &[&str] = &[
+    "deferred_crash_before_gate",
+    "deferred_crash_after_gate",
+    "deferred_crash_before_facts",
+    "deferred_reopened_from_fold",
+    "deferred_unknown_outcome",
+    "deferred_read_rerun",
+    "deferred_reply_kept",
+    "deferred_receipt_recovered",
+    "deferred_not_dispatched",
+    "deferred_crash_after_run",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    NoticeReopened,
+    JournalOnStore,
+}
+
+pub const ALL: [Mutation; 2] = [Mutation::NoticeReopened, Mutation::JournalOnStore];
+
+impl Mutation {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoticeReopened => "deferred_notice_reopened",
+            Self::JournalOnStore => "deferred_journal_on_store",
+        }
+    }
+
+    pub const fn target(self) -> Invariant {
+        match self {
+            Self::NoticeReopened => Invariant::D2,
+            Self::JournalOnStore => Invariant::D6,
+        }
+    }
+
+    const fn claude(self) -> nanocode::claude::sim::Mutation {
+        match self {
+            Self::NoticeReopened => nanocode::claude::sim::Mutation::InitialNoticeReopened,
+            Self::JournalOnStore => nanocode::claude::sim::Mutation::DeferredJournalOnStore,
+        }
+    }
+}
+
+const SCOPE: &str = "write-set-deferred";
+const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e54";
+const MODEL: &str = "claude-haiku-5-5";
+const TOOL: &str = "act";
+const DONE: &str = "done";
+const NOTICE: &str = "Runner mounts currently available: /sim-runner (mode: Alongside, tools: 1).";
+const TURNS: (u64, u64) = (2, 5);
+const ROUNDS: u64 = 3;
+const LEANS: u64 = 4;
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const EPOCH_LIMIT: Duration = Duration::from_secs(600);
+
+type Bodies = Vec<(u64, u64, String)>;
+
+#[derive(Default)]
+struct Shared {
+    rounds: Vec<u64>,
+    turn: AtomicU64,
+    bodies: Atom<Bodies>,
+    runs: Atom<BTreeMap<(u64, u64), u64>>,
+    published: Atom<BTreeSet<u64>>,
+    receipts: Atom<BTreeMap<nanocode_gatelog::Key, String>>,
+    recovered: AtomicU64,
+    undispatched: AtomicU64,
+    ran: AtomicU64,
+    marks: Atom<Vec<u64>>,
+    announced: AtomicU64,
+    committed: AtomicU64,
+    writes: AtomicU64,
+}
+
+impl Shared {
+    fn before(&self, turn: u64) -> u64 {
+        self.rounds
+            .iter()
+            .take(usize::try_from(turn).unwrap_or(usize::MAX))
+            .sum()
+    }
+
+    fn rounds_of(&self, turn: u64) -> u64 {
+        usize::try_from(turn)
+            .ok()
+            .and_then(|turn| self.rounds.get(turn))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+fn prompt(turn: u64) -> String {
+    format!("turn {turn}: act on the world")
+}
+
+fn request_id(turn: u64) -> String {
+    format!("write-set-deferred-turn-{turn}")
+}
+
+fn results(body: &Value) -> u64 {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .count() as u64
+}
+
+struct Wire(Arc<Shared>);
+
+impl HttpTransport for Wire {
+    fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            let text = String::from_utf8_lossy(request.body.as_bytes()).into_owned();
+            let body: Value = serde_json::from_str(&text).expect("Claude sends a JSON request");
+            let shared = &self.0;
+            let turn = shared.turn.load(Ordering::Acquire);
+            let answered = results(&body).saturating_sub(shared.before(turn));
+            shared
+                .bodies
+                .update(|bodies| bodies.push((turn, answered, text.clone())));
+            let message = format!("msg_{turn}_{answered}");
+            let sse = if answered < shared.rounds_of(turn) {
+                let input = json!({"turn": turn, "round": answered}).to_string();
+                crate::server::events(
+                    MODEL,
+                    &message,
+                    &json!({"type": "tool_use", "id": format!("toolu_{turn}_{answered}"), "name": TOOL, "input": {}}),
+                    Some(json!({"type": "input_json_delta", "partial_json": input})),
+                    "tool_use",
+                )
+            } else {
+                crate::server::events(
+                    MODEL,
+                    &message,
+                    &json!({"type": "text", "text": ""}),
+                    Some(json!({"type": "text_delta", "text": DONE})),
+                    "end_turn",
+                )
+            };
+            Ok(HttpResponse::new(
+                nanocode_http::types::StatusCode::OK,
+                crate::memory::event_stream(),
+                Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+            ))
+        })
+    }
+}
+
+struct Effects {
+    effect: EffectClass,
+    receipts: Option<Arc<Shared>>,
+}
+
+impl GateTools for Effects {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        self.effect
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _tool: &'a str,
+        key: &'a nanocode_gatelog::Key,
+    ) -> HostFuture<'a, Result<Recovered, String>> {
+        Box::pin(async move {
+            let Some(shared) = &self.receipts else {
+                return Ok(Recovered::Unknown);
+            };
+            Ok(
+                match shared.receipts.read(|receipts| receipts.get(key).cloned()) {
+                    Some(text) => {
+                        shared.recovered.fetch_add(1, Ordering::AcqRel);
+                        Recovered::Output(nanocode::tools::ToolOutput::text(text))
+                    }
+                    None => {
+                        shared.undispatched.fetch_add(1, Ordering::AcqRel);
+                        Recovered::NotDispatched
+                    }
+                },
+            )
+        })
+    }
+}
+
+struct Act(Arc<Shared>);
+
+impl nanocode::FunctionHandler for Act {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        input: Value,
+        context: nanocode::tools::ToolContext<'a>,
+    ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        let receipt = context.effect_key();
+        Box::pin(async move {
+            let shared = &self.0;
+            let field = |key: &str| input.get(key).and_then(Value::as_u64).unwrap_or(u64::MAX);
+            let key = (field("turn"), field("round"));
+            let text = format!("ran {}.{}", key.0, key.1);
+            shared
+                .runs
+                .update(|runs| *runs.entry(key).or_default() += 1);
+            shared.ran.fetch_add(1, Ordering::AcqRel);
+            if let Some(receipt) = receipt {
+                shared.receipts.update(|receipts| {
+                    receipts.insert(receipt, text.clone());
+                });
+            }
+            Ok(Value::String(text))
+        })
+    }
+}
+
+fn catalog(shared: &Arc<Shared>, gate: Arc<dyn EffectGate>) -> Result<Tools, String> {
+    Tools::builder()
+        .effect_gate(gate)
+        .without_defaults()
+        .tool(nanocode::FunctionTool::new(
+            TOOL,
+            "act on the world",
+            json!({"type": "object"}),
+            Arc::new(Act(Arc::clone(shared))),
+        ))
+        .build()
+        .map_err(|error| format!("tools: {error}"))
+}
+
+#[derive(Clone, Copy)]
+enum Crash {
+    Never,
+    Before(u64),
+    After(u64),
+}
+
+struct CrashGates {
+    inner: Arc<MemoryGates>,
+    crash: Crash,
+    appends: AtomicU64,
+    shared: Arc<Shared>,
+}
+
+impl CrashGates {
+    fn new(inner: Arc<MemoryGates>, crash: Crash, shared: &Arc<Shared>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            crash,
+            appends: AtomicU64::new(0),
+            shared: Arc::clone(shared),
+        })
+    }
+}
+
+impl GateStore for CrashGates {
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(session)
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(session)
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let op = self.appends.fetch_add(1, Ordering::AcqRel);
+            let ran = self.shared.ran.load(Ordering::Acquire);
+            self.shared.marks.update(|marks| marks.push(ran));
+            match self.crash {
+                Crash::Before(at) if at == op => std::future::pending().await,
+                Crash::After(at) if at == op => {
+                    drop(self.inner.append(session, head, gate).await);
+                    std::future::pending().await
+                }
+                Crash::Never | Crash::Before(_) | Crash::After(_) => {
+                    self.inner.append(session, head, gate).await
+                }
+            }
+        })
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.chunks(session, keys, sink)
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_template(digest, body)
+    }
+}
+
+struct Watched {
+    inner: GateStateStore,
+    shared: Arc<Shared>,
+}
+
+impl Watched {
+    fn wrote(&self) {
+        self.shared.writes.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl StateStore for Watched {
+    fn facts(&self) -> Option<Arc<dyn nanocode_durability_core::FactLogs>> {
+        self.inner.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        self.inner.facts_only()
+    }
+
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        self.inner.read_record(state_id, key)
+    }
+
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        self.inner.peek(state_id)
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.inner.acquire(state_id, owner_id)
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.wrote();
+        self.inner
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.wrote();
+        self.inner.put_records(state_id, records)
+    }
+}
+
+#[derive(Clone)]
+struct Announcing(nanocode::Defaults);
+
+impl Default for Announcing {
+    fn default() -> Self {
+        let mut inner = nanocode::Defaults::default();
+        inner.without_runners();
+        Self(inner)
+    }
+}
+
+struct Announced {
+    inner: Arc<<nanocode::Defaults as RuntimeDefaults>::Host>,
+    shared: Atom<Option<Arc<Shared>>>,
+}
+
+impl Announced {
+    fn counted(&self, count: impl Fn(&Shared)) {
+        if let Some(shared) = Option::clone(&self.shared.get()) {
+            count(&shared);
+        }
+    }
+}
+
+impl RuntimeDefaults for Announcing {
+    type Codex = <nanocode::Defaults as RuntimeDefaults>::Codex;
+    type Claude = <nanocode::Defaults as RuntimeDefaults>::Claude;
+    type Host = Announced;
+    const BUILTIN_CODEC: bool = <nanocode::Defaults as RuntimeDefaults>::BUILTIN_CODEC;
+    const SUBAGENTS: bool = <nanocode::Defaults as RuntimeDefaults>::SUBAGENTS;
+
+    fn preferred_backend(existing: &[BackendId]) -> Option<BackendId> {
+        nanocode::Defaults::preferred_backend(existing)
+    }
+
+    fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+        nanocode::Defaults::default_backends(existing)
+    }
+
+    fn default_store() -> nanocode_durability::Result<SessionStore> {
+        nanocode::Defaults::default_store()
+    }
+
+    fn build(self) -> nanocode_agent_core::Result<Arc<Announced>> {
+        Ok(Arc::new(Announced {
+            inner: self.0.build()?,
+            shared: Atom::default(),
+        }))
+    }
+
+    fn disable_machine_tools(&mut self) {
+        self.0.disable_machine_tools();
+    }
+}
+
+impl HostServices for Announced {
+    fn activate(&self) {
+        self.inner.activate();
+    }
+
+    fn shared_tools(
+        &self,
+        remote: bool,
+    ) -> BackendFuture<nanocode_agent_core::Result<Vec<Arc<dyn nanocode::tools::Tool>>>> {
+        self.inner.shared_tools(remote)
+    }
+
+    fn direct_code_tools(&self) -> Arc<[String]> {
+        self.inner.direct_code_tools()
+    }
+
+    fn prepare_tools(
+        &self,
+        handle: &AgentHandle,
+        tools: Tools,
+        store: Option<SharedStore>,
+    ) -> Result<Tools, nanocode_tool_host::ToolsBuildError> {
+        self.inner.prepare_tools(handle, tools, store)
+    }
+
+    fn process_executors(&self) -> Arc<dyn nanocode_process_contracts::ProcessExecutors> {
+        self.inner.process_executors()
+    }
+
+    fn runner_routing(&self) -> Option<nanocode_tool_host::attachment::RunnerRouting> {
+        self.inner.runner_routing()
+    }
+
+    fn process_routes(
+        &self,
+        store: SharedStore,
+    ) -> Arc<dyn nanocode_tool_host::attachment::ProcessRouteStore> {
+        self.inner.process_routes(store)
+    }
+
+    fn register<'a>(
+        &'a self,
+        agent: &'a Agent,
+        initial: bool,
+    ) -> HostFuture<'a, nanocode_agent_core::Result<()>> {
+        self.inner.register(agent, initial)
+    }
+
+    fn unregister(&self, session_id: &str) {
+        self.inner.unregister(session_id);
+    }
+
+    fn initial_notice(&self, _session_id: &str, parent_session_id: Option<&str>) -> Option<String> {
+        if parent_session_id.is_some() {
+            return None;
+        }
+        self.counted(|shared| {
+            shared.announced.fetch_add(1, Ordering::AcqRel);
+        });
+        Some(NOTICE.to_owned())
+    }
+
+    fn initial_notice_committed(&self, _agent: &Agent, _text: String) {
+        self.counted(|shared| {
+            shared.committed.fetch_add(1, Ordering::AcqRel);
+        });
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        self.inner.unavailable()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn shutdown(&self) -> BackendFuture<nanocode_agent_core::Result<()>> {
+        self.inner.shutdown()
+    }
+}
+
+fn config(
+    store: Arc<dyn GateStore + Send + Sync>,
+    effect: EffectClass,
+    receipts: Option<Arc<Shared>>,
+) -> GateConfig {
+    GateConfig {
+        store,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(TURNS.1),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
+        tools: Arc::new(Effects { effect, receipts }),
+        workspace: None,
+    }
+}
+
+fn submission(turn: u64) -> Submission {
+    Submission {
+        request_id: request_id(turn),
+        prompt: nanocode::backend::Prompt::new(prompt(turn)),
+        hand: None,
+        metadata: crate::threadscope::raw(&json!({})),
+    }
+}
+
+fn runtime(
+    shared: &Arc<Shared>,
+    store: SessionStore,
+    tools: Tools,
+) -> Result<nanocode_agent::Runtime<Announcing>, String> {
+    let client = ClaudeClient::messages_api(
+        "http://model.sim/v1",
+        "sk-sim",
+        RESPONSE_TIMEOUT,
+        RESPONSE_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?
+    .with_transport(Wire(Arc::clone(shared)));
+    let runtime = nanocode_agent::Runtime::<Announcing>::builder()
+        .tools(tools)
+        .thinking(Thinking::Low)
+        .workspace(std::env::temp_dir())
+        .durability(store)
+        .claude(
+            nanocode::ClaudeHarness::new(client)
+                .direct_tools_for(|_| true)
+                .codesign(false),
+        )
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))?;
+    runtime
+        .host()
+        .shared
+        .update(|counts| *counts = Some(Arc::clone(shared)));
+    Ok(runtime)
+}
+
+async fn session(
+    store: Arc<CrashGates>,
+    shared: Arc<Shared>,
+    plan: &Plan,
+    meter: Option<&RefCell<Vec<u64>>>,
+) -> Result<BTreeMap<u64, TurnState>, String> {
+    let facts = Arc::new(GateFacts::new(config(
+        Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
+        plan.gated,
+        plan.receipts.then(|| Arc::clone(&shared)),
+    )));
+    let gate: Arc<dyn EffectGate> = Arc::new(GateEffects::new(facts.log(SESSION)));
+    let sessions = nanocode::session_store(Watched {
+        inner: GateStateStore::new(Arc::clone(&facts)),
+        shared: Arc::clone(&shared),
+    })
+    .map_err(|error| format!("session store: {error}"))?;
+    let runtime = runtime(&shared, sessions, catalog(&shared, gate)?)?;
+    let (agent, events) = runtime
+        .spawn()
+        .session_id(SESSION)
+        .backend::<nanocode::Claude>()
+        .model(nanocode::ClaudeModel::Haiku55)
+        .build()
+        .await
+        .map_err(|error| format!("spawn: {error}"))?;
+    drop(events);
+    let log = nanocode_agent::GateLog::open(facts.log(SESSION), SESSION)
+        .await
+        .map_err(|error| format!("open the gate log: {error}"))?;
+    let mut existing = BTreeMap::new();
+    for turn in 0..shared.rounds.len() as u64 {
+        let before = store.inner.meter().appends;
+        shared.turn.store(turn, Ordering::Release);
+        let id = request_id(turn);
+        match log.submit(&submission(turn)).await {
+            Ok(Submitted::Accepted { .. }) => {}
+            Ok(Submitted::Existing(record)) => {
+                existing.insert(turn, record.state);
+                if record.state.is_terminal() {
+                    continue;
+                }
+            }
+            answer => return Err(format!("submit turn {turn}: {answer:?}")),
+        }
+        log.start(&id)
+            .await
+            .map_err(|error| format!("start turn {turn}: {error}"))?;
+        let text = agent
+            .prompt(PromptRequest::new(prompt(turn)).request_id(&id))
+            .await
+            .map_err(|error| format!("prompt turn {turn}: {error}"))?
+            .result()
+            .await
+            .map(|result| result.final_message().to_owned())
+            .map_err(|error| format!("turn {turn} result: {error}"))?;
+        if text != DONE {
+            return Err(format!("turn {turn} answered {text:?}"));
+        }
+        match log
+            .finish(&id, TurnState::Completed, &serde_json::Map::new())
+            .await
+        {
+            Ok(Some(_)) => {}
+            answer => return Err(format!("finish turn {turn}: {answer:?}")),
+        }
+        shared.published.update(|published| published.insert(turn));
+        if let Some(meter) = meter {
+            meter
+                .borrow_mut()
+                .push(store.inner.meter().appends - before);
+        }
+    }
+    drop(agent);
+    drop(runtime.shutdown().await);
+    Ok(existing)
+}
+
+fn epoch<T>(
+    seed: u64,
+    clock: &Arc<Clock>,
+    work: impl Future<Output = Result<T, String>>,
+) -> (Ended, Option<Result<T, String>>) {
+    let result = RefCell::new(None);
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let task: Task<'_> = Box::pin(async {
+        result.replace(Some(work.await));
+    });
+    let limit = u64::try_from(EPOCH_LIMIT.as_nanos()).expect("the deadline fits in u64");
+    let ended = executor.run(vec![task], Some(clock.now_ns() + limit));
+    while !crate::host::spawned().is_empty() {}
+    (ended, result.into_inner())
+}
+
+async fn refolded(
+    gates: &MemoryGates,
+    effect: EffectClass,
+    receipts: Option<Arc<Shared>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let facts = GateFacts::new(config(Arc::new(gates.copied()), effect, receipts));
+    let folded = fold_facts::<ClaudeFold>(&*facts.log(SESSION))
+        .await
+        .map_err(|error| format!("refold the gate log: {error}"))?;
+    if folded.seq() == 0 {
+        return Ok(None);
+    }
+    folded
+        .state()
+        .request()
+        .map(Some)
+        .map_err(|error| format!("render the refolded gate log: {error}"))
+}
+
+#[derive(Default)]
+struct Collected {
+    gates: Vec<Vec<u8>>,
+}
+
+impl LiveSink for Collected {
+    fn head(&mut self, _head: Head) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn gate(&mut self, _seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        self.gates.push(record.to_vec());
+        Ok(())
+    }
+}
+
+async fn collected(gates: &MemoryGates) -> Result<Vec<Vec<u8>>, String> {
+    let mut collected = Collected::default();
+    gates
+        .live(&Session::new(SESSION), &mut collected)
+        .await
+        .map_err(|error| format!("read the gate log: {error}"))?;
+    Ok(collected.gates)
+}
+
+fn first_difference(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn around(text: &[u8], at: usize) -> String {
+    String::from_utf8_lossy(&text[at.saturating_sub(80)..(at + 80).min(text.len())]).into_owned()
+}
+
+fn decoded(gates: &[Vec<u8>]) -> Result<Vec<nanocode_gatelog::Decoded>, String> {
+    let key = Session::new(SESSION).key();
+    gates
+        .iter()
+        .map(|record| {
+            nanocode_gatelog::decode(key, record)
+                .map_err(|error| format!("a gate does not decode: {error}"))
+        })
+        .collect()
+}
+
+fn d6(run: &mut Run, gates: &[Vec<u8>]) {
+    let key = Session::new(SESSION).key();
+    for record in gates {
+        run.checked(Invariant::D6);
+        let decoded = match nanocode_gatelog::decode(key, record) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                run.fail(
+                    Invariant::D6,
+                    format!("deferred: a gate does not decode: {error}"),
+                );
+                continue;
+            }
+        };
+        let payload: usize = decoded.entries.iter().map(Entry::payload_len).sum();
+        let allowance = payload + GATE_ENVELOPE_MAX + ENTRY_HEADER_MAX * decoded.entries.len();
+        if record.len() > allowance {
+            run.fail(
+                Invariant::D6,
+                format!(
+                    "deferred: gate {} holds {} bytes for {payload} bytes of entries in {} entries",
+                    decoded.header.seq,
+                    record.len(),
+                    decoded.entries.len()
+                ),
+            );
+        }
+    }
+}
+
+fn notices(gates: &[nanocode_gatelog::Decoded]) -> Result<Vec<u64>, String> {
+    let mut turns = Vec::new();
+    for gate in gates {
+        for entry in &gate.entries {
+            let Entry::Input { class, content, .. } = entry else {
+                continue;
+            };
+            let held = match content {
+                Content::Inline(bytes) => String::from_utf8_lossy(bytes).contains(NOTICE),
+                Content::Chunks { .. } | Content::Same { .. } | Content::Workspace { .. } => false,
+            };
+            if !held {
+                continue;
+            }
+            if *class != InputClass::Harness {
+                return Err(format!(
+                    "gate {} holds the host's notice as {class:?} input",
+                    gate.header.seq
+                ));
+            }
+            turns.push(gate.header.turn);
+        }
+    }
+    Ok(turns)
+}
+
+fn judge_notice(run: &mut Run, what: &str, gates: &[Vec<u8>], last: &str) {
+    run.checked(Invariant::D2);
+    let held = decoded(gates).and_then(|gates| {
+        let first = gates.iter().map(|gate| gate.header.turn).min();
+        notices(&gates).map(|turns| (turns, first))
+    });
+    match held {
+        Ok((turns, first)) if turns.len() == 1 && turns.first() == first.as_ref() => {}
+        Ok((turns, first)) => run.fail(
+            Invariant::D2,
+            format!(
+                "deferred: {what}: the gate log holds the host's notice as harness input {} times, in turns {turns:?}, not once with the first turn {first:?}",
+                turns.len()
+            ),
+        ),
+        Err(error) => run.fail(Invariant::D2, format!("deferred: {what}: {error}")),
+    }
+    run.checked(Invariant::D2);
+    let held = last.matches(NOTICE).count();
+    if held != 1 {
+        run.fail(
+            Invariant::D2,
+            format!("deferred: {what}: the last request holds the host's notice {held} times"),
+        );
+    }
+}
+
+fn judge_writes(run: &mut Run, what: &str, shared: &Shared) {
+    run.checked(Invariant::D6);
+    let writes = shared.writes.load(Ordering::Acquire);
+    if writes > 0 {
+        run.fail(
+            Invariant::D6,
+            format!("deferred: {what} wrote {writes} times to the facts-only session store"),
+        );
+    }
+}
+
+fn finished<T>(what: &str, outcome: (Ended, Option<Result<T, String>>)) -> Result<T, String> {
+    match outcome {
+        (Ended::Finished, Some(Ok(value))) => Ok(value),
+        (ended, Some(Err(error))) => Err(format!("{what} ended {ended:?}: {error}")),
+        (ended, Some(Ok(_))) => Err(format!("{what} answered but ended {ended:?}")),
+        (ended, None) => Err(format!("{what} ended {ended:?} with no answer")),
+    }
+}
+
+struct Plan {
+    turns: u64,
+    rounds: Vec<u64>,
+    external: bool,
+    receipts: bool,
+    gated: EffectClass,
+}
+
+impl Plan {
+    fn shared(rounds: Vec<u64>) -> Arc<Shared> {
+        Arc::new(Shared {
+            rounds,
+            ..Shared::default()
+        })
+    }
+
+    fn live(&self) -> Arc<Shared> {
+        Self::shared(self.rounds.clone())
+    }
+
+    fn resumed(&self) -> Arc<Shared> {
+        Self::shared(self.rounds.iter().copied().chain([0]).collect())
+    }
+}
+
+fn reference(
+    run: &mut Run,
+    plan: &Plan,
+    clock: &Arc<Clock>,
+) -> Result<(u64, Bodies, Vec<u64>), String> {
+    let seed = run.seed;
+    let shared = plan.live();
+    let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never, &shared);
+    let per_turn = RefCell::new(Vec::new());
+    let ran = crate::host::entered(seed, clock, || {
+        epoch(
+            seed,
+            clock,
+            session(
+                Arc::clone(&live),
+                Arc::clone(&shared),
+                plan,
+                Some(&per_turn),
+            ),
+        )
+    });
+    judge_writes(run, "the crash-free run", &shared);
+    finished("the crash-free run", ran)?;
+    for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
+        run.checked(Invariant::D7);
+        let batches = if plan.external { plan.rounds[turn] } else { 0 };
+        if commits != batches + 1 {
+            run.fail(
+                Invariant::D7,
+                format!(
+                    "deferred: crash-free turn {turn} committed {commits} gates for {batches} side-effecting batches"
+                ),
+            );
+        }
+    }
+    let gates = finished(
+        "reading the gate log",
+        crate::host::entered(seed, clock, || epoch(seed, clock, collected(&live.inner))),
+    )?;
+    d6(run, &gates);
+    let bodies = shared.bodies.read(Clone::clone);
+    let last = &bodies.last().ok_or("no model request")?.2;
+    judge_notice(run, "the crash-free run", &gates, last);
+    run.checked(Invariant::D2);
+    if bodies
+        .first()
+        .is_none_or(|(_, _, first)| first.matches(NOTICE).count() != 1)
+    {
+        run.fail(
+            Invariant::D2,
+            "deferred: the crash-free run's first request does not hold the host's notice once"
+                .to_owned(),
+        );
+    }
+    run.checked(Invariant::D2);
+    let committed = shared.committed.load(Ordering::Acquire);
+    if committed != 1 {
+        run.fail(
+            Invariant::D2,
+            format!("deferred: the crash-free run committed the host's notice {committed} times"),
+        );
+    }
+    let marks = shared.marks.read(Clone::clone);
+    let carried = marks
+        .iter()
+        .enumerate()
+        .filter(|(at, ran)| {
+            let before = at
+                .checked_sub(1)
+                .and_then(|previous| marks.get(previous))
+                .copied()
+                .unwrap_or(0);
+            **ran > before
+        })
+        .map(|(at, _)| at as u64)
+        .collect();
+    Ok((live.appends.load(Ordering::Acquire), bodies, carried))
+}
+
+fn judge_replies(
+    run: &mut Run,
+    published: &BTreeSet<u64>,
+    existing: &BTreeMap<u64, TurnState>,
+    resumed: &[(u64, u64, String)],
+) {
+    for turn in published {
+        run.checked(Invariant::D1);
+        run.cover("deferred_reply_kept");
+        if existing.get(turn) != Some(&TurnState::Completed) {
+            run.fail(
+                Invariant::D1,
+                format!(
+                    "deferred: turn {turn}'s reply was published before the crash, yet the reopened log holds it as {:?}",
+                    existing.get(turn)
+                ),
+            );
+        }
+        if resumed.iter().any(|(at, _, _)| at == turn) {
+            run.fail(
+                Invariant::D1,
+                format!(
+                    "deferred: turn {turn}'s reply was published before the crash, yet the reopened session asked the model again"
+                ),
+            );
+        }
+    }
+}
+
+fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, last: &str) -> bool {
+    let mut unknown = false;
+    for (&(turn, round), &count) in runs {
+        if !plan.external {
+            if count > 1 {
+                run.cover("deferred_read_rerun");
+            }
+            continue;
+        }
+        run.checked(Invariant::D3);
+        if count > 1 {
+            run.fail(
+                Invariant::D3,
+                format!("deferred: external call {turn}.{round} ran {count} times"),
+            );
+        }
+    }
+    if !plan.external {
+        return false;
+    }
+    if last.contains(UNKNOWN_OUTCOME) {
+        unknown = true;
+        run.cover("deferred_unknown_outcome");
+        run.checked(Invariant::D3);
+        if plan.receipts {
+            run.fail(
+                Invariant::D3,
+                "deferred: every external call keeps a receipt, yet the model saw an unknown outcome"
+                    .to_owned(),
+            );
+        }
+    }
+    for turn in 0..plan.turns {
+        let rounds = plan.rounds[usize::try_from(turn).unwrap_or(usize::MAX)];
+        for round in 0..rounds {
+            let ran = runs.contains_key(&(turn, round));
+            let own = last.contains(&format!("ran {turn}.{round}"));
+            if !ran || own {
+                continue;
+            }
+            run.checked(Invariant::D3);
+            if !last.contains(UNKNOWN_OUTCOME) {
+                run.fail(
+                    Invariant::D3,
+                    format!(
+                        "deferred: external call {turn}.{round} ran, its result was lost, and the model never saw an unknown outcome"
+                    ),
+                );
+            }
+        }
+    }
+    unknown
+}
+
+fn judge_render(
+    run: &mut Run,
+    expected: Option<&[u8]>,
+    resumed: &[(u64, u64, String)],
+    live: &Bodies,
+    unknown: bool,
+    rerun: bool,
+) {
+    if !rerun
+        && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
+        && String::from_utf8_lossy(expected).contains(&prompt(*turn))
+    {
+        run.checked(Invariant::D5);
+        if expected != first.as_bytes() {
+            let at = first_difference(expected, first.as_bytes());
+            run.fail(
+                Invariant::D5,
+                format!(
+                    "deferred: the first request after the crash differs from the refolded gate log at byte {at}: refolded {:?} sent {:?}",
+                    around(expected, at),
+                    around(first.as_bytes(), at)
+                ),
+            );
+        }
+    }
+    if unknown {
+        return;
+    }
+    let live: BTreeMap<(u64, u64), &String> = live
+        .iter()
+        .map(|(turn, answered, body)| ((*turn, *answered), body))
+        .collect();
+    for (turn, answered, body) in resumed {
+        let Some(live) = live.get(&(*turn, *answered)) else {
+            continue;
+        };
+        run.checked(Invariant::D5);
+        if *live != body {
+            let at = first_difference(live.as_bytes(), body.as_bytes());
+            run.fail(
+                Invariant::D5,
+                format!(
+                    "deferred: turn {turn} call {answered} sent other bytes after the crash than live, from byte {at}: live {:?} resumed {:?}",
+                    around(live.as_bytes(), at),
+                    around(body.as_bytes(), at)
+                ),
+            );
+        }
+    }
+}
+
+fn stale_fenced(gates: &MemoryGates) -> Result<(), String> {
+    let session = Session::new(SESSION);
+    let tip = nanocode_sync::block_on(gates.tip(&session))
+        .map_err(|error| format!("read the head: {error}"))?
+        .ok_or("the reopened session has no head")?;
+    let stale = Head {
+        epoch: tip.head.epoch - 1,
+        ..tip.head
+    };
+    let gate = nanocode_gatelog::encode(
+        session.key(),
+        nanocode_gatelog::Header {
+            kind: nanocode_gatelog::Kind::Reply,
+            epoch: stale.epoch,
+            seq: stale.last + 1,
+            turn: 0,
+        },
+        &[Entry::Close(nanocode_gatelog::Outcome::Completed)],
+        Vec::new(),
+        Codec::Plain,
+    )
+    .map_err(|error| format!("encode a stale gate: {error}"))?;
+    match nanocode_sync::block_on(gates.append(&session, stale, &gate)) {
+        Err(GateError::Fenced { .. }) => {}
+        landed => {
+            return Err(format!(
+                "the crashed epoch {} appended after epoch {} claimed: {landed:?}",
+                stale.epoch, tip.head.epoch
+            ));
+        }
+    }
+    let after = nanocode_sync::block_on(gates.tip(&session))
+        .map_err(|error| format!("read the head: {error}"))?;
+    if after.map(|tip| tip.head) != Some(tip.head) {
+        return Err("a fenced append moved the head".to_owned());
+    }
+    Ok(())
+}
+
+fn scenario(run: &mut Run) -> Result<(), String> {
+    let turns = run.rng.range(TURNS.0, TURNS.1);
+    let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
+    let external = run.rng.below(LEANS) != 0;
+    let receipts = external && run.rng.below(2) == 0;
+    let plan = Plan {
+        turns,
+        rounds,
+        external,
+        receipts,
+        gated: if external {
+            EffectClass::External
+        } else {
+            EffectClass::None
+        },
+    };
+    let clock = Clock::new();
+    let seed = run.seed;
+    let (total, live, carried) = reference(run, &plan, &clock)?;
+    let aimed = !carried.is_empty() && run.rng.below(LEANS) != 0;
+    let (at, after) = if aimed {
+        run.cover("deferred_crash_after_run");
+        (carried[run.rng.below(carried.len() as u64) as usize], false)
+    } else {
+        (run.rng.below(total), run.rng.below(2) == 0)
+    };
+    run.cover(if after {
+        "deferred_crash_after_gate"
+    } else {
+        "deferred_crash_before_gate"
+    });
+    let memory = Arc::new(MemoryGates::new());
+    let shared = plan.resumed();
+    let crashing = CrashGates::new(
+        Arc::clone(&memory),
+        if after {
+            Crash::After(at)
+        } else {
+            Crash::Before(at)
+        },
+        &shared,
+    );
+    let first = crate::host::entered(seed, &clock, || {
+        epoch(
+            seed,
+            &clock,
+            session(crashing, Arc::clone(&shared), &plan, None),
+        )
+    });
+    if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
+        return Err(format!(
+            "the run never crashed at gate append {at}: it ended {:?}",
+            first.0
+        ));
+    }
+    let published = shared.published.read(Clone::clone);
+    let sent = shared.bodies.read(Vec::len);
+    let committed = shared.committed.load(Ordering::Acquire);
+    let landed = memory.meter().appends;
+    run.cover(if landed == 0 {
+        "deferred_crash_before_facts"
+    } else {
+        "deferred_reopened_from_fold"
+    });
+    let expected = finished(
+        "the refold",
+        crate::host::entered(seed, &clock, || {
+            epoch(
+                seed,
+                &clock,
+                refolded(
+                    &memory,
+                    plan.gated,
+                    plan.receipts.then(|| Arc::clone(&shared)),
+                ),
+            )
+        }),
+    )?;
+    let reads = memory.reads();
+    let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never, &shared);
+    let ran = crate::host::entered(seed, &clock, || {
+        epoch(
+            seed,
+            &clock,
+            session(reopened, Arc::clone(&shared), &plan, None),
+        )
+    });
+    judge_writes(run, "the crashed and reopened runs", &shared);
+    let existing = finished(
+        &format!(
+            "the reopened run (crash {} gate append {at} of {total}, rounds {:?}, external {external})",
+            if after { "after" } else { "before" },
+            plan.rounds
+        ),
+        ran,
+    )?;
+    run.checked(Invariant::D4);
+    if let Err(error) = stale_fenced(&memory) {
+        run.fail(Invariant::D4, format!("deferred: {error}"));
+    }
+    let bodies = shared.bodies.read(Clone::clone);
+    let resumed = &bodies[sent..];
+    judge_replies(run, &published, &existing, resumed);
+    let last = &bodies.last().ok_or("no model request")?.2;
+    for turn in 0..=turns {
+        run.checked(Invariant::D2);
+        let held = last.matches(&prompt(turn)).count();
+        if held != 1 {
+            run.fail(
+                Invariant::D2,
+                format!("deferred: the last request holds turn {turn}'s prompt {held} times"),
+            );
+        }
+    }
+    let gates = finished(
+        "reading the reopened gate log",
+        crate::host::entered(seed, &clock, || {
+            epoch(seed, &clock, collected(&memory.copied()))
+        }),
+    )?;
+    judge_notice(run, "the reopened run", &gates, last);
+    run.checked(Invariant::D2);
+    let recommitted = shared.committed.load(Ordering::Acquire) - committed;
+    if landed > 0 && recommitted > 0 {
+        run.fail(
+            Invariant::D2,
+            format!(
+                "deferred: the reopen over {landed} landed gates committed the host's notice {recommitted} more times"
+            ),
+        );
+    }
+    let runs = shared.runs.read(Clone::clone);
+    let undispatched = shared.undispatched.load(Ordering::Acquire) > 0;
+    if undispatched {
+        run.cover("deferred_not_dispatched");
+    }
+    let unknown = judge_effects(run, &plan, &runs, last) || undispatched;
+    if shared.recovered.load(Ordering::Acquire) > 0 {
+        run.cover("deferred_receipt_recovered");
+    }
+    judge_render(
+        run,
+        expected.as_deref(),
+        resumed,
+        &live,
+        unknown,
+        undispatched,
+    );
+    let read = memory.reads().gate_bytes - reads.gate_bytes;
+    let stored = memory.meter().gate_bytes;
+    run.checked(Invariant::D8);
+    if read > stored {
+        run.fail(
+            Invariant::D8,
+            format!("deferred: the reopen read {read} gate bytes of a {stored} byte log"),
+        );
+    }
+    run.count("deferred_turns", turns);
+    run.count("deferred_appends", total);
+    run.count("deferred_requests", bodies.len() as u64);
+    run.count(
+        "deferred_announced",
+        shared.announced.load(Ordering::Acquire),
+    );
+    run.mix(last.as_bytes());
+    Ok(())
+}
+
+pub fn drive(run: &mut Run, _workload: &Workload) {
+    let mutation = ALL
+        .into_iter()
+        .find(|mutation| run.is(super::WriteSetMutation::Deferred(*mutation)));
+    nanocode::claude::sim::mutate(
+        mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
+    );
+    let scenario = scenario(run);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    if let Err(error) = scenario {
+        run.fail(Invariant::D1, format!("deferred: {error}"));
+    }
+}

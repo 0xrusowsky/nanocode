@@ -372,7 +372,9 @@ impl ClaudeBuilder {
             .capabilities(nanocode_agent_core::ModelTransport::Native)
             .check_service_tier(initial.service_tier)?;
         let existing = Arc::new(AtomicBool::new(false));
-        let folded = match state.facts_only() {
+        let folded = match state.facts_only()
+            && !crate::sim::mutated(crate::sim::Mutation::DeferredJournalOnStore)
+        {
             true => Some(Folded::open(state).await?),
             false => None,
         };

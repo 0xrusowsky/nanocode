@@ -10,6 +10,7 @@ mod current;
 mod disk;
 mod meter;
 mod real_core;
+mod real_deferred;
 mod real_runtime;
 mod real_sql;
 mod real_subagents;
@@ -98,6 +99,7 @@ pub enum WriteSetMutation {
     Sql(real_sql::Mutation),
     Subagents(real_subagents::Mutation),
     Runtime(real_runtime::Mutation),
+    Deferred(real_deferred::Mutation),
 }
 
 impl WriteSetMutation {
@@ -119,6 +121,7 @@ impl WriteSetMutation {
         all.extend(real_sql::ALL.map(Self::Sql));
         all.extend(real_subagents::ALL.map(Self::Subagents));
         all.extend(real_runtime::ALL.map(Self::Runtime));
+        all.extend(real_deferred::ALL.map(Self::Deferred));
         all
     }
 
@@ -147,6 +150,7 @@ impl WriteSetMutation {
             Self::Sql(mutation) => mutation.name(),
             Self::Subagents(mutation) => mutation.name(),
             Self::Runtime(mutation) => mutation.name(),
+            Self::Deferred(mutation) => mutation.name(),
         }
     }
 
@@ -169,6 +173,7 @@ impl WriteSetMutation {
             Self::Sql(mutation) => mutation.target(),
             Self::Subagents(mutation) => mutation.target(),
             Self::Runtime(mutation) => mutation.target(),
+            Self::Deferred(mutation) => mutation.target(),
         })
     }
 
@@ -195,6 +200,7 @@ pub enum Subject {
     Sql,
     Runtime,
     Subagents,
+    RuntimeDeferred,
 }
 
 impl Subject {
@@ -230,6 +236,7 @@ impl Subject {
             ],
             Self::Runtime => &[real_runtime::COVERAGE],
             Self::Subagents => &[real_subagents::COVERAGE],
+            Self::RuntimeDeferred => &[real_deferred::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -287,6 +294,7 @@ impl WriteSetArgs {
                     "sql" => Subject::Sql,
                     "runtime" => Subject::Runtime,
                     "subagents" => Subject::Subagents,
+                    "runtime_deferred" => Subject::RuntimeDeferred,
                     _ => return None,
                 }
             }
@@ -371,7 +379,9 @@ impl Run {
     fn new(seed: u64, args: WriteSetArgs) -> Self {
         let mut rng = Rng::derive(seed, SCENARIO);
         let shape = match args.subject {
-            Subject::Sql | Subject::Runtime | Subject::Subagents => store::Shape::Pg,
+            Subject::Sql | Subject::Runtime | Subject::Subagents | Subject::RuntimeDeferred => {
+                store::Shape::Pg
+            }
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }
@@ -442,6 +452,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::Sql => real_sql::drive(&mut run, &turns),
             Subject::Runtime => real_runtime::drive(&mut run, &turns),
             Subject::Subagents => real_subagents::drive(&mut run, &turns),
+            Subject::RuntimeDeferred => real_deferred::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }
@@ -500,6 +511,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Subagents {
         command.push_str(" --subject subagents");
+    }
+    if args.subject == Subject::RuntimeDeferred {
+        command.push_str(" --subject runtime_deferred");
     }
     if let Some(turns) = args.scale {
         command.push_str(&format!(" --scale {turns}"));

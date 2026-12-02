@@ -687,6 +687,9 @@ default_table='
 1 canary_write_set_runtime_recover_skipped canary:16 --scenario write_set --subject runtime --mutation runtime_recover_skipped
 1 canary_write_set_runtime_exec_ungated canary:16 --scenario write_set --subject runtime --mutation runtime_exec_ungated
 1 canary_write_set_runtime_fold_resume_readmits canary:16 --scenario write_set --subject runtime --mutation runtime_fold_resume_readmits
+1 write_set_runtime_deferred pass --scenario write_set --subject runtime_deferred
+1 canary_write_set_deferred_notice_reopened canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_notice_reopened
+1 canary_write_set_deferred_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_journal_on_store
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
 # write_set records and disk
