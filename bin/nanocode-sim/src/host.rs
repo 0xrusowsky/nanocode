@@ -148,6 +148,10 @@ impl Host for SimulatedHost {
         }))
     }
 
+    fn drives_blocking(&self) -> bool {
+        CURRENT.with_borrow(Option::is_some)
+    }
+
     fn spawn(&self, future: HostFuture) {
         let site = if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {
             let trace = std::backtrace::Backtrace::force_capture().to_string();
