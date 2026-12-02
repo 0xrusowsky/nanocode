@@ -193,6 +193,7 @@ pub enum Entry {
     },
     Seen {
         ids: Vec<[u8; ID_BYTES]>,
+        turns: Vec<u64>,
     },
     Close {
         outcome: u8,
@@ -211,7 +212,13 @@ impl Entry {
             | Self::Summary { content } => content.payload(),
             Self::Output { blocks, .. } => blocks.iter().map(Block::payload).sum(),
             Self::Value { bytes, .. } => bytes.len(),
-            Self::Seen { ids } => ids.len() * ID_BYTES,
+            Self::Seen { ids, turns } => {
+                let mut turn_bytes = Vec::new();
+                for turn in turns {
+                    varint(&mut turn_bytes, *turn);
+                }
+                ids.len() * ID_BYTES + turn_bytes.len()
+            }
             Self::Template { .. } | Self::Close { .. } => 0,
             Self::Derivable { bytes, .. } => bytes.len(),
         }
@@ -387,9 +394,10 @@ fn entry(entry: &Entry) -> (u8, Vec<u8>) {
             content(&mut out, body);
             6
         }
-        Entry::Seen { ids } => {
+        Entry::Seen { ids, turns } => {
             varint(&mut out, ids.len() as u64);
-            for id in ids {
+            for (id, turn) in ids.iter().zip(turns) {
+                varint(&mut out, *turn);
                 out.extend_from_slice(id);
             }
             7
@@ -551,10 +559,12 @@ impl<'a> Reader<'a> {
             7 => {
                 let count = self.varint()?;
                 let mut ids = Vec::new();
+                let mut turns = Vec::new();
                 for _ in 0..count {
+                    turns.push(self.varint()?);
                     ids.push(self.fixed()?);
                 }
-                Entry::Seen { ids }
+                Entry::Seen { ids, turns }
             }
             8 => Entry::Close {
                 outcome: self.byte()?,

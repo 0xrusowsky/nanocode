@@ -216,7 +216,7 @@ fn owed(run: &mut Run, world: &mut World, live: &gatelog::LiveContext) {
             Owed::Ack(id) => (
                 live.entries().iter().any(|entry| match &entry.entry {
                     gatelog::Entry::Input { id: at, .. } => at == id,
-                    gatelog::Entry::Seen(ids) => ids.contains(id),
+                    gatelog::Entry::Seen(ids) => ids.iter().any(|(_, seen)| seen == id),
                     _ => false,
                 }),
                 "an acknowledged input".to_owned(),
@@ -259,7 +259,7 @@ impl Core {
                 record::Entry::Input { class, id, .. } if *class != InputClass::Harness => {
                     vec![*id]
                 }
-                record::Entry::Seen { ids } => ids.clone(),
+                record::Entry::Seen { ids, .. } => ids.clone(),
                 _ => Vec::new(),
             })
             .collect();
@@ -413,7 +413,12 @@ impl Core {
         if self.mirror.plain > workload.compact_at {
             owed(run, world, self.writer.live());
             let digest = *blake3(TEMPLATE).as_bytes();
-            let seen = self.recent(workload.seen_window);
+            let ordinal = self.writer.ordinal();
+            let seen = self
+                .recent(workload.seen_window)
+                .into_iter()
+                .map(|id| (ordinal, id))
+                .collect();
             self.writer
                 .compact(digest, &turn.summary, Vec::new(), seen)?;
             self.commit(run, store, world)?;

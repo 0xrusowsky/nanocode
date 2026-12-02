@@ -253,7 +253,7 @@ impl LiveContext {
                 Entry::Input { id, .. } => {
                     self.seen.insert(*id);
                 }
-                Entry::Seen(ids) => self.seen.extend(ids.iter().copied()),
+                Entry::Seen(ids) => self.seen.extend(ids.iter().map(|(_, id)| *id)),
                 Entry::Template(digest) => self.template = Some(*digest),
                 _ => {}
             }

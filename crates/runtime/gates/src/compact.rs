@@ -25,24 +25,23 @@ pub(crate) const fn client(entry: &Entry) -> bool {
 }
 
 impl GateSession {
-    pub fn seen_window(&self) -> Result<Vec<ClientId>, GatesError> {
+    pub fn seen_window(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
         let writer = self.writer()?;
         let now = writer.ordinal();
         let window = self.policy().seen;
-        let mut ids: Vec<ClientId> = writer
+        let mut ids: Vec<(u64, ClientId)> = writer
             .live()
             .entries()
             .iter()
-            .filter(|live| window.holds(live.turn, now))
             .flat_map(|live| match &live.entry {
-                Entry::Input { id, .. } => std::slice::from_ref(id),
-                Entry::Seen(ids) => ids.as_slice(),
-                _ => &[],
+                Entry::Input { id, .. } => vec![(live.turn, *id)],
+                Entry::Seen(ids) => ids.clone(),
+                _ => Vec::new(),
             })
-            .copied()
+            .filter(|(turn, _)| window.holds(*turn, now))
             .collect();
-        ids.sort_unstable();
-        ids.dedup();
+        ids.sort_unstable_by(|left, right| left.1.cmp(&right.1).then(right.0.cmp(&left.0)));
+        ids.dedup_by(|later, kept| later.1 == kept.1);
         Ok(ids)
     }
 

@@ -227,7 +227,7 @@ impl Writer {
             .live
             .entries
             .iter()
-            .any(|(_, entry)| matches!(entry, Entry::Seen { ids } if ids.contains(id)));
+            .any(|(_, entry)| matches!(entry, Entry::Seen { ids, .. } if ids.contains(id)));
         if seen {
             run.cover("dedupe_seen");
         }
@@ -241,7 +241,7 @@ impl Writer {
             .iter()
             .flat_map(|(_, entry)| match entry {
                 Entry::Input { class, id, .. } if *class != InputClass::Harness => vec![*id],
-                Entry::Seen { ids } => ids.clone(),
+                Entry::Seen { ids, .. } => ids.clone(),
                 _ => Vec::new(),
             })
             .collect();
@@ -397,7 +397,10 @@ impl Writer {
             Entry::Summary {
                 content: Content::Inline(turn.summary.clone()),
             },
-            Entry::Seen { ids },
+            Entry::Seen {
+                turns: vec![0; ids.len()],
+                ids,
+            },
         ];
         self.gate(run, store, world, Kind::Compaction, entries)?;
         run.count("compactions", 1);
@@ -851,7 +854,7 @@ fn owed(run: &mut Run, world: &mut World, live: &Live, head: Head) {
             Owed::Ack(id) => (
                 live.entries.iter().any(|(_, entry)| match entry {
                     Entry::Input { id: at, .. } => at == id,
-                    Entry::Seen { ids } => ids.contains(id),
+                    Entry::Seen { ids, .. } => ids.contains(id),
                     _ => false,
                 }),
                 "an acknowledged input".to_owned(),

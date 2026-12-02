@@ -144,7 +144,7 @@ pub enum Entry {
         bytes: Vec<u8>,
     },
     Summary(Content),
-    Seen(Vec<ClientId>),
+    Seen(Vec<(u64, ClientId)>),
     Close(Outcome),
 }
 
@@ -212,7 +212,14 @@ impl Entry {
             Self::Result { content, .. } | Self::Summary(content) => content.payload_len(),
             Self::Template(_) => HASH_BYTES,
             Self::Value { bytes, .. } => bytes.len(),
-            Self::Seen(ids) => ids.len() * ID_BYTES,
+            Self::Seen(ids) => ids
+                .iter()
+                .map(|(turn, _)| {
+                    let mut turn_bytes = Vec::new();
+                    put_var(&mut turn_bytes, *turn);
+                    turn_bytes.len() + ID_BYTES
+                })
+                .sum(),
             Self::Close(_) => 0,
         }
     }
@@ -438,7 +445,8 @@ fn put_payload(out: &mut Vec<u8>, entry: &Entry) -> u8 {
         }
         Entry::Seen(ids) => {
             put_var(out, ids.len() as u64);
-            for id in ids {
+            for (turn, id) in ids {
+                put_var(out, *turn);
                 out.extend_from_slice(id);
             }
             SEEN
@@ -688,7 +696,8 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
             let count = reader.var()?;
             let mut ids = Vec::new();
             for _ in 0..count {
-                ids.push(reader.array()?);
+                let turn = reader.var()?;
+                ids.push((turn, reader.array()?));
             }
             Entry::Seen(ids)
         }

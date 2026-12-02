@@ -455,7 +455,7 @@ impl Writer {
         template: Hash,
         summary: &[u8],
         retained: Vec<Entry>,
-        seen: Vec<ClientId>,
+        seen: Vec<(u64, ClientId)>,
     ) -> Result<&Encoded, WriterError> {
         self.idle()?;
         let then = match self.turn {

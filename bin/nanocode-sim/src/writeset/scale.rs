@@ -145,7 +145,7 @@ pub fn shape(gate: &Gate, chunks: usize) -> u64 {
             Entry::Output { blocks, .. } => words.extend([2, blocks.len() as u64]),
             Entry::Template { .. } => words.push(3),
             Entry::Value { .. } => words.push(4),
-            Entry::Seen { ids } => words.extend([5, ids.len() as u64]),
+            Entry::Seen { ids, .. } => words.extend([5, ids.len() as u64]),
             Entry::Close { .. } => words.push(6),
             Entry::Derivable { .. } => words.push(7),
         }
