@@ -54,8 +54,8 @@ pub const TRANSIENT_CONSTANT_BYTES: usize = 4 << 20;
 pub const REOPEN_GROWTH_MAX: usize = 2;
 const PLATEAU_GROWTH_NUMERATOR: usize = 5;
 const PLATEAU_GROWTH_DENOMINATOR: usize = 4;
-const HOST_LIMITS: [&str; 8] = [
-    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS",
+const HOST_LIMITS: [&str; 9] = [
+    "PREFIX", "REPLAY", "BUDGET", "WRITE", "REOPEN", "FLAT", "BUILD", "READS", "SLOPE",
 ];
 const REBUILT_FIELD: &str = "rebuilt=on";
 
@@ -302,6 +302,7 @@ struct Case {
     budget: Option<u64>,
     reopen: Option<usize>,
     plateau: bool,
+    slope: Option<u64>,
     row_bytes: Option<u64>,
     reads_per_turn: Option<u64>,
     released: bool,
@@ -348,6 +349,7 @@ impl Gated {
                 ("budget", bytes) => case.budget = Some(bytes.parse().ok()?),
                 ("reopen_bytes", bytes) => case.reopen = Some(bytes.parse().ok()?),
                 ("flat", "plateau") => case.plateau = true,
+                ("slope_ppm", ppm) => case.slope = Some(ppm.parse().ok()?),
                 ("row_bytes", bytes) => case.row_bytes = Some(bytes.parse().ok()?),
                 ("reads_per_turn", reads) => case.reads_per_turn = Some(reads.parse().ok()?),
                 ("threads", "on") => case.threads = true,
@@ -421,6 +423,7 @@ struct Options {
     budget: Option<u64>,
     reopen: Option<usize>,
     plateau: bool,
+    slope: Option<u64>,
     row_bytes: u64,
     reads_per_turn: Option<u64>,
     released: bool,
@@ -459,6 +462,7 @@ impl Options {
             budget: None,
             reopen: None,
             plateau: false,
+            slope: None,
             row_bytes: CLOUDFLARE_VALUE_BYTES,
             reads_per_turn: None,
             seed: 1,
@@ -563,6 +567,7 @@ impl Options {
         options.budget = case.budget.or(options.budget);
         options.reopen = case.reopen.or(options.reopen);
         options.plateau |= case.plateau;
+        options.slope = case.slope.or(options.slope);
         options.row_bytes = case.row_bytes.unwrap_or(options.row_bytes);
         options.reads_per_turn = case.reads_per_turn.or(options.reads_per_turn);
         options.threads |= case.threads;
@@ -606,12 +611,15 @@ fn verdict(options: &Options, entry: Option<&Gated>, combo: &str, report: &Repor
         .map(|(turn, heap)| format!("{turn}={heap}"))
         .collect();
     println!(
-        "{combo:<14} largest durable write {} B (limit {}), budget {}, reopen heap {}, {}{:016x}",
+        "{combo:<14} largest durable write {} B (limit {}), budget {}, slope {} ppm, reopen heap {}, {}{:016x}",
         report.write_max,
         report.write_limit,
         report
             .budget
             .map_or_else(|| "none".to_owned(), |budget| format!("{budget} B")),
+        report
+            .slope_ppm()
+            .map_or_else(|| "-".to_owned(), |ppm| ppm.to_string()),
         if reopens.is_empty() {
             "-".to_owned()
         } else {
@@ -737,10 +745,11 @@ pub enum MemoryMutation {
     MergedResident,
     RestoredOwnersHeld,
     AdmittedBaseKept,
+    CommittedKeysOwned,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -767,6 +776,7 @@ impl MemoryMutation {
         Self::MergedResident,
         Self::RestoredOwnersHeld,
         Self::AdmittedBaseKept,
+        Self::CommittedKeysOwned,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -803,6 +813,7 @@ impl MemoryMutation {
             Self::MergedResident => "merged_resident",
             Self::RestoredOwnersHeld => "restored_owners_held",
             Self::AdmittedBaseKept => "admitted_base_kept",
+            Self::CommittedKeysOwned => "committed_keys_owned",
         }
     }
 
@@ -821,6 +832,7 @@ impl MemoryMutation {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
             Self::RestoredOwnersHeld => entry.combo == "claude/cold" && entry.gated(),
+            Self::CommittedKeysOwned => entry.case.slope.is_some(),
             Self::RowsUnsplit => entry.case.row_bytes.is_some(),
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
@@ -908,6 +920,7 @@ impl MemoryMutation {
             | Self::MergedResident
             | Self::AdmittedBaseKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
+            Self::CommittedKeysOwned => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
         }
@@ -924,7 +937,8 @@ impl MemoryMutation {
             | Self::BuildFromExecutable
             | Self::ResumableReadsHistory
             | Self::BatchReadsDropped
-            | Self::MergedResident => ClaudeMutation::None,
+            | Self::MergedResident
+            | Self::CommittedKeysOwned => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -969,7 +983,8 @@ impl MemoryMutation {
             | Self::RecordsUnkept
             | Self::MergedResident
             | Self::RestoredOwnersHeld
-            | Self::AdmittedBaseKept => TurnLogMutation::None,
+            | Self::AdmittedBaseKept
+            | Self::CommittedKeysOwned => TurnLogMutation::None,
         }
     }
 
@@ -984,6 +999,7 @@ impl MemoryMutation {
     const fn durability(self) -> DurabilityMutation {
         match self {
             Self::ResumableReadsHistory => DurabilityMutation::ResumableReadsHistory,
+            Self::CommittedKeysOwned => DurabilityMutation::CommittedKeysOwned,
             _ => DurabilityMutation::None,
         }
     }
@@ -1174,6 +1190,8 @@ struct Report {
     reopens: Vec<(u64, usize)>,
     reopen_limit: Option<usize>,
     plateau: bool,
+    slope_limit: Option<u64>,
+    kept_first: Option<(usize, usize)>,
     body: usize,
     requests: u64,
     unstable: u64,
@@ -1228,6 +1246,15 @@ impl Report {
                 "broken"
             },
         )
+    }
+
+    /// Retained bytes the run gained per million bytes of history after its first turn: what a
+    /// session keeps for each record it has written, when its agent is closed and reopened.
+    fn slope_ppm(&self) -> Option<u64> {
+        let (history, retained) = self.kept_first?;
+        let grown = self.history.checked_sub(history).filter(|grown| *grown > 0)?;
+        let kept = self.retained.saturating_sub(retained) as u128;
+        u64::try_from(kept * 1_000_000 / grown as u128).ok()
     }
 
     fn caught(&self, options: &Options) -> bool {
@@ -1307,6 +1334,11 @@ impl Report {
         if self.reads_limit.is_some_and(|limit| self.reads_max > limit) {
             breaches.push("READS");
         }
+        if let Some(limit) = self.slope_limit
+            && self.slope_ppm().is_some_and(|ppm| ppm > limit)
+        {
+            breaches.push("SLOPE");
+        }
         breaches
     }
 
@@ -1322,6 +1354,7 @@ impl Report {
             model.largest(),
             model.body(),
         );
+        self.kept_first.get_or_insert((history, retained));
         self.history = history;
         self.messages = messages;
         self.largest = largest;
@@ -1578,6 +1611,7 @@ async fn run(
             .map(|bytes| usize::try_from(bytes).expect("a budget fits")),
         reopen_limit: options.reopen,
         plateau: options.plateau,
+        slope_limit: options.slope,
         write_limit: options.row_bytes,
         reads_limit: options.reads_per_turn,
         ..Report::default()
