@@ -253,7 +253,14 @@ impl SharedStore {
         let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
         if facts_only {
-            spawn_driver(drive_grouped(crate::MemoryStore::new()?, receiver))?;
+            let payloads = crate::MemoryStore::new()?;
+            spawn_driver(drive_grouped(
+                FactsOnly {
+                    facts: store,
+                    payloads,
+                },
+                receiver,
+            ))?;
         } else if store.concurrent_handle().is_some() {
             spawn_driver(drive_concurrently(store, receiver))?;
         } else {
@@ -2272,4 +2279,138 @@ pub(crate) fn spawn_operation(operation: impl Future<Output = ()> + Send + 'stat
 #[cfg(target_family = "wasm")]
 pub(crate) fn spawn_operation(operation: impl Future<Output = ()> + 'static) {
     nanocode_platform::spawn_local(operation);
+}
+
+struct FactsOnly<S> {
+    facts: S,
+    payloads: crate::MemoryStore,
+}
+
+impl<S: StateStore> StateStore for FactsOnly<S> {
+    fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
+        self.facts.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        true
+    }
+
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        self.payloads.read_record(state_id, key)
+    }
+
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        self.payloads.peek(state_id)
+    }
+
+    fn owner<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
+        self.payloads.owner(state_id)
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.payloads.acquire(state_id, owner_id)
+    }
+
+    fn release<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.payloads.release(state_id, owner)
+    }
+
+    fn acquire_with<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+        update: crate::StoreUpdate,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.payloads.acquire_with(state_id, owner_id, update)
+    }
+
+    fn acquire_with_settle<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+        update: crate::StoreUpdate,
+        settle: Settle,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.payloads
+            .acquire_with_settle(state_id, owner_id, update, settle)
+    }
+
+    fn acquire_with_companion<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+        update: crate::StoreUpdate,
+        companion_id: &'a str,
+        companion_owner: OwnerId,
+    ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
+        self.payloads.acquire_with_companion(
+            state_id,
+            owner_id,
+            update,
+            companion_id,
+            companion_owner,
+        )
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [crate::StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.facts.payload_kept(state_id);
+        self.payloads
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [crate::StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.facts.payload_kept(state_id);
+        self.payloads.put_records(state_id, records)
+    }
+
+    fn commit<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        commit: StateCommit<'a>,
+    ) -> StoreFuture<'a, Result<Committed, StoreError>> {
+        self.facts.payload_kept(state_id);
+        self.payloads
+            .commit(state_id, owner, expected_revision, commit)
+    }
+
+    fn commit_many(
+        &mut self,
+        commits: Vec<OwnedCommit>,
+    ) -> StoreFuture<'_, Vec<Result<Committed, StoreError>>> {
+        for commit in &commits {
+            self.facts.payload_kept(&commit.state_id);
+        }
+        self.payloads.commit_many(commits)
+    }
 }

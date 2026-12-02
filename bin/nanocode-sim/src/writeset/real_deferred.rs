@@ -386,6 +386,11 @@ impl StateStore for Watched {
         self.inner.facts_only()
     }
 
+    fn payload_kept(&mut self, state_id: &str) {
+        self.wrote();
+        self.inner.payload_kept(state_id);
+    }
+
     fn read_record<'a>(
         &'a mut self,
         state_id: &'a str,

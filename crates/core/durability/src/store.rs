@@ -631,6 +631,8 @@ pub trait StateStore: MaybeSend {
         false
     }
 
+    fn payload_kept(&mut self, _state_id: &str) {}
+
     fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
         None
     }
