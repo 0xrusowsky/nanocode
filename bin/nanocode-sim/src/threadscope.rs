@@ -99,7 +99,7 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 24] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 25] = [
     ("run_keeps_turns", TurnLogMutation::RunKeepsTurns),
     (
         "snapshot_resets_recovery",
@@ -148,6 +148,7 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 24] = [
         "unindexed_interiors_unloaded",
         TurnLogMutation::UnindexedInteriorsUnloaded,
     ),
+    ("evict_omits_base_held", TurnLogMutation::EvictOmitsBaseHeld),
 ];
 
 const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
@@ -163,7 +164,10 @@ const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
         "first_turn_rehydrates_conversation",
         ClaudeMutation::FirstTurnRehydratesConversation,
     ),
-    ("kept_tools_stay_static", ClaudeMutation::KeptToolsStayStatic),
+    (
+        "kept_tools_stay_static",
+        ClaudeMutation::KeptToolsStayStatic,
+    ),
 ];
 
 const DURABILITY_MUTATIONS: [(&str, DurabilityMutation); 1] = [(

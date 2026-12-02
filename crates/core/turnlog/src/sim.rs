@@ -116,6 +116,7 @@ pub enum Mutation {
     UnindexedInteriorsUnloaded,
     EstimatePerCommitPages,
     DeclineKeepsCommitSize,
+    EvictOmitsBaseHeld,
 }
 
 #[derive(Clone, Copy)]

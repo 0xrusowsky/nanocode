@@ -296,6 +296,18 @@ async fn tail(host: &Arc<MemoryLog>) -> Result<Tail, StoreError> {
 }
 
 async fn resumed(host: &Arc<MemoryLog>, policy: Policy) -> Result<Resumed, StoreError> {
+    resumed_mode(host, policy, false).await
+}
+
+async fn resumed_deferred(host: &Arc<MemoryLog>, policy: Policy) -> Result<Resumed, StoreError> {
+    resumed_mode(host, policy, true).await
+}
+
+async fn resumed_mode(
+    host: &Arc<MemoryLog>,
+    policy: Policy,
+    evict_before_read: bool,
+) -> Result<Resumed, StoreError> {
     let log = nanocode::turnlog::thread_scope_sim::open(
         Arc::clone(host) as Arc<dyn LogHost>,
         SCOPE,
@@ -304,6 +316,9 @@ async fn resumed(host: &Arc<MemoryLog>, policy: Policy) -> Result<Resumed, Store
     .await?;
     let mut store = log.store();
     let state = store.acquire(STATE, OwnerId::new()).await?.state;
+    if evict_before_read {
+        log.effect("deferred_evict", raw(&json!({}))).await?;
+    }
     let mut queue: Vec<String> = state
         .payload
         .as_deref()
@@ -942,10 +957,280 @@ fn flip(rng: &mut Rng, world: &World) {
     }
     drop(log);
     let turns = before + after;
-    runs_resumed(
+    if !runs_resumed(
         world,
         (&host, shape),
         &policy,
         (turns - 1, turns * replaces - 1),
-    );
+    ) {
+        return;
+    }
+    let Some(read) = driven(
+        world,
+        "a deferred index-run resume",
+        resumed_deferred(&host, policy.clone()),
+    ) else {
+        return;
+    };
+    match read {
+        Ok((_, reached, _)) => {
+            if let Some((key, _)) = reached.iter().find(|(_, value)| value.is_none()) {
+                flag(
+                    &world.wrong,
+                    format!(
+                        "flip: after a commit evicts the base page, a deferred resume finds no record {key}"
+                    ),
+                );
+                return;
+            }
+        }
+        Err(error) => {
+            flag(
+                &world.wrong,
+                format!("flip: deferred resume after commit fails: {error}"),
+            );
+            return;
+        }
+    }
+    base_below_run(world);
+}
+
+fn base_below_run(world: &World) {
+    let snap_policy = Policy {
+        max_tail_bytes: Some(1),
+        ..runs_policy(Some(1))
+    };
+    let read_policy = runs_policy(Some(16));
+    let host = Arc::new(MemoryLog::new());
+    let low_key = "b3:0000000000000000000000000000000000000000000000000000000000000000";
+    let high_key = "b3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    let setup = async {
+        let log = nanocode::turnlog::thread_scope_sim::open(
+            Arc::clone(&host) as Arc<dyn LogHost>,
+            SCOPE,
+            snap_policy.clone(),
+        )
+        .await?;
+        let mut store = log.store();
+        let acquired = store.acquire(STATE, OwnerId::new()).await?;
+        let first_payload = json!({"refs": [low_key, high_key]}).to_string();
+        store
+            .replace(
+                STATE,
+                &acquired.owner,
+                0,
+                &first_payload,
+                &[
+                    StoreRecord {
+                        key: low_key.to_owned(),
+                        value: inline(&json!({"k": "low"})),
+                    },
+                    StoreRecord {
+                        key: high_key.to_owned(),
+                        value: inline(&json!({"k": "high"})),
+                    },
+                ],
+            )
+            .await?;
+        log.effect("base_snap_1", raw(&json!({}))).await?;
+        log.effect("base_snap_2", raw(&json!({}))).await?;
+        Ok::<_, StoreError>(())
+    };
+    match driven(world, "base_below_run setup", setup) {
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            flag(&world.wrong, format!("base_below_run setup: {error}"));
+            return;
+        }
+        None => return,
+    }
+    let run_above = async {
+        let log = nanocode::turnlog::thread_scope_sim::open(
+            Arc::clone(&host) as Arc<dyn LogHost>,
+            SCOPE,
+            snap_policy.clone(),
+        )
+        .await?;
+        let mut store = log.store();
+        let other = store.acquire("z_other", OwnerId::new()).await?;
+        store
+            .replace(
+                "z_other",
+                &other.owner,
+                0,
+                &json!({"n": 1}).to_string(),
+                &[],
+            )
+            .await?;
+        log.effect("run_snap_1", raw(&json!({}))).await?;
+        log.effect("run_snap_2", raw(&json!({}))).await?;
+        Ok::<_, StoreError>(log.read(|fold| fold.index_runs()).await)
+    };
+    match on(world, "base_below_run run", run_above) {
+        Some(Ok(1..)) => {}
+        Some(Ok(0)) => {
+            flag(
+                &world.wrong,
+                "base_below_run: wrote no index run".to_owned(),
+            );
+            return;
+        }
+        Some(Err(error)) => {
+            flag(&world.wrong, format!("base_below_run run: {error}"));
+            return;
+        }
+        None => return,
+    }
+    let verify = async {
+        let log = nanocode::turnlog::thread_scope_sim::open(
+            Arc::clone(&host) as Arc<dyn LogHost>,
+            SCOPE,
+            read_policy.clone(),
+        )
+        .await?;
+        let mut store = log.store();
+        let acquired = store.acquire(STATE, OwnerId::new()).await?;
+        let before = store.read_record(STATE, low_key).await?;
+        log.effect("after_acquire", raw(&json!({}))).await?;
+        let after = store.read_record(STATE, low_key).await?;
+        Ok::<_, StoreError>((acquired.state.payload, before, after))
+    };
+    match driven(world, "base_below_run verify", verify) {
+        Some(Ok((Some(_), Some(_), Some(_)))) => {}
+        Some(Ok((payload, before, after))) => flag(
+            &world.wrong,
+            format!(
+                "base_below_run: low base key missing (state={}, before_evict={}, after_evict={})",
+                payload.is_some(),
+                before.is_some(),
+                after.is_some()
+            ),
+        ),
+        Some(Err(error)) => flag(&world.wrong, format!("base_below_run verify: {error}")),
+        None => {}
+    }
+    base_evict_with_cold_run_page(world);
+}
+
+fn base_evict_with_cold_run_page(world: &World) {
+    let snap_policy = Policy {
+        max_tail_bytes: Some(1),
+        ..runs_policy(Some(1))
+    };
+    let read_policy = runs_policy(Some(16));
+    let host = Arc::new(MemoryLog::new());
+    let probe = "a_probe";
+    let low_key = "b3:0000000000000000000000000000000000000000000000000000000000000000";
+    let setup = async {
+        let log = nanocode::turnlog::thread_scope_sim::open(
+            Arc::clone(&host) as Arc<dyn LogHost>,
+            SCOPE,
+            snap_policy.clone(),
+        )
+        .await?;
+        let mut store = log.store();
+        let a = store.acquire(STATE, OwnerId::new()).await?;
+        store
+            .replace(
+                STATE,
+                &a.owner,
+                0,
+                &json!({"refs": [low_key]}).to_string(),
+                &[StoreRecord {
+                    key: low_key.to_owned(),
+                    value: inline(&json!({"k": "low"})),
+                }],
+            )
+            .await?;
+        log.effect("base_snap_1", raw(&json!({}))).await?;
+        log.effect("base_snap_2", raw(&json!({}))).await?;
+        Ok::<_, StoreError>(())
+    };
+    match driven(world, "base_evict_with_cold_run_page setup", setup) {
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            flag(
+                &world.wrong,
+                format!("base_evict_with_cold_run_page setup: {error}"),
+            );
+            return;
+        }
+        None => return,
+    }
+    let run_at_state = async {
+        let log = nanocode::turnlog::thread_scope_sim::open(
+            Arc::clone(&host) as Arc<dyn LogHost>,
+            SCOPE,
+            snap_policy.clone(),
+        )
+        .await?;
+        let mut store = log.store();
+        let a = store.acquire(STATE, OwnerId::new()).await?;
+        store
+            .replace(
+                STATE,
+                &a.owner,
+                1,
+                &json!({"refs": [low_key], "v": 2}).to_string(),
+                &[],
+            )
+            .await?;
+        for extra in ["z_keep_1", "z_keep_2"] {
+            let held = store.acquire(extra, OwnerId::new()).await?;
+            store
+                .replace(extra, &held.owner, 0, &json!({"e": extra}).to_string(), &[])
+                .await?;
+        }
+        log.effect("run_snap_1", raw(&json!({}))).await?;
+        log.effect("run_snap_2", raw(&json!({}))).await?;
+        let p = store.acquire(probe, OwnerId::new()).await?;
+        store
+            .replace(probe, &p.owner, 0, &json!({"p": 1}).to_string(), &[])
+            .await?;
+        log.effect("run2_snap_1", raw(&json!({}))).await?;
+        log.effect("run2_snap_2", raw(&json!({}))).await?;
+        Ok::<_, StoreError>(log.read(|fold| fold.index_runs()).await)
+    };
+    match on(world, "base_evict_with_cold_run_page run", run_at_state) {
+        Some(Ok(2..)) => {}
+        Some(Ok(runs)) => {
+            flag(
+                &world.wrong,
+                format!("base_evict_with_cold_run_page: expected >=2 index runs, got {runs}"),
+            );
+            return;
+        }
+        Some(Err(error)) => {
+            flag(
+                &world.wrong,
+                format!("base_evict_with_cold_run_page run: {error}"),
+            );
+            return;
+        }
+        None => return,
+    }
+    let verify = async {
+        let log = nanocode::turnlog::thread_scope_sim::open(
+            Arc::clone(&host) as Arc<dyn LogHost>,
+            SCOPE,
+            read_policy.clone(),
+        )
+        .await?;
+        let mut store = log.store();
+        let _ = store.acquire(probe, OwnerId::new()).await?;
+        log.effect("evict_base_held", raw(&json!({}))).await?;
+        store.read_record(STATE, low_key).await
+    };
+    match driven(world, "base_evict_with_cold_run_page verify", verify) {
+        Some(Ok(Some(_))) => {}
+        Some(Ok(None)) => flag(
+            &world.wrong,
+            "base_evict_with_cold_run_page: base_held record vanished after evict".to_owned(),
+        ),
+        Some(Err(error)) => flag(
+            &world.wrong,
+            format!("base_evict_with_cold_run_page verify: {error}"),
+        ),
+        None => {}
+    }
 }

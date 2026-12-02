@@ -1905,16 +1905,18 @@ impl Fold {
         }
         run.chunks.insert(first.to_owned(), Page::Loaded(section));
         drop(end);
-        let waiting = self
-            .owners
-            .iter()
-            .filter(|(_, state)| matches!(state, Owner::Waiting { .. }))
+        self.settle_range("", None)
+    }
+
+    fn base_held_in(&self, first: &str) -> Vec<String> {
+        let end = self.page_end(first);
+        self.base_held
+            .range::<str, _>((
+                Bound::Included(first),
+                end.map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
+            ))
             .map(|(owner, _)| owner.clone())
-            .collect::<Vec<_>>();
-        for owner in waiting {
-            self.settle(&owner)?;
-        }
-        Ok(())
+            .collect()
     }
 
     pub(crate) fn run_paged(
@@ -2538,7 +2540,16 @@ impl Fold {
                 Page::Cold(_) => None,
             })
             .filter(|(first, _)| {
-                self.page_owners(first).all(|(_, state)| {
+                let end = self.page_end(first);
+                let held_clean = self
+                    .base_held
+                    .range::<str, _>((
+                        Bound::Included(first.as_str()),
+                        end.map_or(Bound::Unbounded, |end| Bound::Excluded(end.as_str())),
+                    ))
+                    .all(|(_, entry)| !entry.legacy && !entry.sections.is_empty());
+                held_clean
+                    && self.page_owners(first).all(|(_, state)| {
                     let listed = !self.placed_owner(state);
                     let pins = crate::sim::mutated(crate::sim::Mutation::UnindexedPinsPages);
                     (!listed && !pins)
@@ -2553,26 +2564,24 @@ impl Fold {
                 .filter(|(_, state)| !self.placed_owner(state))
                 .map(|(owner, _)| owner.clone())
                 .collect::<Vec<_>>();
+            let held = self.base_held_in(&first);
             let mut filter = owners
                 .iter()
+                .chain(
+                    held.iter()
+                        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::EvictOmitsBaseHeld)),
+                )
                 .map(|owner| key_hash(owner))
                 .collect::<Vec<_>>();
             filter.sort_unstable();
+            filter.dedup();
             for owner in owners {
                 self.owners.remove(&owner);
             }
+            for owner in held {
+                self.base_held.remove(&owner);
+            }
             self.filters.insert(section.row, filter.into_boxed_slice());
-            self.base_held.retain(|owner, _| {
-                owner.as_str() < first.as_str()
-                    || self
-                        .pages
-                        .range::<str, _>((
-                            Bound::Excluded(first.as_str()),
-                            Bound::Included(owner.as_str()),
-                        ))
-                        .next()
-                        .is_some()
-            });
             self.pages.insert(first, Page::Cold(section));
         }
         self.evict_runs();
@@ -2687,15 +2696,29 @@ impl Fold {
     }
 
     fn complete(&self, state: &str) -> bool {
+        let (low, high) = (format!("{state}\n"), format!("{state}\u{b}"));
         self.shelved.is_empty()
+            && self.cold_root().is_none()
             && !matches!(
                 self.owners.get(state),
                 Some(Owner::Cold { .. } | Owner::Waiting { .. })
             )
+            && !self.base_held.contains_key(state)
+            && self
+                .base_held
+                .range::<str, _>((
+                    Bound::Included(low.as_str()),
+                    Bound::Excluded(high.as_str()),
+                ))
+                .next()
+                .is_none()
             && self.cold_interior(state).is_none()
             && self.cold_page(state).is_none()
             && self.key_interiors(state).is_empty()
             && self.key_pages(state).is_empty()
+            && self.cold_run_chunks().is_empty()
+            && self.cold_run_pages([state]).is_empty()
+            && self.cold_run_range(&low, &high).is_empty()
             && self.cold_keys(state).is_empty()
     }
 

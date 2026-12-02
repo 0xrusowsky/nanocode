@@ -2841,6 +2841,8 @@ async fn warm_state(
 ) -> Result<(), StoreError> {
     warm(host, scope, fold, stats, chains, &[state.to_owned()]).await?;
     fold.unshelve_state(state);
+    let interiors = fold.key_interiors(state);
+    interior_pages(host, scope, fold, stats, chains, interiors).await?;
     let pages = fold.key_pages(state);
     index_pages(host, scope, fold, stats, chains, pages).await?;
     state_runs(host, scope, fold, stats, chains, state).await?;
