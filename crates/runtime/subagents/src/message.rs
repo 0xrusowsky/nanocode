@@ -166,10 +166,17 @@ impl MessageThreads {
         purpose: MessagePurpose,
         in_reply_to: Option<MessageId>,
         body: String,
+        minted: Option<MessageId>,
     ) -> std::io::Result<AgentMessage> {
         validate_body(&body)?;
         validate_reply(purpose, in_reply_to)?;
-        let id = MessageId::next(&mut self.next_message_id);
+        let id = match minted {
+            Some(id) => {
+                self.reserve(id.value());
+                id
+            }
+            None => MessageId::next(&mut self.next_message_id),
+        };
         let thread_id = match in_reply_to {
             Some(previous_id) => self.reference_thread(previous_id, from, to, purpose)?,
             None => ThreadId::for_message(id),

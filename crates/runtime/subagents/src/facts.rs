@@ -67,6 +67,11 @@ struct Receipt {
 }
 
 #[derive(Deserialize)]
+struct Posted {
+    message_id: crate::MessageId,
+}
+
+#[derive(Deserialize)]
 struct Submitted {
     output: serde_json::Value,
 }
@@ -90,6 +95,7 @@ pub struct Sent {
     pub call: String,
     pub input: Vec<u8>,
     pub acknowledged: bool,
+    pub id: Option<crate::MessageId>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -261,7 +267,7 @@ struct Session {
     spawns: Vec<(String, Vec<u8>)>,
     reports: BTreeMap<String, AgentId>,
     sends: Vec<(String, Vec<u8>)>,
-    sent: BTreeSet<String>,
+    sent: BTreeMap<String, Option<crate::MessageId>>,
     child: Option<ChildOf>,
     turns: BTreeSet<String>,
     finished: u64,
@@ -303,7 +309,7 @@ impl Session {
         spawns: Vec::new(),
         reports: BTreeMap::new(),
         sends: Vec::new(),
-        sent: BTreeSet::new(),
+        sent: BTreeMap::new(),
         child: None,
         turns: BTreeSet::new(),
         finished: 0,
@@ -379,7 +385,16 @@ fn read_fact<'a>(
             }
         }
         Fact::EffectResult(result) if session.sends.iter().any(|(id, _)| *id == result.call_id) => {
-            session.sent.insert(result.call_id.clone());
+            let bytes = calls
+                .bytes(values.get(&result.output)?)
+                .map_err(|error| invalid("holds a send result it cannot read", error))?;
+            let posted = serde_json::from_slice::<Posted>(&bytes)
+                .ok()
+                .map(|posted| posted.message_id);
+            if let Some(id) = posted {
+                *messages = (*messages).max(id.value());
+            }
+            session.sent.insert(result.call_id.clone(), posted);
         }
         Fact::EffectResult(result)
             if session.spawns.iter().any(|(id, _)| *id == result.call_id) =>
@@ -448,7 +463,8 @@ pub async fn rebuild(
         for (call, input) in session.sends {
             tree.sends.push(Sent {
                 parent: parent.clone(),
-                acknowledged: session.sent.contains(&call),
+                acknowledged: session.sent.contains_key(&call),
+                id: session.sent.get(&call).copied().flatten(),
                 call,
                 input,
             });

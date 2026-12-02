@@ -2813,6 +2813,7 @@ impl RegistryState {
         in_reply_to: Option<MessageId>,
         body: String,
         user: bool,
+        minted: Option<MessageId>,
     ) -> std::io::Result<PreparedMessage> {
         let root_session_id = self.root_session_id(session_id).to_owned();
         let scope = self
@@ -2859,7 +2860,7 @@ impl RegistryState {
         target.last_used = self.next_access;
         let message = scope
             .messages
-            .prepare(from, to, priority, purpose, in_reply_to, body)?;
+            .prepare(from, to, priority, purpose, in_reply_to, body, minted)?;
         Ok(PreparedMessage {
             root_session_id,
             message,
@@ -7848,6 +7849,34 @@ impl Registry {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resend_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        call_id: &str,
+        minted: Option<MessageId>,
+        to: AgentId,
+        priority: MessagePriority,
+        purpose: MessagePurpose,
+        in_reply_to: Option<MessageId>,
+        body: String,
+    ) -> std::io::Result<MessageReceipt> {
+        self.await_restored(session_id).await?;
+        delivery::deliver_message(
+            self,
+            session_id,
+            Some(call_id),
+            to,
+            priority,
+            purpose,
+            in_reply_to,
+            body,
+            false,
+            minted,
+        )
+        .await
+    }
+
     async fn send_message_restored(
         self: &Arc<Self>,
         session_id: &str,
@@ -7946,6 +7975,7 @@ impl Registry {
             in_reply_to,
             body,
             user,
+            None,
         )
         .await
     }

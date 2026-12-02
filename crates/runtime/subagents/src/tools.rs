@@ -790,9 +790,11 @@ pub async fn reopen_facts(
             in_reply_to,
         } = serde_json::from_slice(&sent.input)?;
         registry
-            .send_message(
+            .resend_message(
                 &sent.parent,
-                Some(&sent.call),
+                &sent.call,
+                sent.id
+                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)),
                 agent_id,
                 priority,
                 purpose,

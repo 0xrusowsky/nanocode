@@ -819,6 +819,7 @@ default_table='
 1 canary_write_set_subagents_reopen_pending canary:16 --scenario write_set --subject subagents --mutation subagents_reopen_pending
 1 canary_write_set_subagents_message_ids_reused canary:64 --scenario write_set --subject subagents --mutation subagents_message_ids_reused
 1 canary_write_set_subagents_model_unrestored canary:16 --scenario write_set --subject subagents --mutation subagents_model_unrestored
+1 canary_write_set_subagents_redelivery_renumbered canary:16 --scenario write_set --subject subagents --mutation subagents_redelivery_renumbered
 
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice

@@ -37,10 +37,11 @@ pub enum Mutation {
     FactsSettledUnsubmitted,
     FactsReopenPending,
     FactsMessageIdsReused,
+    FactsRedeliveryRenumbered,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -75,6 +76,7 @@ impl Mutation {
         Self::FactsSettledUnsubmitted,
         Self::FactsReopenPending,
         Self::FactsMessageIdsReused,
+        Self::FactsRedeliveryRenumbered,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -113,6 +115,7 @@ impl Mutation {
             Self::FactsSettledUnsubmitted => "subagents_facts_settled_unsubmitted",
             Self::FactsReopenPending => "subagents_facts_reopen_pending",
             Self::FactsMessageIdsReused => "subagents_facts_message_ids_reused",
+            Self::FactsRedeliveryRenumbered => "subagents_facts_redelivery_renumbered",
         }
     }
 }

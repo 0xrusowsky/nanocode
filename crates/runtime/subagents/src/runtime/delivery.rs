@@ -12,6 +12,7 @@ pub(super) fn deliver_message<'a>(
     in_reply_to: Option<MessageId>,
     body: String,
     user: bool,
+    minted: Option<MessageId>,
 ) -> RegistryFuture<'a, std::io::Result<MessageReceipt>> {
     Box::pin(async move {
         let target = reg.rehydrate(session_id, to, purpose).await?;
@@ -27,6 +28,7 @@ pub(super) fn deliver_message<'a>(
                     in_reply_to,
                     body,
                     user,
+                    minted,
                 )?;
                 let delivery = prepared
                     .harness
