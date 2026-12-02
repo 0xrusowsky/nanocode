@@ -1249,6 +1249,7 @@ dependencies = [
  "djs-base",
  "graviola",
  "nanocode",
+ "nanocode-agent",
  "nanocode-agent-core",
  "nanocode-agent-types",
  "nanocode-backend-antigravity",

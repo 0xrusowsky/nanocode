@@ -377,6 +377,9 @@ struct Options {
     samples: bool,
     released: bool,
     opt_in: bool,
+    gates: bool,
+    external: bool,
+    zstd: bool,
 }
 
 impl Options {
@@ -400,6 +403,9 @@ impl Options {
             samples: flag("--samples"),
             released: flag("--released"),
             opt_in: flag("--opt-in"),
+            gates: flag("--gates"),
+            external: flag("--external"),
+            zstd: flag("--zstd"),
         })
     }
 }
@@ -882,6 +888,19 @@ pub(super) fn main(args: &[String]) -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     };
     configure(&options);
+    if options.gates {
+        let model = Arc::new(model(&options));
+        return match drive_gates(&options, &model) {
+            Ok(per) => {
+                report_gates(&options, &per);
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                println!("WRITESET failed: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let ops = Arc::new(Mutex::new(Vec::new()));
     let host: Arc<dyn LogHost> = Arc::new(Dumping {
         inner: Arc::new(MemoryLog::new()),
@@ -906,4 +925,265 @@ pub(super) fn main(args: &[String]) -> std::process::ExitCode {
     }
     report(&options, &replay);
     std::process::ExitCode::SUCCESS
+}
+
+struct SimEffects {
+    effect: nanocode_turnlog::EffectClass,
+}
+
+impl nanocode_gates::Tools for SimEffects {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        self.effect
+    }
+}
+
+#[derive(Default)]
+struct Collected {
+    gates: Vec<(u64, Vec<u8>)>,
+}
+
+impl nanocode_gatelog::LiveSink for Collected {
+    fn head(&mut self, _head: nanocode_gatelog::Head) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        self.gates.push((seq, record.to_vec()));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct GateTurn {
+    commits: u64,
+    gate_bytes: u64,
+    chunk_bytes: u64,
+    template_bytes: u64,
+    plain: u64,
+    user: u64,
+    harness: u64,
+    model: u64,
+    native: u64,
+    thinking: u64,
+    tool: u64,
+    other: u64,
+    entries: u64,
+}
+
+impl GateTurn {
+    const fn stored(&self) -> u64 {
+        self.gate_bytes + self.chunk_bytes
+    }
+
+    const fn must(&self) -> u64 {
+        self.user + self.harness + self.model + self.thinking + self.tool
+    }
+
+    fn entry(&mut self, entry: &nanocode_gatelog::Entry) {
+        use nanocode_gatelog::{Block, Entry, InputClass};
+        self.entries += 1;
+        let payload = entry.payload_len() as u64;
+        match entry {
+            Entry::Input {
+                class: InputClass::Harness,
+                ..
+            } => self.harness += payload,
+            Entry::Input { .. } => self.user += payload,
+            Entry::Output { blocks, .. } => {
+                for block in blocks {
+                    let bytes = block.payload_len() as u64;
+                    match block {
+                        Block::Text(_) | Block::ToolUse { .. } => self.model += bytes,
+                        Block::Thinking { .. } | Block::Redacted(_) => self.thinking += bytes,
+                        Block::Native(_) | Block::Retrieve(_) => self.native += bytes,
+                    }
+                }
+            }
+            Entry::Result { .. } => self.tool += payload,
+            Entry::Template(_)
+            | Entry::Value { .. }
+            | Entry::Summary(_)
+            | Entry::Seen(_)
+            | Entry::Close(_) => self.other += payload,
+        }
+    }
+}
+
+fn gate_policy(options: &Options) -> Result<nanocode_gates::Policy, String> {
+    let codec = if options.zstd {
+        nanocode_gatelog::Codec::Zstd {
+            level: nanocode_gatelog::Level::new(nanocode_gatelog::LEVEL_MIN)
+                .ok_or("the lowest zstd level is not a level")?,
+            dictionary: nanocode_gatelog::Dictionary::NONE,
+        }
+    } else {
+        nanocode_gatelog::Codec::Plain
+    };
+    Ok(nanocode_gates::Policy {
+        codec,
+        at_risk: nanocode_gatelog::AtRisk { max: None },
+        seen: nanocode_gates::Window::Turns(options.turns),
+        thinking: nanocode_gatelog::ThinkingRetention::Session,
+    })
+}
+
+fn meter_into(
+    turned: &mut GateTurn,
+    before: nanocode_gatelog::Meter,
+    after: nanocode_gatelog::Meter,
+) {
+    turned.commits += after.appends - before.appends;
+    turned.gate_bytes += after.gate_bytes - before.gate_bytes;
+    turned.chunk_bytes += after.chunk_bytes - before.chunk_bytes;
+    turned.template_bytes += after.template_bytes - before.template_bytes;
+}
+
+fn drive_gates(options: &Options, model: &Arc<Model>) -> Result<Vec<GateTurn>, String> {
+    let clock = Clock::new();
+    let seed = options.seed;
+    let turns = options.turns;
+    let policy = gate_policy(options)?;
+    let effect = if options.external {
+        nanocode_turnlog::EffectClass::External
+    } else {
+        nanocode_turnlog::EffectClass::None
+    };
+    crate::host::entered(seed, &clock, || {
+        executed(seed, &clock, async {
+            let store = Arc::new(nanocode_gatelog::MemoryGates::new());
+            let config = nanocode_gates::GateConfig {
+                store: Arc::clone(&store) as nanocode_gates::SharedGates,
+                policy,
+                extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(vec![
+                    memory::TOOL.to_owned(),
+                ])),
+                tools: Arc::new(SimEffects { effect }),
+                workspace: None,
+            };
+            let facts = Arc::new(nanocode_gates::GateFacts::new(config));
+            let log = facts.log(memory::SESSION);
+            let session =
+                nanocode::session_store(nanocode_gates::GateStateStore::new(Arc::clone(&facts)))
+                    .map_err(|error| format!("session store: {error}"))?;
+            let gate: Arc<dyn nanocode::turnlog::EffectGate> =
+                Arc::new(nanocode_gates::GateEffects::new(Arc::clone(&log)));
+            let runtime =
+                memory::claude_runtime(model, Some(session), memory::gated_tools(Some(gate)))?;
+            let spawned = memory::claude_spawn(&runtime, true).await?;
+            let turn_log = nanocode_agent::GateLog::open(Arc::clone(&log), memory::SESSION)
+                .await
+                .map_err(|error| format!("open the gate log: {error}"))?;
+            let mut per = vec![GateTurn::default(); usize::try_from(turns).unwrap_or(0)];
+            for at in 0..turns {
+                let before = store.meter();
+                let request = format!("memory-turn-{at}");
+                let submission = nanocode::session_host::Submission {
+                    request_id: request.clone(),
+                    prompt: nanocode::backend::Prompt::new(format!("turn {at}: read the blobs")),
+                    hand: None,
+                    metadata: crate::threadscope::raw(&serde_json::json!({})),
+                };
+                match turn_log.submit(&submission).await {
+                    Ok(nanocode::session_host::Submitted::Accepted { .. }) => {}
+                    answer => return Err(format!("submit {answer:?}")),
+                }
+                match nanocode::session_host::TurnLog::start(&turn_log, &request).await {
+                    Ok(Some(_)) => {}
+                    answer => return Err(format!("start {answer:?}")),
+                }
+                model.begin(at);
+                memory::prompt(&spawned, at).await?;
+                match nanocode::session_host::TurnLog::finish(
+                    &turn_log,
+                    &request,
+                    nanocode::session_host::TurnState::Completed,
+                    &serde_json::Map::new(),
+                )
+                .await
+                {
+                    Ok(Some(_)) => {}
+                    answer => return Err(format!("finish {answer:?}")),
+                }
+                let index = usize::try_from(at).map_err(|error| error.to_string())?;
+                meter_into(&mut per[index], before, store.meter());
+            }
+            memory::close(Some(spawned)).await;
+            drop(runtime.shutdown().await);
+            let mut collected = Collected::default();
+            nanocode_gatelog::GateStore::live(
+                &*store,
+                &nanocode_gatelog::Session::new(memory::SESSION),
+                &mut collected,
+            )
+            .await
+            .map_err(|error| format!("read the gates: {error}"))?;
+            let key = nanocode_gatelog::session_key(memory::SESSION);
+            for (seq, record) in &collected.gates {
+                let decoded = nanocode_gatelog::decode(key, record)
+                    .map_err(|error| format!("decode gate {seq}: {error}"))?;
+                let Some(turned) = usize::try_from(decoded.header.turn)
+                    .ok()
+                    .and_then(|turn| per.get_mut(turn))
+                else {
+                    continue;
+                };
+                turned.plain += nanocode_gatelog::entries_body(&decoded.entries).len() as u64;
+                for entry in &decoded.entries {
+                    turned.entry(entry);
+                }
+            }
+            Ok(per)
+        })
+    })
+}
+
+fn report_gates(options: &Options, per: &[GateTurn]) {
+    let measured: Vec<&GateTurn> = per.iter().skip(options.skip).collect();
+    let count = measured.len().max(1) as f64;
+    let mean = |pick: fn(&GateTurn) -> u64| {
+        measured
+            .iter()
+            .map(|turned| pick(turned) as f64)
+            .sum::<f64>()
+            / count
+    };
+    let max = |pick: fn(&GateTurn) -> u64| {
+        measured
+            .iter()
+            .map(|turned| pick(turned))
+            .max()
+            .unwrap_or(0)
+    };
+    let by_turn: Vec<String> = per
+        .iter()
+        .map(|turned| turned.stored().to_string())
+        .collect();
+    println!("stored_by_turn {}", by_turn.join(","));
+    println!(
+        "RESULT mode=warm_writeset layout=gates effect={} codec={} turns={} measured_turns={} per_turn commits={:.2} commits_max={} store_written={:.0} store_written_max={} gate_bytes={:.0} chunk_bytes={:.0} template_bytes={:.0} plain_bytes={:.0} must_bytes={:.0} user_bytes={:.0} harness_bytes={:.0} model_bytes={:.0} thinking_bytes={:.0} tool_bytes={:.0} native_bytes={:.0} other_bytes={:.0} entries={:.2} envelope_bytes={:.0}",
+        if options.external { "external" } else { "none" },
+        if options.zstd { "zstd1" } else { "plain" },
+        options.turns,
+        measured.len(),
+        mean(|turned| turned.commits),
+        max(|turned| turned.commits),
+        mean(GateTurn::stored),
+        max(GateTurn::stored),
+        mean(|turned| turned.gate_bytes),
+        mean(|turned| turned.chunk_bytes),
+        mean(|turned| turned.template_bytes),
+        mean(|turned| turned.plain),
+        mean(GateTurn::must),
+        mean(|turned| turned.user),
+        mean(|turned| turned.harness),
+        mean(|turned| turned.model),
+        mean(|turned| turned.thinking),
+        mean(|turned| turned.tool),
+        mean(|turned| turned.native),
+        mean(|turned| turned.other),
+        mean(|turned| turned.entries),
+        mean(|turned| turned
+            .gate_bytes
+            .saturating_sub(turned.must() + turned.native + turned.other)),
+    );
 }

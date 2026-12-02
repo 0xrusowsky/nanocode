@@ -57,7 +57,7 @@ const HOST_LIMITS: [&str; 8] = [
 const REBUILT_FIELD: &str = "rebuilt=on";
 
 pub(crate) const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000000a11c";
-const TOOL: &str = "blob";
+pub(crate) const TOOL: &str = "blob";
 pub(crate) const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 pub(crate) const BASE_URL: &str = "http://model.sim/v1";
 pub(crate) const COMPACT_MARK: &str = "CRITICAL: Respond with TEXT ONLY.";
@@ -1653,7 +1653,15 @@ pub(crate) async fn prompt(agent: &nanocode::Agent, turn: u64) -> Result<(), Str
 }
 
 pub(crate) fn tools() -> Tools {
-    Tools::builder()
+    gated_tools(None)
+}
+
+pub(crate) fn gated_tools(gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>) -> Tools {
+    let builder = match gate {
+        Some(gate) => Tools::builder().effect_gate(gate),
+        None => Tools::builder(),
+    };
+    builder
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
             TOOL,
