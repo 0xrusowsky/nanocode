@@ -27,9 +27,14 @@ use crate::rng::Rng;
 pub enum Mutation {
     AcksBeforeFlush,
     RowPerFrame,
+    IndexStale,
 }
 
-pub const ALL: [Mutation; 2] = [Mutation::AcksBeforeFlush, Mutation::RowPerFrame];
+pub const ALL: [Mutation; 3] = [
+    Mutation::AcksBeforeFlush,
+    Mutation::RowPerFrame,
+    Mutation::IndexStale,
+];
 
 pub const COVERAGE: &[&str] = &[
     "shard_batched",
@@ -42,6 +47,8 @@ pub const COVERAGE: &[&str] = &[
     "shard_binary",
     "shard_text",
     "shard_peers_matched",
+    "shard_index_read",
+    "shard_outlived_agent",
 ];
 
 impl Mutation {
@@ -53,6 +60,7 @@ impl Mutation {
         match self {
             Self::AcksBeforeFlush => Invariant::D1,
             Self::RowPerFrame => Invariant::D8,
+            Self::IndexStale => Invariant::D1,
         }
     }
 
@@ -60,6 +68,7 @@ impl Mutation {
         match self {
             Self::AcksBeforeFlush => gatelog::sim::Mutation::ShardAcksBeforeFlush,
             Self::RowPerFrame => gatelog::sim::Mutation::ShardRowPerFrame,
+            Self::IndexStale => gatelog::sim::Mutation::ShardIndexStale,
         }
     }
 }
@@ -68,6 +77,7 @@ const SESSION: &str = "write_set";
 const LABEL: &str = "write_set_shard";
 const PEERS: (u64, u64) = (1, 3);
 const JOIN_ODDS: u64 = 2;
+const SHARD_CRASH_ODDS: u64 = 2;
 const FAULT_ODDS: u64 = 4;
 const BINARY_ODDS: u64 = 2;
 const TIPS_EVERY: (u64, u64) = (1, 6);
@@ -388,6 +398,7 @@ struct Home {
     flushes: Vec<Flush>,
     returned: u64,
     tips_loaded: u64,
+    index_reads: u64,
 }
 
 impl Home {
@@ -521,6 +532,30 @@ impl Home {
             next.apply(op());
             return Ok(Vec::new());
         }
+        if sql.contains("FROM json_each(?1) j JOIN mws_shard s") {
+            let list = params.text(0);
+            let inner = list
+                .strip_prefix('[')
+                .and_then(|list| list.strip_suffix(']'))
+                .expect("a spot list");
+            return Ok(inner
+                .split("],[")
+                .filter(|spot| !spot.is_empty())
+                .filter_map(|spot| {
+                    let fields: Vec<i64> = spot
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .map(|field| field.parse().expect("a spot field"))
+                        .collect();
+                    next.rows.get(&fields[0].cast_unsigned()).map(|row| {
+                        let start = usize::try_from(fields[1] - 1).expect("an offset");
+                        vec![self.blob(
+                            &row.body[start..start + usize::try_from(fields[2]).expect("a length")],
+                        )]
+                    })
+                })
+                .collect());
+        }
         if sql.starts_with("WITH RECURSIVE") {
             let path = params.text(0);
             let key: i64 = path
@@ -579,8 +614,11 @@ impl Home {
                     Some(fields) => vec![
                         Self::int(fields[1]),
                         self.blob(&slice(&next.rows[id], fields[4], fields[5])),
+                        Self::int(id.cast_signed()),
+                        Self::int(fields[4]),
+                        Self::int(fields[5]),
                     ],
-                    None => vec![None, None],
+                    None => vec![None, None, Self::int(id.cast_signed()), None, None],
                 })
                 .collect());
         }
@@ -624,6 +662,9 @@ impl Home {
             let answer = self.statement(&mut next, &mut ops, sql, *params)?;
             if sql.contains("tips IS NOT NULL") && !answer.is_empty() {
                 self.tips_loaded += 1;
+            }
+            if sql.contains("FROM json_each(?1) j JOIN mws_shard s") && !answer.is_empty() {
+                self.index_reads += 1;
             }
             answers.push(answer);
         }
@@ -817,6 +858,7 @@ struct RealShard {
     rng: Rng,
     instance: u64,
     deferred: bool,
+    touched: bool,
     chunks: BTreeMap<[u8; HASH_BYTES], (u64, u32)>,
     limit: u64,
     binary: bool,
@@ -857,6 +899,7 @@ impl RealShard {
             disk,
             fault: None,
             tips_loaded: 0,
+            index_reads: 0,
             binary,
             flushes: Vec::new(),
             returned: 0,
@@ -882,6 +925,7 @@ impl RealShard {
             rng,
             instance: 0,
             deferred: false,
+            touched: false,
             chunks: BTreeMap::new(),
             limit,
             binary,
@@ -1272,9 +1316,14 @@ impl Store for RealShard {
     }
 
     fn crash(&mut self) {
-        self.deferred = false;
-        let _ = self.home().disk.lose();
-        self.reopen();
+        let shard = std::mem::take(&mut self.touched) || self.rng.below(SHARD_CRASH_ODDS) == 0;
+        if shard {
+            self.deferred = false;
+            let _ = self.home().disk.lose();
+            self.reopen();
+        } else {
+            self.covered.push("shard_outlived_agent");
+        }
         self.ops.arm(None);
     }
 
@@ -1323,6 +1372,7 @@ impl Store for RealShard {
     }
 
     fn disk(&mut self) -> &mut Disk {
+        self.touched = true;
         &mut self.home().disk
     }
 }
@@ -1374,6 +1424,9 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     }
     if store.home().tips_loaded > 0 {
         run.cover("shard_tips_loaded");
+    }
+    if store.home().index_reads > 0 {
+        run.cover("shard_index_read");
     }
     let home = store.home();
     let flushes = home.flushes.len() as u64;

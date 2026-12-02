@@ -7,7 +7,7 @@ use nanocode_durability_core::{
     Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlSink, StoreError,
     StoreFuture, migrate_format,
 };
-use nanocode_sync::{Atom, Notify, OrdMap, OrdSet};
+use nanocode_sync::{Atom, Notify, OrdMap, OrdSet, Vector};
 
 use crate::formats::SHARD_FAMILY;
 use crate::sim::{self, Mutation};
@@ -47,6 +47,7 @@ const FRAMES: &str = "SELECT CAST(s.id AS TEXT), j.key, CAST(json_extract(j.valu
 struct Statements {
     chunked: &'static str,
     flush: &'static str,
+    indexed: &'static str,
     live: &'static str,
     put_template: &'static str,
     spill: &'static str,
@@ -62,9 +63,10 @@ const HEX: Statements = Statements {
         "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), hex(substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]'))) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id"
     ),
     flush: "INSERT INTO mws_shard (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), unhex(?2), ?3, nullif(unhex(?4), x''))",
+    indexed: "SELECT hex(substr(s.body, json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'))) FROM json_each(?1) j JOIN mws_shard s ON s.id = json_extract(j.value, '$[0]') ORDER BY j.key",
     live: concat!(
         walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), hex(substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]'))) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
+        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), hex(substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]'))), CAST(s.id AS TEXT), CAST(json_extract(s.dir, ?1 || '[4]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[5]') AS TEXT) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
     ),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
     spill: "INSERT INTO mws_shard_spill (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), unhex(?4))",
@@ -83,9 +85,10 @@ const RAW: Statements = Statements {
         "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[6]'), json_extract(s.dir, ?1 || '[7]')) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) AND json_extract(s.dir, ?1 || '[6]') > 0 AND json_extract(s.dir, ?1 || '[1]') IN (SELECT value FROM json_each(?4)) ORDER BY s.id"
     ),
     flush: "INSERT INTO mws_shard (id, body, dir, tips) VALUES (CAST(?1 AS INTEGER), ?2, ?3, nullif(?4, x''))",
+    indexed: "SELECT substr(s.body, json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]')) FROM json_each(?1) j JOIN mws_shard s ON s.id = json_extract(j.value, '$[0]') ORDER BY j.key",
     live: concat!(
         walk!(),
-        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
+        "SELECT CAST(json_extract(s.dir, ?1 || '[1]') AS TEXT), substr(s.body, json_extract(s.dir, ?1 || '[4]'), json_extract(s.dir, ?1 || '[5]')), CAST(s.id AS TEXT), CAST(json_extract(s.dir, ?1 || '[4]') AS TEXT), CAST(json_extract(s.dir, ?1 || '[5]') AS TEXT) FROM mws_shard s WHERE s.id IN (SELECT id FROM w) ORDER BY s.id"
     ),
     put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
     spill: "INSERT INTO mws_shard_spill (row, session, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), CAST(?3 AS INTEGER), ?4)",
@@ -145,6 +148,13 @@ impl AgentTip {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spot {
+    len: u64,
+    off: u64,
+    row: u64,
+}
+
 #[derive(Clone)]
 struct Frame {
     check: u64,
@@ -159,6 +169,7 @@ struct Frame {
 struct Warm {
     flushing: bool,
     flying: OrdSet<u64>,
+    index: OrdMap<u64, Vector<Spot>>,
     last_row: u64,
     pending: OrdMap<u64, Frame>,
     tips: OrdMap<u64, AgentTip>,
@@ -198,6 +209,7 @@ struct Built {
     flushed: Flushed,
     last_row: u64,
     rows: Vec<Row>,
+    spots: Vec<(u64, Spot, bool)>,
     tips: OrdMap<u64, AgentTip>,
     tips_row: u64,
 }
@@ -311,7 +323,18 @@ impl Row {
         )
     }
 
-    fn place(&mut self, key: u64, frame: &Frame, entry: &str, tips: &mut OrdMap<u64, AgentTip>) {
+    fn place(
+        &mut self,
+        key: u64,
+        frame: &Frame,
+        entry: &str,
+        tips: &mut OrdMap<u64, AgentTip>,
+    ) -> Spot {
+        let spot = Spot {
+            len: frame.gate.len() as u64,
+            off: self.body.len() as u64 + 1,
+            row: self.id,
+        };
         self.body.extend_from_slice(&frame.gate);
         if frame.spilled {
             self.spills.push((key, Arc::clone(&frame.chunks)));
@@ -328,6 +351,7 @@ impl Row {
                 row: self.id,
             },
         );
+        spot
     }
 
     fn dir(&self) -> String {
@@ -688,6 +712,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         let mut tips = warm.tips.clone();
         let mut tips_row = warm.tips_row;
         let mut rows = Vec::new();
+        let mut spots = Vec::with_capacity(frames.len());
         let mut row = Row::open(warm.last_row + 1, &tips, &mut tips_row, every);
         for (key, frame) in frames.iter() {
             let entry = loop {
@@ -710,7 +735,8 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 rows.push(row);
                 row = Row::open(id, &tips, &mut tips_row, every);
             };
-            row.place(*key, frame, &entry, &mut tips);
+            let spot = row.place(*key, frame, &entry, &mut tips);
+            spots.push((*key, spot, frame.root == frame.seq));
         }
         rows.push(row);
         let mut flushed = Flushed {
@@ -726,6 +752,7 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             flushed,
             last_row: rows.last().map_or(warm.last_row, |row| row.id),
             rows,
+            spots,
             tips,
             tips_row,
         })
@@ -824,6 +851,18 @@ impl<H: Sql + ?Sized> ShardGates<H> {
             }
             match (&written, &mut state.loaded) {
                 (Ok(built), Loaded::Warm(warm)) => {
+                    let stale = sim::mutated(Mutation::ShardIndexStale);
+                    for (key, spot, root) in &built.spots {
+                        if let Some(spots) = warm.index.get(key) {
+                            let mut spots = if *root && !stale {
+                                Vector::new()
+                            } else {
+                                spots.clone()
+                            };
+                            spots.push_back(*spot);
+                            warm.index.insert(*key, spots);
+                        }
+                    }
                     warm.flushing = false;
                     warm.flying = OrdSet::default();
                     warm.last_row = built.last_row;
@@ -867,6 +906,44 @@ impl<H: Sql + ?Sized> ShardGates<H> {
         let head = tip.head();
         sink.head(head)?;
         let first = head.first();
+        let live = head.last + 1 - first;
+        let indexed = self.state.read(|state| match &state.loaded {
+            Loaded::Warm(warm) => warm.index.get(&session.key()).cloned(),
+            Loaded::Cold(_) => None,
+        });
+        let rows = self.rows;
+        if let Some(spots) = indexed
+            .filter(|spots| spots.len() as u64 == live || sim::mutated(Mutation::ShardIndexStale))
+        {
+            let mut list = String::from("[");
+            for (at, spot) in spots.iter().enumerate() {
+                if at > 0 {
+                    list.push(',');
+                }
+                let _ = write!(list, "[{},{},{}]", spot.row, spot.off, spot.len);
+            }
+            list.push(']');
+            let statements = [SqlQuery {
+                sql: self.statements().indexed,
+                params: vec![SqlParam::Text(&list)],
+            }];
+            let mut seq = head.last + 1 - spots.len() as u64;
+            let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
+                sink.gate(seq, &blob(rows, columns, 0)?)?;
+                seq += 1;
+                Ok(())
+            };
+            self.stream(SqlAccess::Read, "mws_shard_live", &statements, &mut gates)
+                .await?;
+            if seq != head.last + 1 {
+                return Err(invalid(format!(
+                    "the indexed live gates end at {} below the head's {}",
+                    seq - 1,
+                    head.last
+                )));
+            }
+            return Ok(head);
+        }
         let key = path(session.key());
         let statements = [SqlQuery {
             sql: self.statements().live,
@@ -876,8 +953,8 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 SqlParam::Int(signed(first)),
             ],
         }];
-        let rows = self.rows;
         let mut expected = first;
+        let mut spots = Vector::new();
         let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
             let seq = unsigned(int(columns, 0)?);
             if seq != expected {
@@ -886,6 +963,11 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 )));
             }
             sink.gate(seq, &blob(rows, columns, 1)?)?;
+            spots.push_back(Spot {
+                len: unsigned(int(columns, 4)?),
+                off: unsigned(int(columns, 3)?),
+                row: unsigned(int(columns, 2)?),
+            });
             expected += 1;
             Ok(())
         };
@@ -898,6 +980,14 @@ impl<H: Sql + ?Sized> ShardGates<H> {
                 head.last
             )));
         }
+        let key = session.key();
+        self.state.update(|state| {
+            if let Loaded::Warm(warm) = &mut state.loaded
+                && warm.tips.get(&key).is_some_and(|now| now.last == head.last)
+            {
+                warm.index.insert(key, spots.clone());
+            }
+        });
         Ok(head)
     }
 

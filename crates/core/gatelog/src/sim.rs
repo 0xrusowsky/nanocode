@@ -12,10 +12,11 @@ pub enum Mutation {
     ClosedThinkingWritten,
     ShardAcksBeforeFlush,
     ShardRowPerFrame,
+    ShardIndexStale,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -24,6 +25,7 @@ impl Mutation {
         Self::ClosedThinkingWritten,
         Self::ShardAcksBeforeFlush,
         Self::ShardRowPerFrame,
+        Self::ShardIndexStale,
     ];
 
     #[must_use]
@@ -38,6 +40,7 @@ impl Mutation {
             Self::ClosedThinkingWritten => "closed_thinking_written",
             Self::ShardAcksBeforeFlush => "shard_acks_before_flush",
             Self::ShardRowPerFrame => "shard_row_per_frame",
+            Self::ShardIndexStale => "shard_index_stale",
         }
     }
 
