@@ -191,6 +191,7 @@ pub(crate) struct Restored {
     pub(crate) container: Option<String>,
     pub(crate) open: Option<(String, u32)>,
     pub(crate) model: Option<String>,
+    pub(crate) effort: Option<crate::Effort>,
     pub(crate) summary: Option<String>,
     pub(crate) tokens: u64,
     pub(crate) settled: bool,
@@ -579,6 +580,18 @@ impl ClaudeFold {
                 .template
                 .as_ref()
                 .map(|template| template.request.model.clone()),
+            effort: self
+                .messages
+                .iter()
+                .rev()
+                .filter_map(Kept::message)
+                .find_map(|message| message.output_config.as_ref())
+                .or_else(|| {
+                    self.template
+                        .as_ref()
+                        .and_then(|template| template.request.output_config.as_ref())
+                })
+                .and_then(|config| config.effort),
             summary: self.summary(),
             tokens: self.answered.as_ref().map_or(0, |answered| answered.tokens),
             settled: self.settled(),

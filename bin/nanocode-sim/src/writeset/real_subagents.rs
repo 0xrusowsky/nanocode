@@ -55,9 +55,10 @@ pub enum Mutation {
     CodexChildInMemory,
     ReopenPending,
     MessageIdsReused,
+    ModelUnrestored,
 }
 
-pub const ALL: [Mutation; 13] = [
+pub const ALL: [Mutation; 14] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -71,6 +72,7 @@ pub const ALL: [Mutation; 13] = [
     Mutation::CodexChildInMemory,
     Mutation::ReopenPending,
     Mutation::MessageIdsReused,
+    Mutation::ModelUnrestored,
 ];
 
 impl Mutation {
@@ -89,6 +91,7 @@ impl Mutation {
             Self::CodexChildInMemory => "subagents_codex_child_in_memory",
             Self::ReopenPending => "subagents_reopen_pending",
             Self::MessageIdsReused => "subagents_message_ids_reused",
+            Self::ModelUnrestored => "subagents_model_unrestored",
         }
     }
 
@@ -104,7 +107,7 @@ impl Mutation {
             Self::ProbeSkipped => Invariant::D6,
             Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
             Self::SettledUnsubmitted => Invariant::D1,
-            Self::ReopenPending | Self::MessageIdsReused => Invariant::D5,
+            Self::ReopenPending | Self::MessageIdsReused | Self::ModelUnrestored => Invariant::D5,
         }
     }
 
@@ -121,13 +124,14 @@ impl Mutation {
             Self::SettledUnsubmitted => Crate::FactsSettledUnsubmitted,
             Self::ReopenPending => Crate::FactsReopenPending,
             Self::MessageIdsReused => Crate::FactsMessageIdsReused,
-            Self::ChildInMemory | Self::CodexChildInMemory => Crate::None,
+            Self::ChildInMemory | Self::CodexChildInMemory | Self::ModelUnrestored => Crate::None,
         }
     }
 
     const fn claude(self) -> nanocode::claude::sim::Mutation {
         match self {
             Self::ChildInMemory => nanocode::claude::sim::Mutation::FactsChildInMemory,
+            Self::ModelUnrestored => nanocode::claude::sim::Mutation::FactsModelUnrestored,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -170,6 +174,7 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_codex",
     "subagents_live_codex_request_identical",
     "subagents_live_resumed_regrouped",
+    "subagents_live_reopened_other_model",
     "subagents_live_codex_resumed_history_identical",
     "subagents_live_crash_before_child_gate",
     "subagents_live_crash_after_child_closed",
@@ -1527,6 +1532,7 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
 
 const LIVE_HOST: &str = "0190f5a2-7c1e-7000-8000-0000000c1a0d";
 const LIVE_MODEL: &str = "claude-haiku-5-5";
+const LIVE_MODEL_MOVED: &str = "claude-sonnet-5-5";
 const LIVE_DONE: &str = "done";
 const LIVE_TASK: &str = "live task ";
 const LIVE_TASK_END: char = '.';
@@ -2044,6 +2050,7 @@ async fn claude_host(
     facts: &Arc<GateFacts>,
     answers: &Arc<Answers>,
     registry: &Arc<nanocode_subagents::Registry>,
+    model: &str,
 ) -> Result<(nanocode::Agent, nanocode_agent_core::AgentHandle), String> {
     let state = nanocode_durability::DurableSession::open(
         nanocode_gates::GateStateStore::new(Arc::clone(facts)),
@@ -2062,7 +2069,7 @@ async fn claude_host(
     let host = Arc::new(nanocode_sync::Slot::default());
     let kept = Arc::clone(&host);
     let delegated = Arc::clone(registry);
-    let (agent, _): (nanocode::Agent, _) = Claude::builder(client, LIVE_MODEL)
+    let (agent, _): (nanocode::Agent, _) = Claude::builder(client, model)
         .session_id(LIVE_HOST)
         .tools_factory(move |handle| {
             if handle.session_id() == LIVE_HOST {
@@ -2135,6 +2142,7 @@ async fn open_live(
     facts: Arc<GateFacts>,
     answers: &Arc<Answers>,
     family: Family,
+    model: &str,
 ) -> Result<Live, String> {
     let session = nanocode_durability::DurableSession::open(
         nanocode_gates::GateStateStore::new(Arc::clone(&facts)),
@@ -2153,7 +2161,7 @@ async fn open_live(
         },
     );
     let (host, handle) = match family {
-        Family::Claude => claude_host(&facts, answers, &registry).await?,
+        Family::Claude => claude_host(&facts, answers, &registry, model).await?,
         Family::Codex => codex_host(&facts, answers, &registry).await?,
     };
     let root = nanocode_agent_core::AgentHandle::new(
@@ -2497,7 +2505,7 @@ async fn live_run(
     family: Family,
 ) -> Result<(Arc<CrashGates>, AgentIds), String> {
     let (facts, crashing) = live_facts(memory, crash, family);
-    let live = open_live(memory, facts, answers, family).await?;
+    let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
     let ids = drive_live(&live, memory, plan, None, family).await?;
     settle_live(&live, memory, plan).await?;
     live.control
@@ -2521,9 +2529,10 @@ async fn live_reopened(
     memory: &Arc<MemoryGates>,
     answers: &Arc<Answers>,
     family: Family,
+    model: &str,
 ) -> Result<Reopened, String> {
     let (facts, _) = live_facts(memory, Crash::Never, family);
-    let mut live = open_live(memory, facts, answers, family).await?;
+    let mut live = open_live(memory, facts, answers, family, model).await?;
     let reopened = nanocode_subagents::reopen_facts(&live.root, &live.registry, ROOT)
         .await
         .map_err(|error| format!("reopen the live task tree: {error}"))?;
@@ -2904,6 +2913,13 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
             epoch(seed, &clock, live_logs(&memory, plan, family))
         }),
     )?;
+    let moved = run.rng.below(2) == 0
+        && family == Family::Claude
+        && crashed_logs.iter().all(|spoken| spoken.outputs > 0);
+    if moved {
+        run.cover("subagents_live_reopened_other_model");
+    }
+    let model = if moved { LIVE_MODEL_MOVED } else { LIVE_MODEL };
     let resumed = Answers::new(seed);
     let reopened = finished(
         &format!(
@@ -2911,7 +2927,11 @@ fn live_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
             if after { "after" } else { "before" }
         ),
         crate::host::entered(seed, &clock, || {
-            epoch(seed, &clock, live_reopened(plan, &memory, &resumed, family))
+            epoch(
+                seed,
+                &clock,
+                live_reopened(plan, &memory, &resumed, family, model),
+            )
         }),
     )?;
     if reopened.reopened.children.iter().any(|child| child.started) {

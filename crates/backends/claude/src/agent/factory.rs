@@ -28,6 +28,14 @@ pub(super) fn spawn(
         };
         recipe.session_id = Some(child_id);
         recipe.lineage = Some(lineage);
+        let (folded_model, folded_effort) = match recipe
+            .folded_route
+            .take()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsModelUnrestored))
+        {
+            Some((model, effort)) => (Some(model), Some(effort)),
+            None => (None, None),
+        };
 
         if options.selected_harness_model().is_none()
             && options
@@ -35,12 +43,15 @@ pub(super) fn spawn(
                 .is_none_or(|family| family == HarnessFamily::Claude)
         {
             let mut recipe = recipe;
-            recipe.claude.model = native_model;
+            recipe.claude.model = folded_model.unwrap_or(native_model);
             recipe.effort = state.effort();
             recipe.thinking_mode = state.thinking_mode.get();
             recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst);
             if let Some(thinking) = options.selected_thinking() {
                 recipe = recipe.thinking(thinking)?;
+            }
+            if let Some(effort) = folded_effort {
+                recipe.effort = effort;
             }
             state.initialize_child_workspace(&mut recipe)?;
             state.share_system_context(&mut recipe);
@@ -57,11 +68,11 @@ pub(super) fn spawn(
             });
         }
         let mut recipe = recipe;
-        recipe.claude.model = selected.as_str().into();
+        recipe.claude.model = folded_model.unwrap_or_else(|| selected.as_str().into());
         if let Some(system) = recipe
             .model_systems
             .iter()
-            .find(|(model, _)| model == selected.as_str())
+            .find(|(model, _)| *model == recipe.claude.model)
             .map(|(_, instructions)| instructions.to_string())
         {
             recipe = recipe.system(system);
@@ -70,10 +81,11 @@ pub(super) fn spawn(
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst) && selected.supports_fast_mode();
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
-        let child = recipe
-            .thinking(options.selected_thinking().expect("resolved thinking"))?
-            .host_context(host_context)
-            .build();
+        let mut recipe = recipe.thinking(options.selected_thinking().expect("resolved thinking"))?;
+        if let Some(effort) = folded_effort {
+            recipe.effort = effort;
+        }
+        let child = recipe.host_context(host_context).build();
         Agent::persist_created(child).await
     })
 }

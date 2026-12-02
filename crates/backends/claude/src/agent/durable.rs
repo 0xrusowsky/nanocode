@@ -21,12 +21,15 @@ impl ClaudeBuilder {
             previous_message_id,
             container,
             model,
+            effort,
             summary,
             tokens,
             settled,
             answer,
             ..
         } = restored;
+        let mut this = self;
+        this.folded_route = model.clone().map(|model| (model, effort));
         let summary = match summary {
             Some(summary) => {
                 messages.remove(0);
@@ -89,7 +92,7 @@ impl ClaudeBuilder {
             && previous_message_id.is_none()
             && container.is_none()
         {
-            return self.restored_execution_policy(policy, None);
+            return this.restored_execution_policy(policy, None);
         }
         let snapshot = Snapshot {
             conversation: Conversation {
@@ -103,7 +106,7 @@ impl ClaudeBuilder {
             },
             ..Snapshot::default()
         };
-        self.restored_execution_policy(policy, Some(snapshot))
+        this.restored_execution_policy(policy, Some(snapshot))
     }
 }
 
