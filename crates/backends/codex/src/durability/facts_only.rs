@@ -1,14 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 
-use nanocode_agent_core::{NanocodeError, Result as AgentResult};
-use nanocode_durability::{DurableSession, facts::FactLog};
+use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus};
+use nanocode_durability::{
+    DurableSession, EncodedPayload, StepRecovery, agent_error, facts::FactLog,
+};
 use nanocode_sync::SwapOption;
+use serde_json::Value;
 
 use crate::{
     CodexBuilder,
@@ -18,14 +15,15 @@ use crate::{
     },
     execution::{
         ExecutionAdmission, ExecutionContinuation, ExecutionFuture, ExecutionOutput,
-        ExecutionPolicy, ExecutionStepAdmission,
+        ExecutionPolicy, ExecutionSteer, ExecutionStepAdmission, IdentifiedExecutionSteer,
     },
     session::{SessionId, SessionSnapshot},
 };
 
 use super::{
-    CodexFacts, CodexFold,
+    CodexFacts, CodexFold, DurableExecution,
     fold::{OpenRound, RoundStep},
+    raw,
 };
 
 struct Resumed {
@@ -149,6 +147,7 @@ pub(super) async fn keep_only_facts<F>(
             move |fold| resumed(fold, &state_id)
         })
         .await??;
+    let reopened = resumed.is_some();
     let (open, logical_turn, round) = match resumed {
         Some(resumed) => {
             builder = builder.resume_native_snapshot(resumed.snapshot);
@@ -163,12 +162,20 @@ pub(super) async fn keep_only_facts<F>(
         facts.replay_model(round.model);
         round.steps
     });
+    let scratch = DurableSession::open(
+        nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+        state_id.clone(),
+    )
+    .await
+    .map_err(agent_error)?;
+    let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
     let policy = FactsExecution {
+        journal: DurableExecution::ready(owner, scratch, state_id.clone(), None),
+        reopened,
         state_id,
         facts,
         open: SwapOption::empty(),
         logical_turn,
-        steers: AtomicU32::new(0),
         round: SwapOption::from_pointee(steps),
     };
     if let Some(open) = open {
@@ -182,8 +189,9 @@ struct FactsExecution {
     facts: CodexFacts,
     open: SwapOption<String>,
     logical_turn: (u64, Option<String>),
-    steers: AtomicU32,
     round: SwapOption<BTreeMap<String, RoundStep>>,
+    journal: DurableExecution,
+    reopened: bool,
 }
 
 impl FactsExecution {
@@ -226,6 +234,27 @@ impl FactsExecution {
         })
     }
 
+    async fn admitted(&self, operation_id: String, input_json: String) -> AgentResult<()> {
+        self.journal
+            .owner
+            .admit_typed::<_, Value, Value>(operation_id, &raw(input_json)?)
+            .await
+            .map(drop)
+            .map_err(agent_error)
+    }
+
+    async fn unplaced(&self, message_id: &str, input_json: &str) -> AgentResult<bool> {
+        if !self.reopened || crate::sim::mutated(crate::sim::Mutation::FactsReopenedSteersKnown) {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.journal
+                .steer_receipt(message_id.to_owned(), input_json.to_owned())
+                .await?,
+            SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown
+        ))
+    }
+
     fn resumes(&self, operation_id: &str) -> bool {
         !crate::sim::mutated(crate::sim::Mutation::FactsResumeExecutes)
             && self
@@ -237,6 +266,10 @@ impl FactsExecution {
 
 fn done<'a>() -> ExecutionFuture<'a, AgentResult<()>> {
     Box::pin(async { Ok(()) })
+}
+
+fn unset() -> AgentResult<EncodedPayload> {
+    EncodedPayload::encode(&Value::Null).map_err(agent_error)
 }
 
 impl ExecutionPolicy for FactsExecution {
@@ -265,9 +298,10 @@ impl ExecutionPolicy for FactsExecution {
     fn admit<'a>(
         &'a self,
         operation_id: String,
-        _input_json: String,
+        input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<ExecutionAdmission>> {
         Box::pin(async move {
+            self.admitted(operation_id.clone(), input_json).await?;
             Ok(if self.resumes(&operation_id) {
                 ExecutionAdmission::Resume
             } else {
@@ -279,51 +313,145 @@ impl ExecutionPolicy for FactsExecution {
     fn admit_automatic<'a>(
         &'a self,
         candidate_operation_id: String,
-        _input_json: String,
+        input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<(String, ExecutionAdmission)>> {
-        Box::pin(async move { Ok((candidate_operation_id, ExecutionAdmission::Execute)) })
+        Box::pin(async move {
+            self.admitted(candidate_operation_id.clone(), input_json)
+                .await?;
+            Ok((candidate_operation_id, ExecutionAdmission::Execute))
+        })
     }
 
-    fn release<'a>(&'a self, _operation_id: String) -> ExecutionFuture<'a, ()> {
-        Box::pin(async {})
+    fn release<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, ()> {
+        self.journal.release(operation_id)
     }
 
     fn cancel<'a>(
         &'a self,
-        _operation_id: String,
+        operation_id: String,
         _snapshot: Option<SessionSnapshot>,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+        Box::pin(async move {
+            self.journal
+                .owner
+                .cancel(operation_id, Some(unset()?))
+                .await
+                .map_err(agent_error)
+        })
     }
 
-    fn begin_attempt<'a>(&'a self, _operation_id: String) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+    fn begin_attempt<'a>(&'a self, operation_id: String) -> ExecutionFuture<'a, AgentResult<()>> {
+        self.journal.begin_attempt(operation_id)
     }
 
     fn accept_steer<'a>(
         &'a self,
-        _operation_id: String,
-        _accepted_after_model_call_index: u32,
-        _input_json: String,
+        operation_id: String,
+        accepted_after_model_call_index: u32,
+        input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<u32>> {
-        Box::pin(async { Ok(self.steers.fetch_add(1, Ordering::Relaxed)) })
+        self.journal
+            .accept_steer(operation_id, accepted_after_model_call_index, input_json)
+    }
+
+    fn supports_steer_receipts(&self) -> bool {
+        !crate::sim::mutated(crate::sim::Mutation::FactsSteerReceiptsUnsupported)
+    }
+
+    fn identified_steer_accepted<'a>(
+        &'a self,
+        message_id: String,
+        input_json: String,
+    ) -> ExecutionFuture<'a, AgentResult<bool>> {
+        self.journal
+            .identified_steer_accepted(message_id, input_json)
+    }
+
+    fn unfinished_operation<'a>(&'a self, id: String) -> ExecutionFuture<'a, AgentResult<bool>> {
+        self.journal.unfinished_operation(id)
+    }
+
+    fn steer_receipt<'a>(
+        &'a self,
+        message_id: String,
+        input_json: String,
+    ) -> ExecutionFuture<'a, AgentResult<SteerReceiptStatus>> {
+        Box::pin(async move {
+            if self.unplaced(&message_id, &input_json).await? {
+                return Ok(SteerReceiptStatus::Unknown);
+            }
+            self.journal.steer_receipt(message_id, input_json).await
+        })
+    }
+
+    fn carry_steers<'a>(
+        &'a self,
+        operation_id: String,
+        steers: Vec<(String, String)>,
+    ) -> ExecutionFuture<'a, AgentResult<Vec<Option<(u32, u32)>>>> {
+        Box::pin(async move {
+            for (message_id, input_json) in &steers {
+                if self.unplaced(message_id, input_json).await? {
+                    let refused = format!(
+                        "steering message `{message_id}` cannot be carried: a facts-only session keeps steer receipts in memory, and it reopened since its earlier turns"
+                    );
+                    self.journal
+                        .owner
+                        .fail(operation_id.clone(), unset()?, refused.clone())
+                        .await
+                        .map_err(agent_error)?;
+                    return Err(NanocodeError::InvalidRequest(refused));
+                }
+            }
+            self.journal.carry_steers(operation_id, steers).await
+        })
+    }
+
+    fn accept_identified_steer<'a>(
+        &'a self,
+        operation_id: String,
+        message_id: String,
+        accepted_after_model_call_index: u32,
+        input_json: String,
+    ) -> ExecutionFuture<'a, AgentResult<Option<u32>>> {
+        self.journal.accept_identified_steer(
+            operation_id,
+            message_id,
+            accepted_after_model_call_index,
+            input_json,
+        )
+    }
+
+    fn retained_steers<'a>(
+        &'a self,
+        operation_id: String,
+    ) -> ExecutionFuture<'a, AgentResult<Vec<ExecutionSteer>>> {
+        self.journal.retained_steers(operation_id)
+    }
+
+    fn retained_identified_steers<'a>(
+        &'a self,
+        operation_id: String,
+    ) -> ExecutionFuture<'a, AgentResult<Vec<IdentifiedExecutionSteer>>> {
+        self.journal.retained_identified_steers(operation_id)
     }
 
     fn withdraw_steer<'a>(
         &'a self,
-        _operation_id: String,
-        _steer_index: u32,
+        operation_id: String,
+        steer_index: u32,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+        self.journal.withdraw_steer(operation_id, steer_index)
     }
 
     fn bind_steer<'a>(
         &'a self,
-        _operation_id: String,
-        _steer_index: u32,
-        _model_call_index: u32,
+        operation_id: String,
+        steer_index: u32,
+        model_call_index: u32,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+        self.journal
+            .bind_steer(operation_id, steer_index, model_call_index)
     }
 
     fn continuation<'a>(
@@ -364,14 +492,36 @@ impl ExecutionPolicy for FactsExecution {
 
     fn begin_step<'a>(
         &'a self,
-        _operation_id: String,
-        _step_id: String,
+        operation_id: String,
+        step_id: String,
         kind: String,
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<ExecutionStepAdmission>> {
         Box::pin(async move {
             match kind.as_str() {
-                "model_call" => Ok(self.model_step()),
+                "model_call" => {
+                    let admission = self.model_step();
+                    self.journal
+                        .owner
+                        .admit_step(
+                            operation_id.clone(),
+                            Vec::new(),
+                            step_id.clone(),
+                            kind.clone(),
+                            unset()?,
+                            StepRecovery::Rerun,
+                        )
+                        .await
+                        .map_err(agent_error)?;
+                    if matches!(admission, ExecutionStepAdmission::Replay(_)) {
+                        self.journal
+                            .owner
+                            .complete_step(operation_id, step_id, &Value::Null)
+                            .await
+                            .map_err(agent_error)?;
+                    }
+                    Ok(admission)
+                }
                 "tool_call" => self.tool_step(&input_json),
                 _ => Ok(ExecutionStepAdmission::Execute),
             }
@@ -387,29 +537,56 @@ impl ExecutionPolicy for FactsExecution {
         done()
     }
 
+    fn complete_model_step<'a>(
+        &'a self,
+        operation_id: String,
+        step_id: String,
+        _output_json: String,
+    ) -> ExecutionFuture<'a, AgentResult<()>> {
+        Box::pin(async move {
+            self.journal
+                .owner
+                .complete_step(operation_id, step_id, &Value::Null)
+                .await
+                .map_err(agent_error)
+        })
+    }
+
     fn complete<'a>(
         &'a self,
-        _operation_id: String,
+        operation_id: String,
         _snapshot: SessionSnapshot,
         _output: ExecutionOutput,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+        Box::pin(async move {
+            self.journal
+                .owner
+                .complete(operation_id, unset()?, &Value::Null)
+                .await
+                .map_err(agent_error)
+        })
     }
 
     fn fail_attempt<'a>(
         &'a self,
-        _operation_id: String,
-        _error: String,
+        operation_id: String,
+        error: String,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+        self.journal.fail_attempt(operation_id, error)
     }
 
     fn fail<'a>(
         &'a self,
-        _operation_id: String,
+        operation_id: String,
         _snapshot: SessionSnapshot,
-        _error: String,
+        error: String,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        done()
+        Box::pin(async move {
+            self.journal
+                .owner
+                .fail(operation_id, unset()?, error)
+                .await
+                .map_err(agent_error)
+        })
     }
 }
