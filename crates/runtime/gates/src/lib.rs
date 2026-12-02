@@ -8,7 +8,7 @@ mod task;
 mod writer;
 
 pub use compact::Window;
-pub use effects::{GateEffects, Tools};
+pub use effects::{GateEffects, Tools, Workspace};
 pub use extract::{Decided, Extract, Extracted, Intended, Messages, Summarized};
 pub use facts::{GateConfig, GateFactLog, GateFacts, GateStateStore, SharedGates};
 pub use input::prompt_id;

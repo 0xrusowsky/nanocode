@@ -4,6 +4,7 @@ use nanocode_gatelog::Key;
 use nanocode_tool_contracts::{EffectKey, ToolOutput};
 use nanocode_tool_host::effects::{EffectCall, EffectClass, EffectGate, RecordClass, Recovered};
 use nanocode_tool_host::embedded::HostFuture;
+use nanocode_workspace_fs::{Manifest, Store};
 
 use crate::facts::GateFactLog;
 
@@ -14,6 +15,10 @@ pub trait Tools: Send + Sync {
         false
     }
 
+    fn viewed(&self, _tool: &str, _input: &[u8]) -> Option<String> {
+        None
+    }
+
     fn recover<'a>(
         &'a self,
         _tool: &'a str,
@@ -21,6 +26,12 @@ pub trait Tools: Send + Sync {
     ) -> HostFuture<'a, Result<Recovered, String>> {
         Box::pin(async { Ok(Recovered::Unknown) })
     }
+}
+
+pub trait Workspace: Send + Sync {
+    fn manifest(&self) -> Manifest;
+
+    fn store(&self) -> &dyn Store;
 }
 
 pub struct GateEffects {
@@ -40,7 +51,7 @@ impl EffectGate for GateEffects {
     }
 
     fn record(&self, tool: &str) -> RecordClass {
-        if self.log.config.workspace && self.log.config.tools.reads(tool) {
+        if self.log.config.workspace.is_some() && self.log.config.tools.reads(tool) {
             RecordClass::Reproducible
         } else {
             RecordClass::Recorded

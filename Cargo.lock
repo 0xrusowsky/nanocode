@@ -793,12 +793,14 @@ dependencies = [
 name = "nanocode-gates"
 version = "0.7.0"
 dependencies = [
+ "nanocode-bytes",
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
+ "nanocode-workspace-fs",
  "serde",
  "serde_json",
 ]

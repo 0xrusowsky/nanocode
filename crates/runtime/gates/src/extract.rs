@@ -42,6 +42,14 @@ pub trait Extract: Send + Sync {
         RawValue::from_string(text.to_owned()).map_err(|error| error.to_string())
     }
 
+    fn content(&self, _output: &RawValue) -> Option<(Status, Vec<u8>)> {
+        None
+    }
+
+    fn contained(&self, _status: Status, _bytes: &[u8]) -> Result<Box<RawValue>, String> {
+        Err("this backend rebuilds no tool result from its content".to_owned())
+    }
+
     fn recovered(&self, _output: &ToolOutput) -> Option<Box<RawValue>> {
         None
     }
@@ -69,6 +77,9 @@ const OUTPUT_TOKENS: &str = "output_tokens";
 const KIND: &str = "type";
 const TEXT_FIELDS: usize = 2;
 const COMPACTING: &str = "compacting";
+const RESULT_CONTENT: &str = "content";
+const RESULT_ERROR: &str = "is_error";
+const RESULT_FIELDS: usize = 2;
 const TURN_DECISIONS: [&str; 6] = [
     "message", "admitted", "rendered", "splice", "carried", "indexed",
 ];
@@ -224,6 +235,30 @@ impl Extract for Messages {
         } else {
             Decided::Template
         }
+    }
+
+    fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
+        let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(output.get()) else {
+            return None;
+        };
+        if fields.len() != RESULT_FIELDS {
+            return None;
+        }
+        match (fields.get(RESULT_CONTENT), fields.get(RESULT_ERROR)) {
+            (Some(Value::String(content)), Some(Value::Bool(error))) => Some((
+                if *error { Status::Error } else { Status::Ok },
+                content.clone().into_bytes(),
+            )),
+            _ => None,
+        }
+    }
+
+    fn contained(&self, status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
+        let content = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        serde_json::value::to_raw_value(
+            &json!({RESULT_CONTENT: content, RESULT_ERROR: status == Status::Error}),
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {

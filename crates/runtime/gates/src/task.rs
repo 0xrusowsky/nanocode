@@ -7,7 +7,7 @@ use nanocode_gatelog::{
 };
 use nanocode_sync::{Actor, AtomMap};
 
-use crate::effects::Tools;
+use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
 use crate::open::{Recovery, Unresolved};
 use crate::writer::{Batch, GateSession, GatesError, Policy};
@@ -32,8 +32,11 @@ impl GateTask {
         store: Arc<dyn GateStore>,
         session: Session,
         policy: Policy,
+        workspace: Option<Arc<dyn Workspace>>,
     ) -> Result<Self, GatesError> {
-        let opened = GateSession::open(store, session, policy).await?;
+        let opened = GateSession::open(store, session, policy)
+            .await?
+            .with_workspace(workspace);
         let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
         Ok(Self { actor })
     }
@@ -137,11 +140,12 @@ impl GateTask {
     pub(crate) async fn apply(
         &self,
         extract: Arc<dyn Extract>,
+        tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
         call: Option<String>,
     ) -> Result<(), GatesError> {
         owned!(self, |session| {
-            session.drain(&*extract, &keys).await?;
+            session.drain(&*extract, &*tools, &keys).await?;
             match call {
                 Some(call) => session.gate_call(&call, &keys).await,
                 None => Ok(()),

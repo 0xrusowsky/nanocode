@@ -8,16 +8,18 @@ use nanocode_durability_core::{
     StoreError, StoreFuture, StoreRecord, StoredFact, StoredState, TurnStatus, Value,
 };
 use nanocode_gatelog::{
-    Block, Call, Effect, GateStore, Hash, Key, Outcome, Session, ValueKind, hash,
+    Block, Call, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status, ValueKind, hash,
 };
 use nanocode_sync::{AtomMap, OnceCell};
+use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
 use serde_json::value::RawValue;
 
-use crate::effects::Tools;
+use crate::effects::{Tools, Workspace};
 use crate::extract::{Decided, Extract};
 use crate::input::framed;
 use crate::task::GateTask;
 use crate::writer::{Batch, GateSession, GatesError, Policy};
+use nanocode_tool_host::effects::EffectClass;
 
 pub type SharedGates = Arc<dyn GateStore + Send + Sync>;
 
@@ -27,7 +29,7 @@ pub struct GateConfig {
     pub policy: Policy,
     pub extract: Arc<dyn Extract>,
     pub tools: Arc<dyn Tools>,
-    pub workspace: bool,
+    pub workspace: Option<Arc<dyn Workspace>>,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +39,7 @@ pub(crate) struct FactState {
     pub(crate) calls: u64,
     pub(crate) unkeyed: u64,
     pub(crate) uses: HashMap<String, (u64, u64)>,
+    pub(crate) outputs: HashMap<u64, Vec<Block>>,
     pub(crate) resulted: HashSet<(u64, u64)>,
     pub(crate) template: Option<Hash>,
     pub(crate) compacting: Option<Box<RawValue>>,
@@ -60,6 +63,7 @@ impl FactState {
                 self.uses.insert(id.clone(), (call, block as u64));
             }
         }
+        self.outputs.insert(call, blocks.to_vec());
         self.calls = call + 1;
     }
 
@@ -154,15 +158,23 @@ const fn kept(fact: &StoredFact) -> bool {
     }
 }
 
-const fn gates(fact: &StoredFact, at_risk: bool) -> bool {
+fn external(tools: &dyn Tools, tool: &str) -> bool {
+    tools.effect(tool) == EffectClass::External
+}
+
+fn gates(fact: &StoredFact, at_risk: bool, tools: &dyn Tools) -> bool {
     match fact {
-        Fact::Intent(_) => true,
+        Fact::Intent(intent) => external(tools, &intent.tool),
         Fact::Marker(Marker::Status { status, .. }) => {
             matches!(status, TurnStatus::Finished { .. })
         }
         Fact::ModelOut(_) => at_risk,
         _ => false,
     }
+}
+
+fn manifest_id(manifest: &Manifest) -> Hash {
+    hash(&manifest.version().to_le_bytes())
 }
 
 const fn closing(outcome: &FactOutcome) -> Outcome {
@@ -178,6 +190,7 @@ impl GateSession {
         &mut self,
         appended: Vec<Appended>,
         extract: &dyn Extract,
+        tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         for appended in appended {
@@ -195,7 +208,7 @@ impl GateSession {
                     continue;
                 }
                 let owned = self.owned(fact, &blobs)?;
-                self.fact(seq, owned, extract, keys).await?;
+                self.fact(seq, owned, extract, tools, keys).await?;
             }
         }
         Ok(())
@@ -230,6 +243,7 @@ impl GateSession {
         seq: u64,
         fact: OwnedFact<Box<RawValue>>,
         extract: &dyn Extract,
+        tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         match fact {
@@ -258,7 +272,7 @@ impl GateSession {
                 )
                 .await?;
             }
-            Fact::Intent(intent) => {
+            Fact::Intent(intent) if external(tools, &intent.tool) => {
                 let id = match &intent.target {
                     IntentTarget::ToolUse(_) => intent.call_id.as_str(),
                     IntentTarget::Nested { parent, .. } => parent.as_str(),
@@ -272,8 +286,14 @@ impl GateSession {
                 if self.facts.resulted.contains(&(call, block)) {
                     return Ok(());
                 }
-                let (status, bytes) = extract.result(&result.output).map_err(GatesError::Facts)?;
-                self.result(call, block, status, &bytes)?;
+                match self.view(call, block, &result.output, extract, tools) {
+                    Some((status, view)) => self.reproduced(call, block, status, view)?,
+                    None => {
+                        let (status, bytes) =
+                            extract.result(&result.output).map_err(GatesError::Facts)?;
+                        self.result(call, block, status, &bytes)?;
+                    }
+                }
                 self.facts.resulted.insert((call, block));
             }
             Fact::Decision(decision) => match decision {
@@ -307,7 +327,7 @@ impl GateSession {
                 self.facts.closed();
                 keys.update(nanocode_sync::Map::clear);
             }
-            Fact::Base(_) | Fact::Marker(_) => {}
+            Fact::Intent(_) | Fact::Base(_) | Fact::Marker(_) => {}
         }
         Ok(())
     }
@@ -315,10 +335,11 @@ impl GateSession {
     pub(crate) async fn drain(
         &mut self,
         extract: &dyn Extract,
+        tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         let buffered = std::mem::take(&mut self.log.buffered);
-        self.facts(buffered, extract, keys).await
+        self.facts(buffered, extract, tools, keys).await
     }
 
     async fn reopened(
@@ -327,7 +348,7 @@ impl GateSession {
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
-        self.drain(extract, keys).await?;
+        self.drain(extract, tools, keys).await?;
         let rebuilt = self.rebuild(extract, tools, keys).await?;
         let base = self.log.last;
         self.log.prefix = (base + 1..).zip(rebuilt.iter().map(inlined)).collect();
@@ -425,16 +446,53 @@ impl GateSession {
         self.log.blobs.extend(blobs.iter().cloned());
         self.log.last = next - 1;
         let at_risk = self.policy().at_risk.max.is_some();
-        let gate = facts.iter().any(|fact| gates(fact, at_risk));
+        let gate = facts.iter().any(|fact| gates(fact, at_risk, tools));
         self.log.buffered.push(Appended {
             first,
             facts,
             blobs,
         });
         if gate {
-            self.drain(extract, keys).await?;
+            self.drain(extract, tools, keys).await?;
         }
         Ok((seq, self.log.last))
+    }
+
+    fn view(
+        &self,
+        call: u64,
+        block: u64,
+        output: &RawValue,
+        extract: &dyn Extract,
+        tools: &dyn Tools,
+    ) -> Option<(Status, Content)> {
+        let workspace = self.workspace.as_ref()?;
+        let blocks = self.facts.outputs.get(&call)?;
+        let at = usize::try_from(block).ok()?;
+        let Block::ToolUse { input, .. } = blocks.get(at)? else {
+            return None;
+        };
+        let tool = extract.intended(blocks, at)?.tool;
+        if !tools.reads(&tool) {
+            return None;
+        }
+        let path = tools.viewed(&tool, input)?;
+        let (status, bytes) = extract.content(output)?;
+        let manifest = workspace.manifest();
+        let file = manifest.get(&path)?;
+        let digest = file.digest()?;
+        if digest != WorkspaceDigest::of(&bytes) || file.size() != bytes.len() as u64 {
+            return None;
+        }
+        Some((
+            status,
+            Content::Workspace {
+                manifest: manifest_id(&manifest),
+                path,
+                hash: digest.0,
+                len: file.size(),
+            },
+        ))
     }
 
     pub(crate) async fn gate_call(
@@ -546,6 +604,7 @@ impl GateFactLog {
                     Arc::clone(&self.config.store) as Arc<dyn GateStore>,
                     self.session.clone(),
                     self.config.policy,
+                    self.config.workspace.clone(),
                 )
             })
             .await
@@ -555,6 +614,7 @@ impl GateFactLog {
         let task = self.task().await?;
         task.apply(
             Arc::clone(&self.config.extract),
+            Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
             call,
         )

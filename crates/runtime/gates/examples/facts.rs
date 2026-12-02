@@ -1,22 +1,28 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use nanocode_bytes::Bytes;
 use nanocode_durability_core::{
     BlockRef, Decision, DurableFold, EffectResult, Fact, FactLog, FoldError, Folded, Input,
     InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Seen, TurnStatus,
     commit_fact, fold_facts,
 };
 use nanocode_gatelog::{AtRisk, Codec, Dictionary, Level, MemoryGates, ThinkingRetention};
-use nanocode_gates::{Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
+use nanocode_gates::{Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window, Workspace};
 use nanocode_tool_host::effects::EffectClass;
+use nanocode_workspace_fs::{Batch, Blob, Digest, Entry, Failure, Manifest, PARENT_MODE, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 
 const SESSION: &str = "bench";
 const SEEN_TURNS: u64 = 8;
 const RESULT_LINES: usize = 60;
 const SYSTEM_BYTES: usize = 4000;
+const FILE_MODE: u32 = 0o644;
+const VERSION: u64 = 1;
+const DIRECTORY: &str = "src";
 
 #[derive(Default, Serialize, Deserialize)]
 struct Count {
@@ -47,6 +53,91 @@ impl Tools for Classes {
         } else {
             EffectClass::None
         }
+    }
+
+    fn reads(&self, tool: &str) -> bool {
+        tool == "Read"
+    }
+
+    fn viewed(&self, _tool: &str, input: &[u8]) -> Option<String> {
+        let input: serde_json::Value = serde_json::from_slice(input).ok()?;
+        input.get("path")?.as_str().map(str::to_owned)
+    }
+}
+
+fn file(turn: u64, shape: &Shape) -> String {
+    format!("{turn}: {}", shape.result)
+}
+
+struct Files {
+    manifest: Manifest,
+    blobs: BTreeMap<Digest, Blob>,
+}
+
+impl Files {
+    fn new(turns: u64, shape: &Shape) -> Self {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            DIRECTORY.to_owned(),
+            Entry::Dir {
+                mode: PARENT_MODE,
+                mtime_ns: 0,
+            },
+        );
+        let mut blobs = BTreeMap::new();
+        for turn in 0..turns {
+            let blob = Blob::new(Bytes::from(file(turn, shape).into_bytes()));
+            entries.insert(
+                format!("{DIRECTORY}/{turn}.rs"),
+                Entry::File {
+                    digest: *blob.digest(),
+                    size: blob.bytes().len() as u64,
+                    mode: FILE_MODE,
+                    mtime_ns: 0,
+                    link: None,
+                },
+            );
+            blobs.insert(*blob.digest(), blob);
+        }
+        Self {
+            manifest: Manifest::from_entries(VERSION, entries).unwrap(),
+            blobs,
+        }
+    }
+}
+
+impl Store for Files {
+    fn load<'a>(
+        &'a self,
+        _workspace: &'a str,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<Manifest, Failure>> {
+        Box::pin(std::future::ready(Ok(self.manifest.clone())))
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _workspace: &'a str,
+        _batch: &'a Batch,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<u64, Failure>> {
+        Box::pin(std::future::ready(Ok(self.manifest.version())))
+    }
+
+    fn blob<'a>(
+        &'a self,
+        digest: &'a Digest,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<Blob, Failure>> {
+        let blob = self.blobs.get(digest).cloned().unwrap();
+        Box::pin(std::future::ready(Ok(blob)))
+    }
+}
+
+impl Workspace for Files {
+    fn manifest(&self) -> Manifest {
+        self.manifest.clone()
+    }
+
+    fn store(&self) -> &dyn Store {
+        self
     }
 }
 
@@ -156,7 +247,7 @@ fn turn_facts(turn: u64, shape: &Shape, every: u64) -> Vec<(Writer, OwnedFact<se
         Writer::Backend,
         Fact::EffectResult(EffectResult {
             call_id: call,
-            output: raw(json!({"content": format!("{turn}: {}", shape.result), "is_error": false})),
+            output: raw(json!({"content": file(turn, shape), "is_error": false})),
         }),
     ));
     facts.push((
@@ -180,7 +271,11 @@ fn turn_facts(turn: u64, shape: &Shape, every: u64) -> Vec<(Writer, OwnedFact<se
     facts
 }
 
-fn config(store: Arc<MemoryGates>, codec: Codec) -> GateConfig {
+fn config(
+    store: Arc<MemoryGates>,
+    codec: Codec,
+    workspace: Option<Arc<dyn Workspace>>,
+) -> GateConfig {
     let extract: Arc<dyn Extract> = Arc::new(Messages::new(vec!["Read".into(), "Bash".into()]));
     GateConfig {
         store,
@@ -192,7 +287,7 @@ fn config(store: Arc<MemoryGates>, codec: Codec) -> GateConfig {
         },
         extract,
         tools: Arc::new(Classes),
-        workspace: false,
+        workspace,
     }
 }
 
@@ -203,9 +298,15 @@ struct Run {
     store: Arc<MemoryGates>,
 }
 
-async fn run(turns: u64, every: u64, shape: &Shape, codec: Codec) -> Run {
+async fn run(
+    turns: u64,
+    every: u64,
+    shape: &Shape,
+    codec: Codec,
+    workspace: Option<Arc<dyn Workspace>>,
+) -> Run {
     let store = Arc::new(MemoryGates::new());
-    let facts = GateFacts::new(config(store.clone(), codec));
+    let facts = GateFacts::new(config(store.clone(), codec, workspace));
     let log = facts.log(SESSION);
     let mut backend: Folded<Count> = fold_facts(&*log).await.unwrap();
     let mut turn_log: Folded<Count> = fold_facts(&*log).await.unwrap();
@@ -242,9 +343,13 @@ struct Resumed {
     millis: f64,
 }
 
-async fn resume(store: &MemoryGates, codec: Codec) -> Resumed {
+async fn resume(
+    store: &MemoryGates,
+    codec: Codec,
+    workspace: Option<Arc<dyn Workspace>>,
+) -> Resumed {
     let copy = Arc::new(store.copied());
-    let facts = GateFacts::new(config(copy.clone(), codec));
+    let facts = GateFacts::new(config(copy.clone(), codec, workspace));
     let log = facts.log(SESSION);
     let started = Instant::now();
     let replay = log.replay().await.unwrap();
@@ -274,6 +379,7 @@ fn main() {
     let turns = numbers("--turns", &[200, 800, 1600, 6400]);
     let every = numbers("--every", &[0, 100]);
     let rounds = numbers("--rounds", &[1])[0];
+    let views = numbers("--workspace", &[0]);
     let template = json!({"system": "x".repeat(SYSTEM_BYTES), "tools": ["Read", "Bash"]});
     let result = "fn main() { println!(\"hello\"); }\n".repeat(RESULT_LINES);
     let codecs = [
@@ -287,7 +393,7 @@ fn main() {
         ),
     ];
     println!(
-        "round codec tool  every turns commits/turn bytes/turn us/turn resume_facts resume_gates resume_bytes resume_ms"
+        "round codec tool  ws every turns commits/turn bytes/turn us/turn resume_facts resume_gates resume_bytes resume_ms"
     );
     runtime.block_on(async {
         for round in 0..rounds {
@@ -299,11 +405,17 @@ fn main() {
                         template: template.clone(),
                     };
                     for &every in &every {
-                        for &turns in &turns {
-                            let ran = run(turns, every, &shape, codec).await;
-                            let resumed = resume(&ran.store, codec).await;
+                        for (&turns, &view) in turns
+                            .iter()
+                            .flat_map(|turns| views.iter().map(move |view| (turns, view)))
+                        {
+                            let workspace = (view == 1).then(|| {
+                                Arc::new(Files::new(turns, &shape)) as Arc<dyn Workspace>
+                            });
+                            let ran = run(turns, every, &shape, codec, workspace.clone()).await;
+                            let resumed = resume(&ran.store, codec, workspace).await;
                             println!(
-                                "{round:5} {name:5} {tool:5} {every:5} {turns:5} {:12.3} {:10.1} {:7.1} {:12} {:12} {:12} {:9.2}",
+                                "{round:5} {name:5} {tool:5} {view:2} {every:5} {turns:5} {:12.3} {:10.1} {:7.1} {:12} {:12} {:12} {:9.2}",
                                 ran.commits,
                                 ran.bytes,
                                 ran.micros,

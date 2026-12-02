@@ -10,6 +10,7 @@ use nanocode_gatelog::{
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
+use nanocode_workspace_fs::Digest as WorkspaceDigest;
 use serde_json::value::RawValue;
 
 use crate::effects::Tools;
@@ -176,9 +177,24 @@ impl GateSession {
             Content::Same { .. } => Err(GatesError::Facts(
                 "a repeated content names no inline content".to_owned(),
             )),
-            Content::Workspace { .. } => Err(GatesError::Facts(
-                "a workspace view needs the workspace to rebuild".to_owned(),
-            )),
+            Content::Workspace { hash, len, .. } => {
+                let workspace = self.workspace.as_ref().ok_or_else(|| {
+                    GatesError::Facts("a workspace view needs the workspace to rebuild".to_owned())
+                })?;
+                let digest = WorkspaceDigest(*hash);
+                let blob = workspace
+                    .store()
+                    .blob(&digest)
+                    .await
+                    .map_err(|failure| GatesError::Facts(failure.to_string()))?;
+                let bytes = blob.bytes().to_vec();
+                if WorkspaceDigest::of(&bytes) != digest || bytes.len() as u64 != *len {
+                    return Err(GatesError::Facts(
+                        "a workspace view does not match its hash and length".to_owned(),
+                    ));
+                }
+                Ok(bytes)
+            }
         }
     }
 
@@ -324,7 +340,11 @@ impl GateSession {
                         )));
                     };
                     let bytes = self.bytes(&content).await?;
-                    let output = extract.output(status, &bytes).map_err(GatesError::Facts)?;
+                    let output = match content {
+                        Content::Workspace { .. } => extract.contained(status, &bytes),
+                        _ => extract.output(status, &bytes),
+                    }
+                    .map_err(GatesError::Facts)?;
                     state.resulted.insert((call, block));
                     facts.push(Fact::EffectResult(EffectResult { call_id, output }));
                 }

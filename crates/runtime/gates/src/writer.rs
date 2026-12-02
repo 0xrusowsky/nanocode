@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use nanocode_durability_core::StoreError;
 use nanocode_gatelog::{
-    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Encoded, GateError,
-    GateStore, Hash, Head, InputClass, Key, LiveContext, LiveError, Outcome, Resolution, Resume,
-    Session, Status, ValueKind, Writer, WriterError, resolve,
+    Accepted, Block, Call, ChunkKey, ChunkSink, ClientId, Codec, Committed, Content, Encoded,
+    GateError, GateStore, Hash, Head, InputClass, Key, LiveContext, LiveError, Outcome, Resolution,
+    Resume, Session, Status, ValueKind, Writer, WriterError, resolve,
 };
 
 use crate::compact::Window;
+use crate::effects::Workspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -87,6 +88,7 @@ pub struct GateSession {
     lane: Lane,
     pub(crate) facts: crate::facts::FactState,
     pub(crate) log: crate::facts::FactSeq,
+    pub(crate) workspace: Option<Arc<dyn Workspace>>,
 }
 
 impl GateSession {
@@ -124,7 +126,14 @@ impl GateSession {
             lane: Lane::Writing(writer),
             facts: crate::facts::FactState::default(),
             log: crate::facts::FactSeq::default(),
+            workspace: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: Option<Arc<dyn Workspace>>) -> Self {
+        self.workspace = workspace;
+        self
     }
 
     #[must_use]
@@ -230,6 +239,16 @@ impl GateSession {
         bytes: &[u8],
     ) -> Result<(), GatesError> {
         Ok(self.writing()?.result(call, block, status, bytes)?)
+    }
+
+    pub fn reproduced(
+        &mut self,
+        call: u64,
+        block: u64,
+        status: Status,
+        view: Content,
+    ) -> Result<(), GatesError> {
+        Ok(self.writing()?.reproduced(call, block, status, view)?)
     }
 
     pub async fn reply(&mut self, outcome: Outcome) -> Result<Committed, GatesError> {

@@ -636,6 +636,26 @@ impl Writer {
         status: Status,
         bytes: &[u8],
     ) -> Result<(), WriterError> {
+        self.awaited(call, block)?;
+        let content = self.place(bytes);
+        self.resulted(call, block, status, content)
+    }
+
+    pub fn reproduced(
+        &mut self,
+        call: u64,
+        block: u64,
+        status: Status,
+        view: Content,
+    ) -> Result<(), WriterError> {
+        if !matches!(view, Content::Workspace { .. }) {
+            return Err(WriterError::Unresolved(view));
+        }
+        self.awaited(call, block)?;
+        self.resulted(call, block, status, view)
+    }
+
+    fn awaited(&mut self, call: u64, block: u64) -> Result<(), WriterError> {
         match &mut self.turn {
             Turn::Pending => {}
             Turn::Executing { waiting, .. } => {
@@ -660,7 +680,16 @@ impl Writer {
                 }));
             }
         }
-        let content = self.place(bytes);
+        Ok(())
+    }
+
+    fn resulted(
+        &mut self,
+        call: u64,
+        block: u64,
+        status: Status,
+        content: Content,
+    ) -> Result<(), WriterError> {
         self.pending.entries.push(Entry::Result {
             call,
             block,
