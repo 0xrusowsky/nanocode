@@ -35,6 +35,9 @@ impl GateSession {
             .iter()
             .flat_map(|live| match &live.entry {
                 Entry::Input { id, .. } => vec![(live.turn, *id)],
+                Entry::Seen(ids) if crate::sim::mutated(crate::sim::Mutation::SeenUnaged) => {
+                    ids.iter().map(|(_, id)| (live.turn, *id)).collect()
+                }
                 Entry::Seen(ids) => ids.clone(),
                 _ => Vec::new(),
             })

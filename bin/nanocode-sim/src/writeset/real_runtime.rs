@@ -51,6 +51,8 @@ pub const COVERAGE: &[&str] = &[
     "runtime_crash_after_run",
     "runtime_compacted_mid_turn",
     "runtime_compaction_resumed",
+    "runtime_seen_aged",
+    "runtime_carried_chunks",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,12 +64,13 @@ pub enum Mutation {
     FoldResumeReadmits,
     CompactionIgnored,
     CompactionFlushed,
+    SeenUnaged,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
     JournalOnStore,
 }
 
-pub const ALL: [Mutation; 10] = [
+pub const ALL: [Mutation; 11] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -75,6 +78,7 @@ pub const ALL: [Mutation; 10] = [
     Mutation::FoldResumeReadmits,
     Mutation::CompactionIgnored,
     Mutation::CompactionFlushed,
+    Mutation::SeenUnaged,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
     Mutation::JournalOnStore,
@@ -92,7 +96,8 @@ impl Mutation {
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::CompactionIgnored
-            | Self::CompactionFlushed => self.gates().name(),
+            | Self::CompactionFlushed
+            | Self::SeenUnaged => self.gates().name(),
         }
     }
 
@@ -105,6 +110,7 @@ impl Mutation {
             | Self::ResumeEstimatesContext => Invariant::D3,
             Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
             Self::CompactionIgnored | Self::CompactionFlushed => Invariant::D7,
+            Self::SeenUnaged => Invariant::D8,
             Self::JournalOnStore => Invariant::D6,
         }
     }
@@ -116,6 +122,7 @@ impl Mutation {
             Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
             Self::CompactionFlushed => nanocode_gates::sim::Mutation::CompactionFlushed,
+            Self::SeenUnaged => nanocode_gates::sim::Mutation::SeenUnaged,
             Self::ExecUngated
             | Self::FoldResumeReadmits
             | Self::ResumeEstimatesContext
@@ -135,6 +142,7 @@ impl Mutation {
             | Self::ExecUngated
             | Self::CompactionIgnored
             | Self::CompactionFlushed
+            | Self::SeenUnaged
             | Self::JournalOnStore => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -149,6 +157,7 @@ impl Mutation {
             | Self::FoldResumeReadmits
             | Self::CompactionIgnored
             | Self::CompactionFlushed
+            | Self::SeenUnaged
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage => nanocode_durability::sim::Mutation::None,
         }
@@ -166,6 +175,10 @@ const LEANS: u64 = 4;
 const WINDOW: u64 = 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
+const SEEN_WINDOW: (u64, u64) = (2, 6);
+const SEEN_WINDOWS: u64 = 3;
+const SEEN_FILLER: u64 = 40 * 1024;
+const SEEN_SMALL: u64 = 3;
 
 type Bodies = Vec<(u64, u64, String)>;
 
@@ -1045,6 +1058,152 @@ fn stale_fenced(gates: &MemoryGates) -> Result<(), String> {
     Ok(())
 }
 
+fn client_id(turn: u64) -> nanocode_gatelog::ClientId {
+    let mut id = [u8::MAX; nanocode_gatelog::ID_BYTES];
+    id[..size_of::<u64>()].copy_from_slice(&turn.to_le_bytes());
+    id
+}
+
+#[derive(Default)]
+struct Plain {
+    rows: Vec<(ChunkKey, Vec<u8>)>,
+}
+
+impl ChunkSink for Plain {
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.rows.push((key, body.to_vec()));
+        Ok(())
+    }
+}
+
+fn stored_bytes(
+    gates: &MemoryGates,
+    live: &nanocode_gatelog::LiveContext,
+    content: &nanocode_gatelog::Content,
+) -> Result<Vec<u8>, String> {
+    match live.resolve(content) {
+        nanocode_gatelog::Content::Inline(bytes) => Ok(bytes.clone()),
+        nanocode_gatelog::Content::Chunks { chunks, .. } => {
+            let keys = chunks
+                .iter()
+                .map(|chunk| live.chunk(&chunk.hash).ok_or("a chunk is outside the live context"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut plain = Plain::default();
+            nanocode_sync::block_on(gates.chunks(&Session::new(SESSION), &keys, &mut plain))
+                .map_err(|error| format!("read chunks: {error}"))?;
+            let mut bytes = Vec::new();
+            for chunk in chunks {
+                let (key, body) = plain
+                    .rows
+                    .iter()
+                    .find(|(key, _)| key.hash == chunk.hash)
+                    .ok_or("a chunk row is missing")?;
+                let row = nanocode_gatelog::ChunkRow {
+                    hash: key.hash,
+                    body: body.clone(),
+                };
+                bytes.extend(
+                    nanocode_gatelog::chunk_body(&row, live.compressed(key.seq))
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            Ok(bytes)
+        }
+        other => Err(format!("a carried input is held as {other:?}")),
+    }
+}
+
+fn aged(run: &mut Run) -> Result<(), String> {
+    let window = run.rng.range(SEEN_WINDOW.0, SEEN_WINDOW.1);
+    let every = 1 + run.rng.below(window - 1);
+    let turns = window * SEEN_WINDOWS + every;
+    let filler: Vec<u8> = (0..SEEN_FILLER)
+        .map(|_| b'a' + u8::try_from(run.rng.below(26)).expect("a letter"))
+        .collect();
+    let gates = Arc::new(MemoryGates::new());
+    let mut session = nanocode_sync::block_on(nanocode_gates::GateSession::open(
+        Arc::clone(&gates) as Arc<dyn GateStore>,
+        Session::new(SESSION),
+        Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(window),
+            thinking: ThinkingRetention::Session,
+        },
+    ))
+    .map_err(|error| format!("open: {error}"))?;
+    let template = [0; nanocode_gatelog::HASH_BYTES];
+    for turn in 0..turns {
+        let mut bytes = prompt(turn).into_bytes();
+        if turn % SEEN_SMALL != SEEN_SMALL - 1 {
+            bytes.extend_from_slice(&filler);
+        }
+        session
+            .input(nanocode_gatelog::InputClass::Prompt, client_id(turn), &bytes)
+            .map_err(|error| format!("input {turn}: {error}"))?;
+        if (turn + 1) % every == 0 {
+            let carried = session
+                .writer()
+                .map_err(|error| error.to_string())?
+                .carried_chunks();
+            if !carried.is_empty() {
+                run.cover("runtime_carried_chunks");
+            }
+            nanocode_sync::block_on(session.compact(template, summary(turn).as_bytes(), Vec::new()))
+                .map_err(|error| format!("compact at turn {turn}: {error}"))?;
+            let live = session.live().map_err(|error| error.to_string())?;
+            let seen: Vec<(u64, nanocode_gatelog::ClientId)> = live
+                .entries()
+                .iter()
+                .find_map(|live| match &live.entry {
+                    Entry::Seen(ids) => Some(ids.clone()),
+                    _ => None,
+                })
+                .ok_or("a compaction gate holds no Seen entry")?;
+            let expected: BTreeSet<(u64, nanocode_gatelog::ClientId)> = (turn
+                .saturating_sub(window - 1)..turn)
+                .map(|known| (known, client_id(known)))
+                .collect();
+            let held: BTreeSet<_> = seen.iter().copied().collect();
+            if turn >= window {
+                run.cover("runtime_seen_aged");
+            }
+            run.checked(Invariant::D8);
+            if held != expected || held.len() != seen.len() {
+                run.fail(
+                    Invariant::D8,
+                    format!(
+                        "runtime: the compaction at turn {turn} with a {window}-turn resend window holds Seen {:?}, not turns {:?}",
+                        seen.iter().map(|(at, id)| (*at, id[0])).collect::<Vec<_>>(),
+                        expected.iter().map(|(at, _)| *at).collect::<Vec<_>>()
+                    ),
+                );
+            }
+            let kept = live
+                .entries()
+                .iter()
+                .find_map(|live| match &live.entry {
+                    Entry::Input { id, content, .. } if *id == client_id(turn) => {
+                        Some(content.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or("the compaction dropped the pending client input")?;
+            run.checked(Invariant::D1);
+            if stored_bytes(&gates, live, &kept)? != bytes {
+                run.fail(
+                    Invariant::D1,
+                    format!("runtime: the compaction at turn {turn} carried other bytes for the pending input"),
+                );
+            }
+        }
+        nanocode_sync::block_on(session.reply(nanocode_gatelog::Outcome::Completed))
+            .map_err(|error| format!("reply {turn}: {error}"))?;
+        session.published().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
@@ -1083,7 +1242,7 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    aged(run)
 }
 
 fn trial(
