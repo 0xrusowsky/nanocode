@@ -5,6 +5,8 @@ use std::fmt;
 #[serde(default, deny_unknown_fields)]
 pub struct SpawnPolicy {
     pub models: Option<Vec<ModelSelection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelSelection>,
     pub min_thinking: Option<Thinking>,
     pub max_thinking: Option<Thinking>,
     pub bounded_by_parent_thinking: bool,
@@ -27,6 +29,7 @@ impl Default for SpawnPolicy {
     fn default() -> Self {
         Self {
             models: None,
+            default_model: None,
             min_thinking: Some(Thinking::Low),
             max_thinking: None,
             bounded_by_parent_thinking: false,
@@ -139,6 +142,7 @@ pub(crate) struct SpawnParent {
 impl SpawnPolicy {
     pub const fn is_unrestricted(&self) -> bool {
         self.models.is_none()
+            && self.default_model.is_none()
             && self.min_thinking.is_none()
             && self.max_thinking.is_none()
             && !self.bounded_by_parent_thinking

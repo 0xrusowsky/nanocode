@@ -891,6 +891,7 @@ pub struct ClaudeBuilder {
     thinking_mode: ThinkingMode,
     automatic_cache: bool,
     cache_one_hour: bool,
+    cache_one_hour_explicit: bool,
     keep_thinking: bool,
     thinking_retention: ThinkingRetention,
     fast_mode: bool,
@@ -1004,6 +1005,7 @@ impl ClaudeBuilder {
             thinking_mode: ThinkingMode::Automatic,
             automatic_cache: true,
             cache_one_hour: false,
+            cache_one_hour_explicit: false,
             keep_thinking: true,
             thinking_retention: ThinkingRetention::Session,
             fast_mode: false,
@@ -1280,7 +1282,9 @@ impl ClaudeBuilder {
         self.effort = stored.effort;
         self.thinking_mode = ThinkingMode::of(stored.adaptive_thinking, stored.thinking_disabled);
         self.automatic_cache |= stored.automatic_cache;
-        self.cache_one_hour |= stored.cache_one_hour;
+        if !self.cache_one_hour_explicit {
+            self.cache_one_hour |= stored.cache_one_hour;
+        }
         self.keep_thinking |= stored.keep_thinking;
         self.fast_mode = stored.fast_mode;
         self.message_diagnostics = stored.message_diagnostics;
@@ -1341,6 +1345,14 @@ impl ClaudeBuilder {
     pub const fn cache_one_hour(mut self) -> Self {
         self.automatic_cache = true;
         self.cache_one_hour = true;
+        self.cache_one_hour_explicit = true;
+        self
+    }
+
+    pub const fn cache_five_minutes(mut self) -> Self {
+        self.automatic_cache = true;
+        self.cache_one_hour = false;
+        self.cache_one_hour_explicit = true;
         self
     }
 

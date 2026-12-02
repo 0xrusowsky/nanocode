@@ -10,7 +10,7 @@ use nanocode_agent_core::{
 #[cfg(target_family = "wasm")]
 use std::path::PathBuf;
 use std::sync::Arc;
-type Hook = Arc<dyn Fn(ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync>;
+type Hook = Arc<dyn Fn(&HarnessRequest, ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync>;
 type Route = Arc<dyn Fn(&HarnessRequest) -> Option<ClaudeClient> + Send + Sync>;
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
 #[derive(Clone)]
@@ -89,9 +89,17 @@ impl ClaudeHarness {
     }
 
     #[must_use]
-    pub fn configure<F>(mut self, configure: F) -> Self
+    pub fn configure<F>(self, configure: F) -> Self
     where
         F: Fn(ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync + 'static,
+    {
+        self.configure_for(move |_, builder| configure(builder))
+    }
+
+    #[must_use]
+    pub fn configure_for<F>(mut self, configure: F) -> Self
+    where
+        F: Fn(&HarnessRequest, ClaudeBuilder) -> Result<ClaudeBuilder> + Send + Sync + 'static,
     {
         self.configure = Some(Arc::new(configure));
         self
@@ -210,8 +218,8 @@ impl RuntimeBackend for ClaudeHarness {
                 spec.model.as_str(),
             ))
             .thinking(spec.thinking)?
-            .spawn_factory(spec.spawn_factory)
-            .host_context(spec.host_context)
+            .spawn_factory(Arc::clone(&spec.spawn_factory))
+            .host_context(spec.host_context.clone())
             .workspace(workspace.to_string_lossy().into_owned());
             if let Some(instructions) = settings.instructions {
                 builder = builder.system(instructions.to_string());
@@ -225,7 +233,8 @@ impl RuntimeBackend for ClaudeHarness {
                 builder = builder.images(images);
             }
             if let Some(configure) = configure {
-                builder = configure(builder)?.workspace(workspace.to_string_lossy().into_owned());
+                builder =
+                    configure(&spec, builder)?.workspace(workspace.to_string_lossy().into_owned());
             }
             if let Some(deadline) = deadline {
                 builder = builder.deadline(deadline);

@@ -310,6 +310,17 @@ fn admit_options(
     let thinking = parent
         .thinking
         .ok_or(SpawnPolicyError::ParentThinkingUnknown)?;
+    let options = match &policy.default_model {
+        Some(default_model)
+            if options.selected_harness().is_none()
+                && options.selected_harness_model().is_none() =>
+        {
+            options
+                .harness(default_model.family())
+                .harness_model(default_model.clone())
+        }
+        _ => options,
+    };
     let options = options.resolve(parent.model.clone(), thinking)?;
     policy.admit(
         parent,
@@ -530,18 +541,37 @@ pub async fn start_agents_observed(
         }
         children
     } else {
-        admit_options(
-            &registry.spawn_policy(),
-            &policy_parent,
-            SpawnOptions::new(),
-        )?;
-        parent
-            .spawn_many_observed_with_host_context(
-                prepared.len(),
-                observe_session,
-                host_context.as_ref().map(Arc::clone),
-            )
-            .await?
+        let policy = registry.spawn_policy();
+        let options = admit_options(&policy, &policy_parent, SpawnOptions::new())?;
+        if policy.default_model.is_some() {
+            let mut children: Vec<(nanocode_agent_core::Agent, nanocode_agent_core::AgentEvents)> =
+                Vec::with_capacity(prepared.len());
+            for _ in 0..prepared.len() {
+                let outcome = parent
+                    .spawn_with_host_context(options.clone(), host_context.as_ref().map(Arc::clone))
+                    .await;
+                let child = match outcome {
+                    Ok(child) => child,
+                    Err(error) => {
+                        for (child, _) in &children {
+                            child.abandon_created().await;
+                        }
+                        return Err(error.into());
+                    }
+                };
+                observe_session(child.0.session_id());
+                children.push(child);
+            }
+            children
+        } else {
+            parent
+                .spawn_many_observed_with_host_context(
+                    prepared.len(),
+                    observe_session,
+                    host_context.as_ref().map(Arc::clone),
+                )
+                .await?
+        }
     };
 
     let mut settings = Vec::with_capacity(children.len());
@@ -1518,6 +1548,18 @@ fn spawn_agent_parameters_for(policy: &SpawnPolicy) -> Value {
                 .unwrap_or_default()
         );
         properties["thinking"]["description"] = json!(description);
+    }
+    if let Some(default_model) = &policy.default_model {
+        properties["harness"]["description"] = json!(format!(
+            "Native agent-loop family; null defaults to {} ({}) when model is also null. A family switch selects that family's defaults.",
+            default_model.as_str(),
+            default_model.family()
+        ));
+        properties["model"]["description"] = json!(format!(
+            "Model must belong to the selected harness. Null defaults to {} ({}) when harness is also null; a family switch uses its default model.",
+            default_model.as_str(),
+            default_model.family()
+        ));
     }
     if let Some(providers) = &policy.providers {
         let offered = providers
