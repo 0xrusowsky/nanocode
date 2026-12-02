@@ -304,6 +304,22 @@ impl ManagedSessionState {
         self.previous_response_id = (!response_id.is_empty()).then_some(response_id);
     }
 
+    pub fn resume_continuation(
+        &mut self,
+        previous_response_id: &str,
+        delta_start: usize,
+    ) -> Result<(), ManagedSessionStateError> {
+        if previous_response_id.is_empty() {
+            return Err(ManagedSessionStateError::MissingResponseId);
+        }
+        if delta_start > self.context.len() {
+            return Err(ManagedSessionStateError::ContinuationOutsideHistory);
+        }
+        self.previous_response_id = Some(previous_response_id.to_owned());
+        self.delta_start = delta_start;
+        Ok(())
+    }
+
     pub fn clear_delta(&mut self) {
         self.delta_start = self.context.len();
     }
@@ -528,6 +544,8 @@ pub enum ManagedSessionStateError {
     MalformedToolCalls,
 
     MissingResponseId,
+
+    ContinuationOutsideHistory,
 }
 
 impl std::fmt::Display for ManagedSessionStateError {
@@ -539,6 +557,9 @@ impl std::fmt::Display for ManagedSessionStateError {
             }
             Self::MalformedToolCalls => formatter
                 .write_str("conversation history contains an unmatched or misordered tool call"),
+            Self::ContinuationOutsideHistory => {
+                formatter.write_str("a continuation starts past the end of the history")
+            }
             Self::MissingResponseId => {
                 formatter.write_str("completed response did not have a response ID")
             }

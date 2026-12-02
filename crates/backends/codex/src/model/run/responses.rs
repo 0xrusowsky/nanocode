@@ -172,6 +172,14 @@ impl ModelRun {
                         )
                     }),
                     settings: self.defaults.filter(|_| facts.keeps_only_facts()),
+                    continued: (facts.keeps_only_facts() && self.config.store_responses).then(|| {
+                        sent.previous_response_id().map(|id| {
+                            (
+                                id.to_owned(),
+                                sent.incremental_start() + factory.profile().shared_prefix().len(),
+                            )
+                        })
+                    }),
                     reasoning: facts
                         .keeps_only_facts()
                         .then(|| conversation.reasoning.clone()),

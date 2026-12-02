@@ -223,6 +223,17 @@ impl ModelCheckpoint {
         self.conversation.reasoning = reasoning;
     }
 
+    pub(crate) fn restore_continuation(
+        &mut self,
+        previous_response_id: &str,
+        delta_start: usize,
+    ) -> Result<()> {
+        self.conversation
+            .managed
+            .resume_continuation(previous_response_id, delta_start)
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
+    }
+
     pub(crate) fn context_usage(&self) -> crate::session::ContextUsage {
         let (usage, server_reasoning_included) = self.conversation.managed.context_usage();
         crate::session::ContextUsage {

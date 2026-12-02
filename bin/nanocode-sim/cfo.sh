@@ -290,6 +290,7 @@ default_table='
 1 canary_codex_compaction_unclassified canary:16 --scenario steer_carry --mutation codex_compaction_unclassified
 1 canary_codex_compaction_turn_uncounted canary:16 --scenario steer_carry --mutation codex_compaction_turn_uncounted
 1 canary_codex_settings_unrestored canary:16 --scenario steer_carry --mutation codex_settings_unrestored
+1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held

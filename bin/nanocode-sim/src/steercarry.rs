@@ -34,6 +34,9 @@ pub(crate) const TOOL: &str = "hold";
 const COMPACTION_TRIGGER: &str = "\"type\":\"compaction_trigger\"";
 const SET_THINKING: Thinking = Thinking::High;
 const SET_EFFORT: &str = "\"effort\":\"high\"";
+const SIDE_QUESTION: &str = "SIDEQUESTION which ledger";
+const CUSTOM_MODEL: &str = "sim-custom";
+const CONTINUED: &str = "\"previous_response_id\"";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const STEER_ID: &str = "steer-carried";
@@ -68,10 +71,11 @@ pub enum CarryMutation {
     CodexCompactionUnclassified,
     CodexCompactionTurnUncounted,
     CodexSettingsUnrestored,
+    CodexContinuationUnrestored,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -89,6 +93,7 @@ impl CarryMutation {
         Self::CodexCompactionUnclassified,
         Self::CodexCompactionTurnUncounted,
         Self::CodexSettingsUnrestored,
+        Self::CodexContinuationUnrestored,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -116,6 +121,7 @@ impl CarryMutation {
             Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
             Self::CodexCompactionTurnUncounted => "codex_compaction_turn_uncounted",
             Self::CodexSettingsUnrestored => "codex_settings_unrestored",
+            Self::CodexContinuationUnrestored => "codex_continuation_unrestored",
         }
     }
 
@@ -139,7 +145,8 @@ impl CarryMutation {
             | Self::CodexFactsTurnUnseeded
             | Self::CodexCompactionUnclassified
             | Self::CodexCompactionTurnUncounted
-            | Self::CodexSettingsUnrestored => nanocode_durability::sim::Mutation::None,
+            | Self::CodexSettingsUnrestored
+            | Self::CodexContinuationUnrestored => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -171,6 +178,9 @@ impl CarryMutation {
             }
             Self::CodexSettingsUnrestored => {
                 nanocode_backend_codex::sim::Mutation::SettingsUnrestored
+            }
+            Self::CodexContinuationUnrestored => {
+                nanocode_backend_codex::sim::Mutation::ContinuationUnrestored
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -463,6 +473,7 @@ fn runtime(
     store: SessionStore,
     gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>,
     explicit: bool,
+    stored: bool,
 ) -> Result<Nanocode, String> {
     let builder = Nanocode::builder()
         .tools(tools(wire, gate))
@@ -491,7 +502,8 @@ fn runtime(
                 .api_base_url(BASE_URL)
                 .transport(nanocode::codex::transport::ResponsesTransport::Https)
                 .http_layer(CodexWire(Arc::clone(wire)))
-                .model(nanocode::codex::Model::Luna)
+                .model(codex_model(stored))
+                .store(stored)
                 .build()
                 .map_err(|error| format!("openai client: {error}"))?;
             builder.openai(nanocode::CodexHarness::new(openai).direct_tools_for(|_| true))
@@ -501,10 +513,19 @@ fn runtime(
     .map_err(|error| format!("runtime build: {error}"))
 }
 
+fn codex_model(stored: bool) -> nanocode::codex::Model {
+    if stored {
+        nanocode::codex::Model::Custom(nanocode::CustomModel::new(CUSTOM_MODEL))
+    } else {
+        nanocode::codex::Model::Luna
+    }
+}
+
 async fn open(
     runtime: &Nanocode,
     backend: Backend,
     fresh: bool,
+    stored: bool,
 ) -> Result<nanocode::Agent, String> {
     let opened = if fresh {
         let spawn = runtime.spawn().session_id(SESSION);
@@ -519,7 +540,7 @@ async fn open(
             Backend::Codex => {
                 spawn
                     .backend::<nanocode::Codex>()
-                    .model(nanocode::codex::Model::Luna)
+                    .model(codex_model(stored))
                     .build()
                     .await
             }
@@ -604,7 +625,8 @@ async fn carry_turn(
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
         | CarryMutation::CodexCompactionTurnUncounted
-        | CarryMutation::CodexSettingsUnrestored => {
+        | CarryMutation::CodexSettingsUnrestored
+        | CarryMutation::CodexContinuationUnrestored => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -660,6 +682,13 @@ enum Store {
     Log,
     PrunedKv,
     FactsLog,
+    FactsStored,
+}
+
+impl Store {
+    const fn facts_only(self) -> bool {
+        matches!(self, Self::FactsLog | Self::FactsStored)
+    }
 }
 
 struct FactsOnly<S>(S);
@@ -837,7 +866,7 @@ impl Media {
                     None,
                 ))
             }
-            Store::Log | Store::FactsLog => {
+            Store::Log | Store::FactsLog | Store::FactsStored => {
                 let host: Arc<dyn nanocode::turnlog::LogHost> =
                     Arc::new(SimHost::new(Arc::clone(&self.disk)));
                 let policy = nanocode::turnlog::Policy {
@@ -855,7 +884,7 @@ impl Media {
                     snapshot_rows: None,
                     wakes_max: None,
                 };
-                let parts = if store == Store::FactsLog {
+                let parts = if store.facts_only() {
                     facts_only_parts(host, policy).await
                 } else {
                     crate::onelog::parts(host, "sim", policy).await
@@ -902,11 +931,18 @@ async fn epoch_work(
         wire,
         store.clone(),
         gate,
-        case.store != Store::FactsLog,
+        !case.store.facts_only(),
+        case.store == Store::FactsStored,
     )?;
     let at = *seen.stage.get();
-    let receipts = case.store != Store::FactsLog;
-    let agent = open(&runtime, case.backend, at == Stage::Fresh || !receipts).await?;
+    let receipts = !case.store.facts_only();
+    let agent = open(
+        &runtime,
+        case.backend,
+        at == Stage::Fresh || !receipts,
+        case.store == Store::FactsStored,
+    )
+    .await?;
     if at == Stage::Fresh {
         first_turn(&agent, wire, case.first).await?;
         if let Some(parts) = &parts {
@@ -917,6 +953,13 @@ async fn epoch_work(
         if case.crash == Crash::BetweenTurns && case.store != Store::FactsLog {
             return Ok(());
         }
+    }
+    if case.store == Store::FactsStored && *seen.stage.get() == Stage::BetweenTurns {
+        wire.plan(&[false]);
+        agent
+            .side_question(SIDE_QUESTION)
+            .await
+            .map_err(|error| format!("side question: {error}"))?;
     }
     if case.store == Store::FactsLog && *seen.stage.get() == Stage::BetweenTurns {
         wire.plan(&[]);
@@ -1035,7 +1078,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
     if !run.wrong.is_empty() {
         return (run, calls);
     }
-    if matches!(case.store, Store::Log | Store::FactsLog) && case.backend == Backend::Codex {
+    if (case.store == Store::Log || case.store.facts_only()) && case.backend == Backend::Codex {
         let bodies = wire.bodies.get();
         let checked = epoch(seed, &clock, &format!("{label} facts"), async {
             let (_, parts) = media.open(case.store).await?;
@@ -1049,7 +1092,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                     CarryMutation::CodexRenderTurnDropped => Some(&crate::codexfacts::RENDERED[..]),
                     _ => None,
                 },
-                case.store == Store::FactsLog,
+                case.store.facts_only(),
             )
             .await
         });
@@ -1080,7 +1123,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         ));
         return (run, calls);
     }
-    if case.store == Store::FactsLog {
+    if case.store.facts_only() {
         let marks = [
             STEER_MARK.to_owned(),
             "FIRSTTURN".to_owned(),
@@ -1104,6 +1147,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         let turns = wire.bodies.read(|bodies| {
             bodies
                 .iter()
+                .filter(|(body, _)| !body.contains(SIDE_QUESTION))
                 .filter_map(|(body, _)| {
                     logical_turn(body).map(|turn| (turn, body.contains(COMPACTION_TRIGGER)))
                 })
@@ -1113,6 +1157,30 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             run.wrong.push(format!(
                 "a facts-only session sent logical turn {} after turn {}",
                 pair[1].0, pair[0].0
+            ));
+        }
+        let side = wire.bodies.read(|bodies| {
+            bodies
+                .iter()
+                .filter(|(body, _)| body.contains(SIDE_QUESTION) && body.contains(CONTINUED))
+                .count()
+        });
+        if side > 0 {
+            run.wrong.push(format!(
+                "{side} side questions of a stored facts-only session continued its main response"
+            ));
+        }
+        let restarted = wire.bodies.read(|bodies| {
+            bodies
+                .iter()
+                .filter(|(body, _)| !body.contains(SIDE_QUESTION))
+                .skip(1)
+                .filter(|(body, _)| !body.contains(CONTINUED))
+                .count()
+        });
+        if case.store == Store::FactsStored && case.first == First::Read && restarted > 0 {
+            run.wrong.push(format!(
+                "{restarted} requests of a stored facts-only session sent its whole history instead of continuing"
             ));
         }
         let unset = wire.bodies.read(|bodies| {
@@ -1265,14 +1333,16 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
             store: Store::PrunedKv,
         });
     }
-    for first in FIRSTS {
-        for crash in CRASHES {
-            cases.push(Case {
-                backend: Backend::Codex,
-                first,
-                crash,
-                store: Store::FactsLog,
-            });
+    for store in [Store::FactsLog, Store::FactsStored] {
+        for first in FIRSTS {
+            for crash in CRASHES {
+                cases.push(Case {
+                    backend: Backend::Codex,
+                    first,
+                    crash,
+                    store,
+                });
+            }
         }
     }
     for case in &cases {

@@ -64,6 +64,7 @@ struct Synced {
     context: bool,
     settings: bool,
     reasoning: bool,
+    continued: bool,
 }
 
 pub(super) struct FactRequest {
@@ -75,6 +76,7 @@ pub(super) struct FactRequest {
     pub(super) context: Option<(String, ResponseItem)>,
     pub(super) settings: Option<Settings>,
     pub(super) reasoning: Option<crate::reasoning::ReasoningState>,
+    pub(super) continued: Option<Option<(String, usize)>>,
     pub(super) turn: String,
 }
 
@@ -88,12 +90,13 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         context,
         settings,
         reasoning,
+        continued,
         turn,
     } = request;
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
-    let (synced, template, prefix, sent, render, context, reasoning) = facts
+    let (synced, template, prefix, sent, render, context, reasoning, continued) = facts
         .read(move |fold| {
             let items = sent.iter().collect::<Vec<_>>();
             let history = fold.history();
@@ -132,9 +135,13 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 }),
                 settings: settings.is_some() && fold.settings() != settings,
                 reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
+                continued: continued.as_ref().is_some_and(|continued| {
+                    fold.continued()
+                        != continued.as_ref().map(|(id, sent)| (id.as_str(), *sent))
+                }),
             };
             drop(items);
-            (synced, template, prefix, sent, render, context, reasoning)
+            (synced, template, prefix, sent, render, context, reasoning, continued)
         })
         .await?;
     let sent = sent.iter().collect::<Vec<_>>();
@@ -199,6 +206,13 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 )?)
                 .await?;
         }
+    }
+    if synced.continued
+        && let Some(continued) = continued
+    {
+        facts
+            .commit(decided(facts, &turn, CodexDecision::Continued(continued))?)
+            .await?;
     }
     if synced.from == synced.to && synced.ready {
         if sent.len() > synced.from {

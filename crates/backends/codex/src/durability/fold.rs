@@ -47,6 +47,7 @@ pub enum CodexDecision {
     Compacting(Box<Compacting>),
     Settings(Settings),
     Reasoning(crate::reasoning::ReasoningState),
+    Continued(Option<(String, usize)>),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -693,6 +694,14 @@ impl CodexFold {
                 self.settings = Some(*settings);
                 Ok(())
             }
+            CodexDecision::Continued(continued) => {
+                let rendered = self.render.as_mut().ok_or_else(|| {
+                    rejected(seq, "a Codex continuation arrived before its render template")
+                })?;
+                rendered.sent = continued.as_ref().map(|(_, sent)| *sent);
+                self.previous_response_id = continued.as_ref().map(|(id, _)| id.clone());
+                Ok(())
+            }
             CodexDecision::Reasoning(reasoning) => {
                 self.reasoning = Some(reasoning.clone());
                 Ok(())
@@ -716,6 +725,18 @@ impl CodexFold {
             && self.prefix.is_empty()
             && self.open.is_none()
             && matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn continued(&self) -> Option<(&str, usize)> {
+        self.previous_response_id
+            .as_deref()
+            .zip(self.render.as_ref().and_then(|rendered| rendered.sent))
+    }
+
+    pub(crate) fn continuation(&self) -> Option<(String, usize)> {
+        let rendered = self.render.as_ref().filter(|rendered| rendered.template.stores())?;
+        let sent = rendered.sent?.checked_sub(self.prefix.len())?;
+        Some((self.previous_response_id.clone()?, sent))
     }
 
     pub(crate) const fn settings(&self) -> Option<Settings> {
