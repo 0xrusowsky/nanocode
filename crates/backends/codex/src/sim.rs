@@ -21,7 +21,9 @@ pub enum Mutation {
     FactsRoundUnreplayed,
     FoldedSettingsOverride,
     FactsSteerReceiptsUnsupported,
-    FactsReopenedSteersKnown,
+    FactsSteerUnwritten,
+    FactsSteerFoldIgnored,
+    FactsPlacedSteerCarried,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

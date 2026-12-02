@@ -132,6 +132,10 @@ pub struct ClaudeFold {
     rapid: u8,
     #[serde(default, skip_serializing_if = "is_zero")]
     rounds: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unplaced: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -139,6 +143,11 @@ struct Answered {
     at: usize,
     tools: bool,
     tokens: u64,
+}
+
+pub(crate) enum SteerReceipt<'a> {
+    Placed(&'a str),
+    Unplaced(&'a str),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -185,6 +194,8 @@ pub(crate) struct Restored {
 struct Queued {
     turn: String,
     message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -276,6 +287,17 @@ struct Undecided<'a> {
 struct IndexedRequest<'a> {
     request: &'a MessagesRequest,
     messages: &'a [Kept],
+}
+
+fn within(queued: &Message, message: &Message) -> Option<std::ops::Range<usize>> {
+    if queued.role != message.role || queued.output_config != message.output_config {
+        return None;
+    }
+    let width = queued.content.len();
+    let spare = message.content.len().checked_sub(width)?;
+    (0..=spare)
+        .map(|at| at..at + width)
+        .find(|within| message.content[within.clone()] == queued.content[..])
 }
 
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
@@ -653,18 +675,42 @@ impl ClaudeFold {
     }
 
     pub(crate) fn admits(&self, message: &Message) -> Option<(usize, std::ops::Range<usize>)> {
-        self.inputs.iter().enumerate().find_map(|(input, queued)| {
-            let queued = &queued.message;
-            if queued.role != message.role || queued.output_config != message.output_config {
-                return None;
-            }
-            let width = queued.content.len();
-            let spare = message.content.len().checked_sub(width)?;
-            (0..=spare)
-                .map(|at| at..at + width)
-                .find(|within| message.content[within.clone()] == queued.content[..])
-                .map(|within| (input, within))
-        })
+        self.inputs
+            .iter()
+            .enumerate()
+            .find_map(|(input, queued)| within(&queued.message, message).map(|within| (input, within)))
+    }
+
+    pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
+        if let Some(input) = self.steers.get(message_id) {
+            return Some(SteerReceipt::Placed(input));
+        }
+        self.unplaced
+            .get(message_id)
+            .map(|input| SteerReceipt::Unplaced(input))
+    }
+
+    fn placed(&mut self, queued: &Queued) {
+        if let Some(id) = &queued.steer
+            && let Some(input) = self.unplaced.remove(id)
+        {
+            self.steers.insert(id.clone(), input);
+        }
+    }
+
+    fn place(&mut self, messages: &[Message]) {
+        let (placed, kept) = std::mem::take(&mut self.inputs)
+            .into_iter()
+            .partition::<VecDeque<Queued>, _>(|queued| {
+                queued.steer.is_some()
+                    && messages
+                        .iter()
+                        .any(|message| within(&queued.message, message).is_some())
+            });
+        self.inputs = kept;
+        for queued in &placed {
+            self.placed(queued);
+        }
     }
 
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall<'_>> {
@@ -763,12 +809,26 @@ impl ClaudeFold {
             }
             return self.backend(seq, &decision);
         }
+        let steer = match &input.kind {
+            InputKind::Steer {
+                message_id: Some(message_id),
+            } => {
+                if self.steers.contains_key(message_id) || self.unplaced.contains_key(message_id) {
+                    return Ok(());
+                }
+                self.unplaced
+                    .insert(message_id.clone(), input.value.get().to_owned());
+                Some(message_id.clone())
+            }
+            _ => None,
+        };
         let prompt: Prompt = decode(seq, "prompt", input.value)?;
         let messages =
             crate::prompt::messages(&prompt).map_err(|error| rejected(seq, error.to_string()))?;
         let queued = messages.into_iter().map(|message| Queued {
             turn: input.turn.clone(),
             message,
+            steer: steer.clone(),
         });
         if !matches!(input.kind, InputKind::Edit { .. }) {
             self.inputs.extend(queued);
@@ -1182,6 +1242,7 @@ impl ClaudeFold {
                 Ok(())
             }
             (ClaudeDecision::Splice { from, to, messages }, _) => {
+                self.place(messages);
                 self.splice(seq, *from, *to, messages)
             }
             (
@@ -1210,6 +1271,7 @@ impl ClaudeFold {
                     .inputs
                     .remove(input)
                     .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?;
+                self.placed(&queued);
                 let message = self.kept(queued.message);
                 self.messages.push(message);
                 Ok(())
@@ -1223,11 +1285,12 @@ impl ClaudeFold {
                 Phase::Ready,
             ) => {
                 let input = usize::try_from(*input).expect("u32 fits usize");
-                let mut queued = self
+                let queued = self
                     .inputs
                     .remove(input)
-                    .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?
-                    .message;
+                    .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?;
+                self.placed(&queued);
+                let mut queued = queued.message;
                 queued.content.splice(0..0, before.iter().cloned());
                 queued.content.extend(after.iter().cloned());
                 let message = self.kept(queued);

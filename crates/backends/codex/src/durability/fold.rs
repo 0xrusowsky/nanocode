@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nanocode_durability_core::{
     Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
@@ -115,6 +115,21 @@ pub struct CodexFold {
     settings: Option<Settings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<crate::reasoning::ReasoningState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unplaced: BTreeMap<String, Unplaced>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Unplaced {
+    input: String,
+    text: Vec<String>,
+}
+
+pub(crate) enum SteerReceipt<'a> {
+    Placed(&'a str),
+    Unplaced(&'a str),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -357,6 +372,49 @@ impl CodexFold {
         &self.client_authored
     }
 
+    pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
+        if let Some(input) = self.steers.get(message_id) {
+            return Some(SteerReceipt::Placed(input));
+        }
+        self.unplaced
+            .get(message_id)
+            .map(|unplaced| SteerReceipt::Unplaced(&unplaced.input))
+    }
+
+    fn place(&mut self, items: &[ResponseItem]) {
+        if self.unplaced.is_empty() {
+            return;
+        }
+        let messages: Vec<Vec<&str>> = items
+            .iter()
+            .filter_map(|item| match item {
+                ResponseItem::Message {
+                    role: crate::client::MessageRole::User,
+                    content,
+                    ..
+                } => Some(content_text(content)),
+                _ => None,
+            })
+            .collect();
+        let placed: Vec<String> = self
+            .unplaced
+            .iter()
+            .filter(|(_, unplaced)| {
+                messages.iter().any(|text| {
+                    text.iter()
+                        .copied()
+                        .eq(unplaced.text.iter().map(String::as_str))
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in placed {
+            if let Some(unplaced) = self.unplaced.remove(&id) {
+                self.steers.insert(id, unplaced.input);
+            }
+        }
+    }
+
     pub(crate) fn open_turn(&self) -> Option<&str> {
         self.open
             .as_deref()
@@ -510,6 +568,22 @@ impl CodexFold {
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
+        if let InputKind::Steer {
+            message_id: Some(message_id),
+        } = &input.kind
+        {
+            let prompt: Prompt = decode(seq, "steer", input.value)?;
+            if !self.steers.contains_key(message_id) {
+                self.unplaced.insert(
+                    message_id.clone(),
+                    Unplaced {
+                        input: input.value.get().to_owned(),
+                        text: instruction_text(&prompt.instruction),
+                    },
+                );
+            }
+            return Ok(());
+        }
         if matches!(input.kind, InputKind::Prompt) {
             self.prompted = true;
         }
@@ -733,6 +807,7 @@ impl CodexFold {
                 Ok(())
             }
             CodexDecision::Items(items) => {
+                self.place(items);
                 self.record(items.iter().cloned(), &format!("{seq}"));
                 Ok(())
             }
@@ -743,7 +818,10 @@ impl CodexFold {
                 item,
                 initial_context,
             } => self.compacted(seq, item, initial_context),
-            CodexDecision::Splice { from, to, items } => self.splice(seq, *from, *to, items),
+            CodexDecision::Splice { from, to, items } => {
+                self.place(items);
+                self.splice(seq, *from, *to, items)
+            }
             CodexDecision::Prefix(items) => {
                 self.prefix.clone_from(items);
                 self.discontinue();
@@ -1026,6 +1104,29 @@ fn call(block: usize, item: &ResponseItem) -> Option<Call> {
         items: None,
         success: false,
     })
+}
+
+fn instruction_text(instruction: &PromptInput) -> Vec<String> {
+    match instruction {
+        PromptInput::Text(text) => vec![text.as_str().to_owned()],
+        PromptInput::Content(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                UserInput::Text { text } => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+fn content_text(content: &[ContentItem]) -> Vec<&str> {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ContentItem::InputText { text } => Some(&**text),
+            _ => None,
+        })
+        .collect()
 }
 
 fn text_content(instruction: &PromptInput) -> Option<Vec<ContentItem>> {

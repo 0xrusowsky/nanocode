@@ -49,6 +49,10 @@ pub enum Mutation {
     SettledRoundUnreplayed,
     TokensAnchorUnrestored,
     ResumeForgetsUsage,
+    FactsSteerUnwritten,
+    FactsSteerFoldIgnored,
+    FactsPlacedSteerCarried,
+    FactsSteersUnconsumed,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

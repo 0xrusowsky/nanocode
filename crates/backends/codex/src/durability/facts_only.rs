@@ -23,7 +23,7 @@ use crate::{
 use super::{
     CodexFacts, CodexFold, DurableExecution,
     fold::{OpenRound, RoundStep},
-    raw,
+    raw, steers,
 };
 
 struct Resumed {
@@ -147,7 +147,6 @@ pub(super) async fn keep_only_facts<F>(
             move |fold| resumed(fold, &state_id)
         })
         .await??;
-    let reopened = resumed.is_some();
     let (open, logical_turn, round) = match resumed {
         Some(resumed) => {
             builder = builder.resume_native_snapshot(resumed.snapshot);
@@ -171,7 +170,6 @@ pub(super) async fn keep_only_facts<F>(
     let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
     let policy = FactsExecution {
         journal: DurableExecution::ready(owner, scratch, state_id.clone(), None),
-        reopened,
         state_id,
         facts,
         open: SwapOption::empty(),
@@ -191,7 +189,6 @@ struct FactsExecution {
     logical_turn: (u64, Option<String>),
     round: SwapOption<BTreeMap<String, RoundStep>>,
     journal: DurableExecution,
-    reopened: bool,
 }
 
 impl FactsExecution {
@@ -241,18 +238,6 @@ impl FactsExecution {
             .await
             .map(drop)
             .map_err(agent_error)
-    }
-
-    async fn unplaced(&self, message_id: &str, input_json: &str) -> AgentResult<bool> {
-        if !self.reopened || crate::sim::mutated(crate::sim::Mutation::FactsReopenedSteersKnown) {
-            return Ok(false);
-        }
-        Ok(matches!(
-            self.journal
-                .steer_receipt(message_id.to_owned(), input_json.to_owned())
-                .await?,
-            SteerReceiptStatus::Absent | SteerReceiptStatus::Unknown
-        ))
     }
 
     fn resumes(&self, operation_id: &str) -> bool {
@@ -376,12 +361,12 @@ impl ExecutionPolicy for FactsExecution {
         message_id: String,
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<SteerReceiptStatus>> {
-        Box::pin(async move {
-            if self.unplaced(&message_id, &input_json).await? {
-                return Ok(SteerReceiptStatus::Unknown);
-            }
-            self.journal.steer_receipt(message_id, input_json).await
-        })
+        Box::pin(steers::receipt(
+            &self.journal.owner,
+            &self.facts,
+            message_id,
+            input_json,
+        ))
     }
 
     fn carry_steers<'a>(
@@ -389,22 +374,12 @@ impl ExecutionPolicy for FactsExecution {
         operation_id: String,
         steers: Vec<(String, String)>,
     ) -> ExecutionFuture<'a, AgentResult<Vec<Option<(u32, u32)>>>> {
-        Box::pin(async move {
-            for (message_id, input_json) in &steers {
-                if self.unplaced(message_id, input_json).await? {
-                    let refused = format!(
-                        "steering message `{message_id}` cannot be carried: a facts-only session keeps steer receipts in memory, and it reopened since its earlier turns"
-                    );
-                    self.journal
-                        .owner
-                        .fail(operation_id.clone(), unset()?, refused.clone())
-                        .await
-                        .map_err(agent_error)?;
-                    return Err(NanocodeError::InvalidRequest(refused));
-                }
-            }
-            self.journal.carry_steers(operation_id, steers).await
-        })
+        Box::pin(steers::carry(
+            &self.journal.owner,
+            &self.facts,
+            operation_id,
+            steers,
+        ))
     }
 
     fn accept_identified_steer<'a>(
@@ -450,8 +425,13 @@ impl ExecutionPolicy for FactsExecution {
         steer_index: u32,
         model_call_index: u32,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
-        self.journal
-            .bind_steer(operation_id, steer_index, model_call_index)
+        Box::pin(steers::bind(
+            &self.journal.owner,
+            &self.facts,
+            operation_id,
+            steer_index,
+            model_call_index,
+        ))
     }
 
     fn continuation<'a>(

@@ -51,7 +51,6 @@ const FIRST_REQUEST: &str = "turn-first";
 const NEXT_REQUEST: &str = "turn-next";
 const AGAIN_REQUEST: &str = "turn-again";
 const OTHER_REQUEST: &str = "turn-other";
-const PROBE_REQUEST: &str = "turn-probe";
 const FACTS_TURN: &str = "NEXTTURN facts-only";
 const TURN_ID_KEY: &str = "turn_id";
 const CRASH_AFTER: Duration = Duration::from_secs(600);
@@ -83,11 +82,17 @@ pub enum CarryMutation {
     CodexFactsRoundUnreplayed,
     CodexFoldedSettingsOverride,
     CodexFactsSteerReceiptsUnsupported,
-    CodexFactsReopenedSteersKnown,
+    CodexFactsSteerUnwritten,
+    CodexFactsSteerFoldIgnored,
+    CodexFactsPlacedSteerCarried,
+    ClaudeFactsSteerUnwritten,
+    ClaudeFactsSteerFoldIgnored,
+    ClaudeFactsPlacedSteerCarried,
+    ClaudeFactsSteersUnconsumed,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 30] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -111,7 +116,13 @@ impl CarryMutation {
         Self::CodexFactsRoundUnreplayed,
         Self::CodexFoldedSettingsOverride,
         Self::CodexFactsSteerReceiptsUnsupported,
-        Self::CodexFactsReopenedSteersKnown,
+        Self::CodexFactsSteerUnwritten,
+        Self::CodexFactsSteerFoldIgnored,
+        Self::CodexFactsPlacedSteerCarried,
+        Self::ClaudeFactsSteerUnwritten,
+        Self::ClaudeFactsSteerFoldIgnored,
+        Self::ClaudeFactsPlacedSteerCarried,
+        Self::ClaudeFactsSteersUnconsumed,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -145,7 +156,13 @@ impl CarryMutation {
             Self::CodexFactsRoundUnreplayed => "codex_facts_round_unreplayed",
             Self::CodexFoldedSettingsOverride => "codex_folded_settings_override",
             Self::CodexFactsSteerReceiptsUnsupported => "codex_facts_steer_receipts_unsupported",
-            Self::CodexFactsReopenedSteersKnown => "codex_facts_reopened_steers_known",
+            Self::CodexFactsSteerUnwritten => "codex_facts_steer_unwritten",
+            Self::CodexFactsSteerFoldIgnored => "codex_facts_steer_fold_ignored",
+            Self::CodexFactsPlacedSteerCarried => "codex_facts_placed_steer_carried",
+            Self::ClaudeFactsSteerUnwritten => "claude_facts_steer_unwritten",
+            Self::ClaudeFactsSteerFoldIgnored => "claude_facts_steer_fold_ignored",
+            Self::ClaudeFactsPlacedSteerCarried => "claude_facts_placed_steer_carried",
+            Self::ClaudeFactsSteersUnconsumed => "claude_facts_steers_unconsumed",
         }
     }
 
@@ -176,13 +193,29 @@ impl CarryMutation {
             | Self::CodexFactsRoundUnreplayed
             | Self::CodexFoldedSettingsOverride
             | Self::CodexFactsSteerReceiptsUnsupported
-            | Self::CodexFactsReopenedSteersKnown => nanocode_durability::sim::Mutation::None,
+            | Self::CodexFactsSteerUnwritten
+            | Self::CodexFactsSteerFoldIgnored
+            | Self::CodexFactsPlacedSteerCarried
+            | Self::ClaudeFactsSteerUnwritten
+            | Self::ClaudeFactsSteerFoldIgnored
+            | Self::ClaudeFactsPlacedSteerCarried
+            | Self::ClaudeFactsSteersUnconsumed => nanocode_durability::sim::Mutation::None,
         }
     }
 
     const fn claude(self) -> nanocode::claude::sim::Mutation {
         match self {
             Self::SteerWaitsRound => nanocode::claude::sim::Mutation::SteerWaitsRound,
+            Self::ClaudeFactsSteerUnwritten => nanocode::claude::sim::Mutation::FactsSteerUnwritten,
+            Self::ClaudeFactsSteerFoldIgnored => {
+                nanocode::claude::sim::Mutation::FactsSteerFoldIgnored
+            }
+            Self::ClaudeFactsPlacedSteerCarried => {
+                nanocode::claude::sim::Mutation::FactsPlacedSteerCarried
+            }
+            Self::ClaudeFactsSteersUnconsumed => {
+                nanocode::claude::sim::Mutation::FactsSteersUnconsumed
+            }
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -227,8 +260,14 @@ impl CarryMutation {
             Self::CodexFactsSteerReceiptsUnsupported => {
                 nanocode_backend_codex::sim::Mutation::FactsSteerReceiptsUnsupported
             }
-            Self::CodexFactsReopenedSteersKnown => {
-                nanocode_backend_codex::sim::Mutation::FactsReopenedSteersKnown
+            Self::CodexFactsSteerUnwritten => {
+                nanocode_backend_codex::sim::Mutation::FactsSteerUnwritten
+            }
+            Self::CodexFactsSteerFoldIgnored => {
+                nanocode_backend_codex::sim::Mutation::FactsSteerFoldIgnored
+            }
+            Self::CodexFactsPlacedSteerCarried => {
+                nanocode_backend_codex::sim::Mutation::FactsPlacedSteerCarried
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -310,6 +349,7 @@ const FACTS_CRASHES: [Crash; 4] = [
     Crash::WhileCarrying,
     Crash::WhileHolding,
 ];
+const CLAUDE_FACTS_CRASHES: [Crash; 3] = [Crash::Never, Crash::BetweenTurns, Crash::WhileCarrying];
 
 #[derive(Default)]
 struct Wire {
@@ -692,12 +732,13 @@ async fn carry_turn(
     request_id: &str,
     hang: bool,
     hold: bool,
-    receipts: bool,
+    facts: bool,
 ) -> Result<(), String> {
     wire.plan(if hold { &[true, false] } else { &[false] });
     wire.hang.store(hang, Ordering::Release);
     let request = match mutation {
-        _ if !receipts => PromptRequest::new(format!("{FACTS_TURN} {request_id}")),
+        _ if facts => PromptRequest::new(format!("{FACTS_TURN} {request_id}"))
+            .carry_steer(STEER_ID, Prompt::new(STEER_TEXT)),
         CarryMutation::None
         | CarryMutation::CodexFactDropped
         | CarryMutation::CodexRenderTurnDropped
@@ -718,7 +759,13 @@ async fn carry_turn(
         | CarryMutation::CodexFactsRoundUnreplayed
         | CarryMutation::CodexFoldedSettingsOverride
         | CarryMutation::CodexFactsSteerReceiptsUnsupported
-        | CarryMutation::CodexFactsReopenedSteersKnown => {
+        | CarryMutation::CodexFactsSteerUnwritten
+        | CarryMutation::CodexFactsSteerFoldIgnored
+        | CarryMutation::CodexFactsPlacedSteerCarried
+        | CarryMutation::ClaudeFactsSteerUnwritten
+        | CarryMutation::ClaudeFactsSteerFoldIgnored
+        | CarryMutation::ClaudeFactsPlacedSteerCarried
+        | CarryMutation::ClaudeFactsSteersUnconsumed => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -749,6 +796,30 @@ async fn plain_turn(agent: &nanocode::Agent, wire: &Wire) -> Result<(), String> 
         .await
         .map(drop)
         .map_err(|error| format!("other turn result: {error}"))
+}
+
+async fn steer_inputs(log: &Arc<nanocode::turnlog::OneLog>) -> Result<usize, String> {
+    let store = log.store();
+    let logs = nanocode_durability_core::StateStore::facts(&store)
+        .ok_or("a facts-only store serves no fact logs")?;
+    let replay = logs
+        .scoped(SESSION, true)
+        .replay()
+        .await
+        .map_err(|error| format!("steer facts unreadable: {error}"))?;
+    Ok(replay
+        .facts
+        .iter()
+        .filter(|(_, fact)| match fact {
+            nanocode_durability_core::Fact::Input(input) => {
+                input.kind
+                    == nanocode_durability_core::InputKind::Steer {
+                        message_id: Some(STEER_ID.to_owned()),
+                    }
+            }
+            _ => false,
+        })
+        .count())
 }
 
 async fn read(store: &SessionStore) -> Result<Option<bool>, String> {
@@ -1007,7 +1078,6 @@ struct Seen {
     first_read: Atom<Option<Option<bool>>>,
     refused: Atom<Option<String>>,
     explicit_from: Atom<Option<usize>>,
-    probed: Atom<bool>,
 }
 
 async fn epoch_work(
@@ -1033,7 +1103,7 @@ async fn epoch_work(
         (case.store == Store::FactsImaged).then(|| Arc::clone(&media.blobs)),
     )?;
     let at = *seen.stage.get();
-    let receipts = !case.store.facts_only() || case.crash == Crash::Never;
+    let facts = case.store.facts_only();
     let imaged = case.store == Store::FactsImaged;
     wire.long
         .store(case.store.facts_only() && !imaged, Ordering::Release);
@@ -1056,33 +1126,18 @@ async fn epoch_work(
             .steer_receipt(STEER_ID.to_owned(), Prompt::new(STEER_TEXT))
             .await
             .map_err(|error| format!("steer_receipt: {error}"))?;
-        if receipt != nanocode::SteerReceiptStatus::Unknown {
+        let held = match &parts {
+            Some(parts) => steer_inputs(&parts.log).await?,
+            None => 0,
+        };
+        let expected = match held {
+            0 => nanocode::SteerReceiptStatus::Absent,
+            _ => nanocode::SteerReceiptStatus::Accepted,
+        };
+        if receipt != expected {
             return Err(format!(
-                "a reopened facts-only session answered {receipt:?} for a steer an earlier process accepted"
+                "a reopened facts-only session answered {receipt:?} for a steer its log holds {held} times"
             ));
-        }
-        if case.store == Store::FactsStored && !*seen.probed.get() {
-            seen.probed.set(true);
-            wire.plan(&[false]);
-            let probe = agent
-                .prompt(
-                    PromptRequest::new("PROBETURN carry")
-                        .carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
-                        .request_id(PROBE_REQUEST),
-                )
-                .await;
-            let refused = match probe {
-                Err(error) => Some(error.to_string()),
-                Ok(turn) => turn.result().await.err().map(|error| error.to_string()),
-            };
-            if !refused
-                .as_deref()
-                .is_some_and(|error| error.contains("cannot be carried"))
-            {
-                return Err(format!(
-                    "a reopened facts-only session carried a steer an earlier process accepted: {refused:?}"
-                ));
-            }
         }
     }
     if at == Stage::Fresh {
@@ -1121,7 +1176,7 @@ async fn epoch_work(
     if case.store == Store::PrunedKv {
         plain_turn(&agent, wire).await?;
         if let Err(error) =
-            carry_turn(&agent, wire, mutation, NEXT_REQUEST, false, false, true).await
+            carry_turn(&agent, wire, mutation, NEXT_REQUEST, false, false, false).await
         {
             seen.refused.set(Some(error));
         }
@@ -1133,7 +1188,7 @@ async fn epoch_work(
         let hang = case.crash == Crash::WhileCarrying && before;
         let hold = case.crash == Crash::WhileHolding && before;
         seen.stage.set(Stage::Carrying);
-        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, hold, receipts).await?;
+        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, hold, facts).await?;
         seen.stage.set(Stage::Again);
     }
     carry_turn(
@@ -1143,7 +1198,7 @@ async fn epoch_work(
         AGAIN_REQUEST,
         false,
         false,
-        receipts,
+        facts,
     )
     .await?;
     seen.stage.set(Stage::Done);
@@ -1200,9 +1255,8 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         first_read: Atom::new(None),
         refused: Atom::new(None),
         explicit_from: Atom::new(None),
-        probed: Atom::new(false),
     };
-    let explicit = case.store == Store::FactsLog && seed % 2 == 1;
+    let explicit = case.store == Store::FactsLog && case.backend == Backend::Codex && seed % 2 == 1;
     let mut run = Run::default();
     let label = format!(
         "steer_carry {:?} {:?} {:?} {:?}",
@@ -1255,6 +1309,12 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             .await?;
             if case.store.facts_only() {
                 settled(&parts.log, "a facts-only session").await?;
+                let held = steer_inputs(&parts.log).await?;
+                if held != 1 {
+                    return Err(format!(
+                        "a facts-only session's log holds the carried steer {held} times, not once"
+                    ));
+                }
             }
             Ok(checked)
         });
@@ -1274,6 +1334,31 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             (ended, _) => {
                 run.wrong
                     .push(format!("the fact check ended {ended:?} without a result"));
+                return (run, calls);
+            }
+        }
+    }
+    if case.store.facts_only() && case.backend == Backend::Claude {
+        let held = epoch(seed, &clock, &format!("{label} steers"), async {
+            let (_, parts) = media.open(case.store).await?;
+            let parts = parts.ok_or("a log store opened without its turn log")?;
+            steer_inputs(&parts.log).await
+        });
+        match held {
+            (Ended::Finished, Some(Ok(1))) => {}
+            (Ended::Finished, Some(Ok(held))) => {
+                run.wrong.push(format!(
+                    "a facts-only session's log holds the carried steer {held} times, not once"
+                ));
+                return (run, calls);
+            }
+            (Ended::Finished, Some(Err(error))) => {
+                run.wrong.push(error);
+                return (run, calls);
+            }
+            (ended, _) => {
+                run.wrong
+                    .push(format!("the steer check ended {ended:?} without a result"));
                 return (run, calls);
             }
         }
@@ -1306,30 +1391,22 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 ));
             }
         }
-        if case.crash == Crash::Never {
-            let most = wire.bodies.read(|bodies| {
-                bodies
-                    .iter()
-                    .map(|(body, _)| body.matches(STEER_MARK).count())
-                    .max()
-                    .unwrap_or(0)
-            });
-            if most != 1 {
-                run.wrong.push(format!(
-                    "a facts-only session's model requests held the carried steer at most {most} times, not once"
-                ));
-            }
-            let answered = wire.bodies.read(|bodies| {
-                bodies
-                    .iter()
-                    .any(|(body, answered)| *answered && body.contains(STEER_MARK))
-            });
-            if !answered && case.first != First::Rejected {
-                run.wrong.push(
-                    "no facts-only model request that got an answer held the carried steer"
-                        .to_owned(),
-                );
-            }
+        let held = wire
+            .bodies
+            .read(|bodies| bodies.iter().any(|(body, _)| body.contains(STEER_MARK)));
+        if !held {
+            run.wrong
+                .push("no facts-only model request held the carried steer".to_owned());
+        }
+        let answered = wire.bodies.read(|bodies| {
+            bodies
+                .iter()
+                .any(|(body, answered)| *answered && body.contains(STEER_MARK))
+        });
+        if !answered && case.first != First::Rejected {
+            run.wrong.push(
+                "no facts-only model request that got an answer held the carried steer".to_owned(),
+            );
         }
         let turns = wire.bodies.read(|bodies| {
             bodies
@@ -1544,6 +1621,16 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
                     store,
                 });
             }
+        }
+    }
+    for first in FIRSTS {
+        for crash in CLAUDE_FACTS_CRASHES {
+            cases.push(Case {
+                backend: Backend::Claude,
+                first,
+                crash,
+                store: Store::FactsLog,
+            });
         }
     }
     for case in &cases {

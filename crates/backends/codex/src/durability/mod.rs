@@ -36,6 +36,7 @@ mod fold;
 mod format;
 mod registration;
 mod session;
+mod steers;
 
 pub use extract::CodexExtract;
 pub use facts::CodexFacts;
@@ -271,6 +272,10 @@ fn recovery(kind: &str) -> StepRecovery {
 }
 
 impl DurableExecution {
+    fn kept(&self) -> Option<&CodexFacts> {
+        self.facts.as_ref().filter(|facts| facts.keeps_only_facts())
+    }
+
     fn ready(
         owner: DurableOwner,
         session: DurableSession,
@@ -546,6 +551,9 @@ impl ExecutionPolicy for DurableExecution {
         message_id: String,
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<SteerReceiptStatus>> {
+        if let Some(facts) = self.kept() {
+            return Box::pin(steers::receipt(&self.owner, facts, message_id, input_json));
+        }
         Box::pin(async move {
             self.owner
                 .steer_receipt(message_id, &raw(input_json)?)
@@ -559,6 +567,9 @@ impl ExecutionPolicy for DurableExecution {
         operation_id: String,
         steers: Vec<(String, String)>,
     ) -> ExecutionFuture<'a, AgentResult<Vec<Option<(u32, u32)>>>> {
+        if let Some(facts) = self.kept() {
+            return Box::pin(steers::carry(&self.owner, facts, operation_id, steers));
+        }
         Box::pin(async move {
             let steers = steers
                 .into_iter()
@@ -655,6 +666,15 @@ impl ExecutionPolicy for DurableExecution {
         steer_index: u32,
         model_call_index: u32,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
+        if let Some(facts) = self.kept() {
+            return Box::pin(steers::bind(
+                &self.owner,
+                facts,
+                operation_id,
+                steer_index,
+                model_call_index,
+            ));
+        }
         Box::pin(async move {
             self.owner
                 .bind_steer(operation_id, steer_index, model_call_index)

@@ -33,6 +33,7 @@ mod fold;
 mod format;
 mod prefetch;
 mod referenced;
+mod steers;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 pub(crate) use fold::{Rendering, Restored, Standing};
@@ -1119,6 +1120,10 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
 }
 
 impl ClaudeExecution {
+    fn kept_facts(&self) -> Option<&ClaudeFacts> {
+        self.facts.as_ref().filter(|facts| facts.facts_only())
+    }
+
     async fn read_continuation(
         &self,
         value: EncodedPayload,
@@ -1242,6 +1247,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         message_id: String,
         input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::receipt(&self.owner, facts, message_id, input_json));
+        }
         Box::pin(async move {
             let input: Box<RawValue> = serde_json::from_str(&input_json).map_err(|error| {
                 nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
@@ -1290,6 +1298,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         id: String,
         steers: Vec<(String, String, String)>,
     ) -> PolicyFuture<'_, Vec<Option<(u32, u32)>>> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::carry(&self.owner, facts, id, steers));
+        }
         Box::pin(async move {
             let raw = |json: &str| {
                 serde_json::from_str::<Box<RawValue>>(json).map_err(|error| {
@@ -1341,6 +1352,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         })
     }
     fn bind_steer(&self, id: String, index: u32, boundary: u32) -> PolicyFuture<'_, ()> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::bind(&self.owner, facts, id, index..=index, boundary));
+        }
         Box::pin(async move {
             self.owner
                 .bind_steer(id, index, boundary)
@@ -1354,6 +1368,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         steers: std::ops::RangeInclusive<u32>,
         boundary: u32,
     ) -> PolicyFuture<'_, ()> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::bind(&self.owner, facts, id, steers, boundary));
+        }
         Box::pin(async move {
             self.owner
                 .bind_steers(id, steers, boundary)
@@ -1697,6 +1714,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn complete(&self, id: String, checkpoint: Value, output: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
             self.forget_kept(&id);
+            if self.kept_facts().is_some() {
+                steers::consume(&self.owner, &id).await?;
+            }
             self.owner
                 .complete(id, payload(&checkpoint)?, &output)
                 .await
@@ -1896,6 +1916,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 .with_payloads(checkpoint.records);
             if !matches!(settlement, Settlement::FailAttempt(_)) {
                 self.forget_kept(&id);
+            }
+            if matches!(settlement, Settlement::Complete(_)) && self.kept_facts().is_some() {
+                steers::consume(&self.owner, &id).await?;
             }
             match settlement {
                 Settlement::Complete(output) => self.owner.complete(id, checkpoint, &*output).await,
