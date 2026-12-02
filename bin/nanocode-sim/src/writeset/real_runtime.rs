@@ -73,9 +73,10 @@ pub enum Mutation {
     ResumeForgetsUsage,
     JournalOnStore,
     ReconcileIgnored,
+    FinalAnswerAsked,
 }
 
-pub const ALL: [Mutation; 13] = [
+pub const ALL: [Mutation; 14] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -89,6 +90,7 @@ pub const ALL: [Mutation; 13] = [
     Mutation::ResumeForgetsUsage,
     Mutation::JournalOnStore,
     Mutation::ReconcileIgnored,
+    Mutation::FinalAnswerAsked,
 ];
 
 impl Mutation {
@@ -100,6 +102,7 @@ impl Mutation {
             Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
             Self::JournalOnStore => "runtime_journal_on_store",
             Self::ReconcileIgnored => "runtime_reconcile_ignored",
+            Self::FinalAnswerAsked => "runtime_final_answer_asked",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -118,7 +121,9 @@ impl Mutation {
             | Self::ExecUngated
             | Self::ResumeEstimatesContext
             | Self::ReconcileIgnored => Invariant::D3,
-            Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
+            Self::FoldResumeReadmits | Self::ResumeForgetsUsage | Self::FinalAnswerAsked => {
+                Invariant::D5
+            }
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
             Self::JournalOnStore => Invariant::D6,
@@ -139,7 +144,8 @@ impl Mutation {
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
             | Self::JournalOnStore
-            | Self::ReconcileIgnored => nanocode_gates::sim::Mutation::None,
+            | Self::ReconcileIgnored
+            | Self::FinalAnswerAsked => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -149,6 +155,7 @@ impl Mutation {
             Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
             Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
             Self::ReconcileIgnored => nanocode::claude::sim::Mutation::FactsReconcileIgnored,
+            Self::FinalAnswerAsked => nanocode::claude::sim::Mutation::FinalAnswerAsked,
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -175,7 +182,8 @@ impl Mutation {
             | Self::AckSkipped
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
-            | Self::ReconcileIgnored => nanocode_durability::sim::Mutation::None,
+            | Self::ReconcileIgnored
+            | Self::FinalAnswerAsked => nanocode_durability::sim::Mutation::None,
         }
     }
 }
@@ -858,7 +866,7 @@ fn reference(
     run: &mut Run,
     plan: &Plan,
     clock: &Arc<Clock>,
-) -> Result<(u64, Bodies, Vec<u64>, BTreeSet<(u64, bool)>), String> {
+) -> Result<(u64, Bodies, Vec<u64>), String> {
     let seed = run.seed;
     let shared = plan.shared();
     let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never, &shared);
@@ -877,20 +885,7 @@ fn reference(
     });
     judge_writes(run, "the crash-free run", &shared);
     finished("the crash-free run", ran)?;
-    let per_turn = per_turn.into_inner();
-    let answered = if plan.at_risk.max.is_some() {
-        per_turn
-            .iter()
-            .scan(0, |end, commits| {
-                *end += commits;
-                Some(*end)
-            })
-            .flat_map(|end| [(end - 2, true), (end - 1, false)])
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
-    for (turn, commits) in per_turn.into_iter().enumerate() {
+    for (turn, commits) in per_turn.into_inner().into_iter().enumerate() {
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
         let compactions = u64::from(plan.compacting() == Some(turn as u64));
@@ -932,7 +927,6 @@ fn reference(
         live.appends.load(Ordering::Acquire),
         shared.bodies.read(Clone::clone),
         carried,
-        answered,
     ))
 }
 
@@ -1336,13 +1330,9 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
         },
     };
     let clock = Clock::new();
-    let (total, live, carried, answered) = reference(run, &plan, &clock)?;
+    let (total, live, carried) = reference(run, &plan, &clock)?;
     for at in 0..total {
         for after in [false, true] {
-            if answered.contains(&(at, after)) {
-                run.count("runtime_at_risk_answer_unclosed_skipped", 1);
-                continue;
-            }
             let plan = Plan {
                 receipts: external && run.rng.below(2) == 0,
                 rounds: plan.rounds.clone(),
