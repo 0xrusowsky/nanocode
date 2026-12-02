@@ -612,6 +612,7 @@ default_table='
 1 canary_memory_batch_reads_dropped canary:1:1 --scenario memory --mutation batch_reads_dropped
 1 canary_memory_resumable_reads_history canary:1:1 --scenario memory --mutation resumable_reads_history
 1 canary_memory_record_read_uncapped canary:1:1 --scenario memory --mutation record_read_uncapped
+1 canary_memory_merged_resident canary:1:1 --scenario memory --mutation merged_resident
 8 one_log_facts pass --scenario one_log_facts
 2 one_log_facts_twice pass --scenario one_log_facts --twice
 1 canary_one_log_facts_fold_reads_unlogged canary:8 --scenario one_log_facts --mutation fold_reads_unlogged

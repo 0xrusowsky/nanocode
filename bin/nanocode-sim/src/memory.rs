@@ -718,10 +718,11 @@ pub enum MemoryMutation {
     ToolInputKept,
     RecordsUnkept,
     BatchReadsDropped,
+    MergedResident,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -745,6 +746,7 @@ impl MemoryMutation {
         Self::ToolInputKept,
         Self::RecordsUnkept,
         Self::BatchReadsDropped,
+        Self::MergedResident,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -778,6 +780,7 @@ impl MemoryMutation {
             Self::ToolInputKept => "tool_input_kept",
             Self::RecordsUnkept => "records_unkept",
             Self::BatchReadsDropped => "batch_reads_dropped",
+            Self::MergedResident => "merged_resident",
         }
     }
 
@@ -834,6 +837,12 @@ impl MemoryMutation {
             Self::BatchReadsDropped => {
                 entry.case.reads_per_turn.is_some() && entry.gated() && entry.thinking()
             }
+            Self::MergedResident => {
+                entry.verdict == Verdict::Measure
+                    && entry.case.released
+                    && entry.case.budget.is_none()
+                    && entry.peak.is_some()
+            }
         }
     }
 
@@ -860,7 +869,8 @@ impl MemoryMutation {
             | Self::ResponseIndexParsed
             | Self::ChunksCopied
             | Self::EventPayloadCopied
-            | Self::ToolInputKept => &["PEAK"],
+            | Self::ToolInputKept
+            | Self::MergedResident => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
@@ -877,7 +887,8 @@ impl MemoryMutation {
             | Self::ContentsCopied
             | Self::BuildFromExecutable
             | Self::ResumableReadsHistory
-            | Self::BatchReadsDropped => ClaudeMutation::None,
+            | Self::BatchReadsDropped
+            | Self::MergedResident => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -917,13 +928,15 @@ impl MemoryMutation {
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
-            | Self::RecordsUnkept => TurnLogMutation::None,
+            | Self::RecordsUnkept
+            | Self::MergedResident => TurnLogMutation::None,
         }
     }
 
     const fn durability_core(self) -> nanocode_durability_core::sim::Mutation {
         match self {
             Self::ChunksCopied => nanocode_durability_core::sim::Mutation::ChunksCopied,
+            Self::MergedResident => nanocode_durability_core::sim::Mutation::MergedResident,
             _ => nanocode_durability_core::sim::Mutation::None,
         }
     }
