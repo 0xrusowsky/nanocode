@@ -1731,6 +1731,7 @@ pub struct Model {
     body: AtomicUsize,
     prefix: Atom<(u64, Vec<u64>)>,
     lengths: Atom<Vec<usize>>,
+    kept: std::sync::Mutex<Option<Vec<Vec<u8>>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1791,7 +1792,47 @@ impl Model {
             body: AtomicUsize::new(0),
             prefix: Atom::new((0, Vec::new())),
             lengths: Atom::new(Vec::new()),
+            kept: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Numbers its replies from `first`, so a model answering an agent reopened from another
+    /// model's session never reuses one of its tool call ids.
+    pub(crate) fn numbered_from(self, first: u64) -> Self {
+        self.requests.store(first, Ordering::Release);
+        self
+    }
+
+    /// Keeps every request body it answers, for a caller that reads what the agent sent.
+    pub(crate) fn keeping(self) -> Self {
+        *self.kept.lock().expect("the kept bodies are never poisoned") = Some(Vec::new());
+        self
+    }
+
+    pub(crate) fn kept(&self) -> Vec<Vec<u8>> {
+        self.kept
+            .lock()
+            .expect("the kept bodies are never poisoned")
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn keep(&self, body: Vec<u8>) {
+        if let Some(kept) = self
+            .kept
+            .lock()
+            .expect("the kept bodies are never poisoned")
+            .as_mut()
+        {
+            kept.push(body);
+        }
+    }
+
+    fn keeps(&self) -> bool {
+        self.kept
+            .lock()
+            .expect("the kept bodies are never poisoned")
+            .is_some()
     }
 
     pub(crate) fn thinking_sized(mut self, thinking: (usize, usize), signature: (usize, usize), input: (usize, usize)) -> Self {
@@ -1920,6 +1961,9 @@ impl Model {
                 marker.feed(chunk);
             }
         }
+        if self.keeps() {
+            self.keep(body.to_vec());
+        }
         Scanned {
             scan: scanner.finish(),
             bytes: body.len(),
@@ -1936,9 +1980,13 @@ impl Model {
         let mut marker = self.marker();
         let mut bytes = 0_usize;
         let mut tail = Vec::new();
+        let mut whole = self.keeps().then(Vec::new);
         let mut chunks = body.open();
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk?;
+            if let Some(whole) = whole.as_mut() {
+                whole.extend_from_slice(&chunk);
+            }
             self.dump(&chunk);
             scanner.feed(&chunk);
             if let Some(marker) = marker.as_mut() {
@@ -1953,6 +2001,9 @@ impl Model {
             body.length(),
             "a request body yields its length"
         );
+        if let Some(whole) = whole {
+            self.keep(whole);
+        }
         Ok(Scanned {
             scan: scanner.finish(),
             bytes,

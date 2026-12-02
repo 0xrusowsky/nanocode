@@ -973,6 +973,55 @@ impl MemoryLog {
         }
     }
 
+    /// Every row and checkpoint this log holds, scope by scope in order, so a test can save the
+    /// log and open the same bytes again with [`MemoryLog::imaged`].
+    #[must_use]
+    pub fn image(&self) -> (Vec<(String, ScopeRows)>, Vec<(String, StoredCheckpoint)>) {
+        self.memory.read(|memory| {
+            let mut scopes: Vec<(String, ScopeRows)> = Vec::new();
+            for ((scope, seq), body) in memory.rows.iter() {
+                if scopes.last().is_none_or(|(last, _)| **last != **scope) {
+                    scopes.push((scope.to_string(), Vec::new()));
+                }
+                if let Some((_, rows)) = scopes.last_mut() {
+                    rows.push((*seq, body.to_string()));
+                }
+            }
+            let checkpoints = memory
+                .checkpoints
+                .iter()
+                .map(|(scope, saved)| (scope.to_string(), (**saved).clone()))
+                .collect();
+            (scopes, checkpoints)
+        })
+    }
+
+    /// A log holding the rows and checkpoints an [`MemoryLog::image`] saved.
+    #[must_use]
+    pub fn imaged(
+        scopes: Vec<(String, ScopeRows)>,
+        checkpoints: Vec<(String, StoredCheckpoint)>,
+    ) -> Self {
+        let memory = Memory {
+            rows: scopes
+                .into_iter()
+                .flat_map(|(scope, rows)| {
+                    let scope: Arc<str> = Arc::from(scope);
+                    rows.into_iter()
+                        .map(move |(seq, body)| ((Arc::clone(&scope), seq), Arc::from(body)))
+                })
+                .collect(),
+            checkpoints: checkpoints
+                .into_iter()
+                .map(|(scope, saved)| (Arc::from(scope), Arc::new(saved)))
+                .collect(),
+            writes: MemoryWrites::default(),
+        };
+        Self {
+            memory: Atom::new(memory),
+        }
+    }
+
     pub fn truncate(&self, seq: u64) {
         self.memory.update(|memory| {
             memory.rows = memory
