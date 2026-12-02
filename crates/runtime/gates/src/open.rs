@@ -239,7 +239,9 @@ impl GateSession {
                 self.recovered(open, unknown)?;
                 continue;
             };
-            let recovery = if tools.effect(&tool).needs_row() {
+            let recovery = if crate::sim::mutated(crate::sim::Mutation::RecoverSkipped) {
+                unknown
+            } else if tools.effect(&tool).needs_row() {
                 match tools.recover(&tool, &open.key).await {
                     Ok(Recovered::Output(output)) => extract
                         .recovered(&output)
@@ -253,6 +255,15 @@ impl GateSession {
                 }
             } else {
                 Recovery::NotDispatched
+            };
+            let recovery = match recovery {
+                Recovery::Recovered {
+                    status: Status::Unknown,
+                    ..
+                } if crate::sim::mutated(crate::sim::Mutation::RedispatchOnResume) => {
+                    Recovery::NotDispatched
+                }
+                recovery => recovery,
             };
             if self.recovered(open, recovery)? {
                 keys.insert(id, open.key);

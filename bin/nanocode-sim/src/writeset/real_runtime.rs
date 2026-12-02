@@ -25,10 +25,11 @@ use nanocode_gatelog::{
     GateError, GateStore, Hash, Head, LiveSink, MemoryGates, Session, ThinkingRetention, Tip,
 };
 use nanocode_gates::{
-    GateConfig, GateFacts, GateStateStore, Policy, Tools, UNKNOWN_OUTCOME, Window,
+    GateConfig, GateEffects, GateFacts, GateStateStore, Policy, Tools, UNKNOWN_OUTCOME, Window,
 };
 use nanocode_sync::Atom;
-use nanocode_tool_host::effects::EffectClass;
+use nanocode_tool_host::effects::{EffectClass, EffectGate, Recovered};
+use nanocode_tool_host::embedded::HostFuture;
 use serde_json::{Value, json};
 
 use super::{Invariant, Run, workload::Workload};
@@ -43,7 +44,66 @@ pub const COVERAGE: &[&str] = &[
     "runtime_unknown_outcome",
     "runtime_read_rerun",
     "runtime_reply_kept",
+    "runtime_receipt_recovered",
+    "runtime_not_dispatched",
+    "runtime_crash_after_run",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    ReplyBeforeGate,
+    RedispatchOnResume,
+    RecoverSkipped,
+    ExecUngated,
+    FoldResumeReadmits,
+}
+
+pub const ALL: [Mutation; 5] = [
+    Mutation::ReplyBeforeGate,
+    Mutation::RedispatchOnResume,
+    Mutation::RecoverSkipped,
+    Mutation::ExecUngated,
+    Mutation::FoldResumeReadmits,
+];
+
+impl Mutation {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ExecUngated => "runtime_exec_ungated",
+            Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
+            Self::ReplyBeforeGate | Self::RedispatchOnResume | Self::RecoverSkipped => {
+                self.gates().name()
+            }
+        }
+    }
+
+    pub const fn target(self) -> Invariant {
+        match self {
+            Self::ReplyBeforeGate => Invariant::D1,
+            Self::RedispatchOnResume | Self::RecoverSkipped | Self::ExecUngated => Invariant::D3,
+            Self::FoldResumeReadmits => Invariant::D5,
+        }
+    }
+
+    const fn gates(self) -> nanocode_gates::sim::Mutation {
+        match self {
+            Self::ReplyBeforeGate => nanocode_gates::sim::Mutation::ReplyBeforeGate,
+            Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
+            Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
+            Self::ExecUngated | Self::FoldResumeReadmits => nanocode_gates::sim::Mutation::None,
+        }
+    }
+
+    const fn claude(self) -> nanocode::claude::sim::Mutation {
+        match self {
+            Self::FoldResumeReadmits => nanocode::claude::sim::Mutation::FoldResumeReadmits,
+            Self::ReplyBeforeGate
+            | Self::RedispatchOnResume
+            | Self::RecoverSkipped
+            | Self::ExecUngated => nanocode::claude::sim::Mutation::None,
+        }
+    }
+}
 
 const SCOPE: &str = "write-set-runtime";
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005a7e53";
@@ -52,6 +112,7 @@ const TOOL: &str = "act";
 const DONE: &str = "done";
 const TURNS: (u64, u64) = (2, 5);
 const ROUNDS: u64 = 3;
+const LEANS: u64 = 4;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
 
@@ -64,6 +125,11 @@ struct Shared {
     bodies: Atom<Bodies>,
     runs: Atom<BTreeMap<(u64, u64), u64>>,
     published: Atom<BTreeSet<u64>>,
+    receipts: Atom<BTreeMap<nanocode_gatelog::Key, String>>,
+    recovered: AtomicU64,
+    undispatched: AtomicU64,
+    ran: AtomicU64,
+    marks: Atom<Vec<u64>>,
 }
 
 impl Shared {
@@ -143,11 +209,38 @@ impl HttpTransport for Wire {
     }
 }
 
-struct Effects(EffectClass);
+struct Effects {
+    effect: EffectClass,
+    receipts: Option<Arc<Shared>>,
+}
 
 impl Tools for Effects {
     fn effect(&self, _tool: &str) -> EffectClass {
-        self.0
+        self.effect
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _tool: &'a str,
+        key: &'a nanocode_gatelog::Key,
+    ) -> HostFuture<'a, Result<Recovered, String>> {
+        Box::pin(async move {
+            let Some(shared) = &self.receipts else {
+                return Ok(Recovered::Unknown);
+            };
+            Ok(
+                match shared.receipts.read(|receipts| receipts.get(key).cloned()) {
+                    Some(text) => {
+                        shared.recovered.fetch_add(1, Ordering::AcqRel);
+                        Recovered::Output(nanocode::tools::ToolOutput::text(text))
+                    }
+                    None => {
+                        shared.undispatched.fetch_add(1, Ordering::AcqRel);
+                        Recovered::NotDispatched
+                    }
+                },
+            )
+        })
     }
 }
 
@@ -162,14 +255,16 @@ struct CrashGates {
     inner: Arc<MemoryGates>,
     crash: Crash,
     appends: AtomicU64,
+    shared: Arc<Shared>,
 }
 
 impl CrashGates {
-    fn new(inner: Arc<MemoryGates>, crash: Crash) -> Arc<Self> {
+    fn new(inner: Arc<MemoryGates>, crash: Crash, shared: &Arc<Shared>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             crash,
             appends: AtomicU64::new(0),
+            shared: Arc::clone(shared),
         })
     }
 }
@@ -191,6 +286,8 @@ impl GateStore for CrashGates {
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             let op = self.appends.fetch_add(1, Ordering::AcqRel);
+            let ran = self.shared.ran.load(Ordering::Acquire);
+            self.shared.marks.update(|marks| marks.push(ran));
             match self.crash {
                 Crash::Before(at) if at == op => std::future::pending().await,
                 Crash::After(at) if at == op => {
@@ -237,7 +334,11 @@ impl GateStore for CrashGates {
     }
 }
 
-fn config(store: Arc<dyn GateStore + Send + Sync>, effect: EffectClass) -> GateConfig {
+fn config(
+    store: Arc<dyn GateStore + Send + Sync>,
+    effect: EffectClass,
+    receipts: Option<Arc<Shared>>,
+) -> GateConfig {
     GateConfig {
         store,
         policy: Policy {
@@ -247,12 +348,12 @@ fn config(store: Arc<dyn GateStore + Send + Sync>, effect: EffectClass) -> GateC
             thinking: ThinkingRetention::Session,
         },
         extract: Arc::new(ClaudeExtract::new(vec![TOOL.to_owned()])),
-        tools: Arc::new(Effects(effect)),
+        tools: Arc::new(Effects { effect, receipts }),
         workspace: None,
     }
 }
 
-fn catalog(shared: Arc<Shared>) -> ClaudeTools {
+fn catalog(shared: Arc<Shared>, gate: Option<Arc<GateEffects>>) -> ClaudeTools {
     let definition = ToolDefinition {
         name: TOOL.into(),
         description: "act on the world".into(),
@@ -261,18 +362,23 @@ fn catalog(shared: Arc<Shared>) -> ClaudeTools {
         defer_loading: false,
         cache_control: None,
     };
-    ClaudeTools::new().tool_with_context(definition, move |input: Value, _| {
+    ClaudeTools::new().tool_with_context(definition, move |input: Value, invocation| {
         let shared = Arc::clone(&shared);
+        let receipt = gate.as_ref().and_then(|gate| gate.key(&invocation.call_id));
         async move {
             let field = |key: &str| input.get(key).and_then(Value::as_u64).unwrap_or(u64::MAX);
             let key = (field("turn"), field("round"));
+            let text = format!("ran {}.{}", key.0, key.1);
             shared
                 .runs
                 .update(|runs| *runs.entry(key).or_default() += 1);
-            Ok(ClaudeToolReply::success(ToolResultContent::Text(format!(
-                "ran {}.{}",
-                key.0, key.1
-            ))))
+            shared.ran.fetch_add(1, Ordering::AcqRel);
+            if let Some(receipt) = receipt {
+                shared.receipts.update(|receipts| {
+                    receipts.insert(receipt, text.clone());
+                });
+            }
+            Ok(ClaudeToolReply::success(ToolResultContent::Text(text)))
         }
     })
 }
@@ -289,13 +395,18 @@ fn submission(turn: u64) -> Submission {
 async fn session(
     store: Arc<CrashGates>,
     shared: Arc<Shared>,
-    effect: EffectClass,
+    plan: &Plan,
     meter: Option<&RefCell<Vec<u64>>>,
 ) -> Result<BTreeMap<u64, TurnState>, String> {
+    let effect = plan.gated;
     let facts = Arc::new(GateFacts::new(config(
         Arc::clone(&store) as Arc<dyn GateStore + Send + Sync>,
         effect,
+        plan.receipts.then(|| Arc::clone(&shared)),
     )));
+    let gate = plan
+        .receipts
+        .then(|| Arc::new(GateEffects::new(facts.log(SESSION))));
     let state = DurableSession::open(GateStateStore::new(Arc::clone(&facts)), SESSION)
         .await
         .map_err(|error| format!("open the session: {error}"))?;
@@ -310,7 +421,7 @@ async fn session(
     let tools = Arc::clone(&shared);
     let (agent, _): (Agent, _) = Claude::builder(client, MODEL)
         .session_id(SESSION)
-        .tools_factory(move |_| Ok(catalog(Arc::clone(&tools))))
+        .tools_factory(move |_| Ok(catalog(Arc::clone(&tools), gate.clone())))
         .durability(state)
         .await
         .map_err(|error| format!("durability: {error}"))?
@@ -381,8 +492,12 @@ fn epoch<T>(
     (ended, result.into_inner())
 }
 
-async fn refolded(gates: &MemoryGates, effect: EffectClass) -> Result<Option<Vec<u8>>, String> {
-    let facts = GateFacts::new(config(Arc::new(gates.copied()), effect));
+async fn refolded(
+    gates: &MemoryGates,
+    effect: EffectClass,
+    receipts: Option<Arc<Shared>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let facts = GateFacts::new(config(Arc::new(gates.copied()), effect, receipts));
     let folded = fold_facts::<ClaudeFold>(&*facts.log(SESSION))
         .await
         .map_err(|error| format!("refold the gate log: {error}"))?;
@@ -475,7 +590,8 @@ struct Plan {
     turns: u64,
     rounds: Vec<u64>,
     external: bool,
-    effect: EffectClass,
+    receipts: bool,
+    gated: EffectClass,
 }
 
 impl Plan {
@@ -487,10 +603,14 @@ impl Plan {
     }
 }
 
-fn reference(run: &mut Run, plan: &Plan, clock: &Arc<Clock>) -> Result<(u64, Bodies), String> {
+fn reference(
+    run: &mut Run,
+    plan: &Plan,
+    clock: &Arc<Clock>,
+) -> Result<(u64, Bodies, Vec<u64>), String> {
     let seed = run.seed;
     let shared = plan.shared();
-    let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never);
+    let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never, &shared);
     let per_turn = RefCell::new(Vec::new());
     finished(
         "the crash-free run",
@@ -501,7 +621,7 @@ fn reference(run: &mut Run, plan: &Plan, clock: &Arc<Clock>) -> Result<(u64, Bod
                 session(
                     Arc::clone(&live),
                     Arc::clone(&shared),
-                    plan.effect,
+                    plan,
                     Some(&per_turn),
                 ),
             )
@@ -524,9 +644,24 @@ fn reference(run: &mut Run, plan: &Plan, clock: &Arc<Clock>) -> Result<(u64, Bod
         crate::host::entered(seed, clock, || epoch(seed, clock, collected(&live.inner))),
     )?;
     d6(run, &gates);
+    let marks = shared.marks.read(Clone::clone);
+    let carried = marks
+        .iter()
+        .enumerate()
+        .filter(|(at, ran)| {
+            let before = at
+                .checked_sub(1)
+                .and_then(|previous| marks.get(previous))
+                .copied()
+                .unwrap_or(0);
+            **ran > before
+        })
+        .map(|(at, _)| at as u64)
+        .collect();
     Ok((
         live.appends.load(Ordering::Acquire),
         shared.bodies.read(Clone::clone),
+        carried,
     ))
 }
 
@@ -582,6 +717,14 @@ fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, l
     if last.contains(UNKNOWN_OUTCOME) {
         unknown = true;
         run.cover("runtime_unknown_outcome");
+        run.checked(Invariant::D3);
+        if plan.receipts {
+            run.fail(
+                Invariant::D3,
+                "runtime: every external call keeps a receipt, yet the model saw an unknown outcome"
+                    .to_owned(),
+            );
+        }
     }
     for turn in 0..plan.turns {
         let rounds = plan.rounds[usize::try_from(turn).unwrap_or(usize::MAX)];
@@ -611,8 +754,10 @@ fn judge_render(
     resumed: &[(u64, u64, String)],
     live: &Bodies,
     unknown: bool,
+    rerun: bool,
 ) {
-    if let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
+    if !rerun
+        && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
         && String::from_utf8_lossy(expected).contains(&prompt(*turn))
     {
         run.checked(Invariant::D5);
@@ -654,15 +799,56 @@ fn judge_render(
     }
 }
 
-fn scenario(run: &mut Run) -> Result<(), String> {
+fn stale_fenced(gates: &MemoryGates) -> Result<(), String> {
+    let session = Session::new(SESSION);
+    let tip = nanocode_sync::block_on(gates.tip(&session))
+        .map_err(|error| format!("read the head: {error}"))?
+        .ok_or("the reopened session has no head")?;
+    let stale = Head {
+        epoch: tip.head.epoch - 1,
+        ..tip.head
+    };
+    let gate = nanocode_gatelog::encode(
+        session.key(),
+        nanocode_gatelog::Header {
+            kind: nanocode_gatelog::Kind::Reply,
+            epoch: stale.epoch,
+            seq: stale.last + 1,
+            turn: 0,
+        },
+        &[Entry::Close(nanocode_gatelog::Outcome::Completed)],
+        Vec::new(),
+        Codec::Plain,
+    )
+    .map_err(|error| format!("encode a stale gate: {error}"))?;
+    match nanocode_sync::block_on(gates.append(&session, stale, &gate)) {
+        Err(GateError::Fenced { .. }) => {}
+        landed => {
+            return Err(format!(
+                "the crashed epoch {} appended after epoch {} claimed: {landed:?}",
+                stale.epoch, tip.head.epoch
+            ));
+        }
+    }
+    let after = nanocode_sync::block_on(gates.tip(&session))
+        .map_err(|error| format!("read the head: {error}"))?;
+    if after.map(|tip| tip.head) != Some(tip.head) {
+        return Err("a fenced append moved the head".to_owned());
+    }
+    Ok(())
+}
+
+fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
-    let external = run.rng.below(2) == 0;
+    let external = run.rng.below(LEANS) != 0;
+    let receipts = external && run.rng.below(2) == 0;
     let plan = Plan {
         turns,
         rounds,
         external,
-        effect: if external {
+        receipts,
+        gated: if external && !ungated {
             EffectClass::External
         } else {
             EffectClass::None
@@ -670,15 +856,21 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     };
     let clock = Clock::new();
     let seed = run.seed;
-    let (total, live) = reference(run, &plan, &clock)?;
-    let at = run.rng.below(total);
-    let after = run.rng.below(2) == 0;
+    let (total, live, carried) = reference(run, &plan, &clock)?;
+    let aimed = !carried.is_empty() && run.rng.below(LEANS) != 0;
+    let (at, after) = if aimed {
+        run.cover("runtime_crash_after_run");
+        (carried[run.rng.below(carried.len() as u64) as usize], false)
+    } else {
+        (run.rng.below(total), run.rng.below(2) == 0)
+    };
     run.cover(if after {
         "runtime_crash_after_gate"
     } else {
         "runtime_crash_before_gate"
     });
     let memory = Arc::new(MemoryGates::new());
+    let shared = plan.shared();
     let crashing = CrashGates::new(
         Arc::clone(&memory),
         if after {
@@ -686,13 +878,13 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         } else {
             Crash::Before(at)
         },
+        &shared,
     );
-    let shared = plan.shared();
     let first = crate::host::entered(seed, &clock, || {
         epoch(
             seed,
             &clock,
-            session(crashing, Arc::clone(&shared), plan.effect, None),
+            session(crashing, Arc::clone(&shared), &plan, None),
         )
     });
     if !matches!(first, (Ended::Crashed | Ended::Stuck, None)) {
@@ -706,11 +898,19 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let expected = finished(
         "the refold",
         crate::host::entered(seed, &clock, || {
-            epoch(seed, &clock, refolded(&memory, plan.effect))
+            epoch(
+                seed,
+                &clock,
+                refolded(
+                    &memory,
+                    plan.gated,
+                    plan.receipts.then(|| Arc::clone(&shared)),
+                ),
+            )
         }),
     )?;
     let reads = memory.reads();
-    let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never);
+    let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never, &shared);
     let existing = finished(
         &format!(
             "the reopened run (crash {} gate append {at} of {total}, rounds {:?}, external {external})",
@@ -721,10 +921,14 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             epoch(
                 seed,
                 &clock,
-                session(reopened, Arc::clone(&shared), plan.effect, None),
+                session(reopened, Arc::clone(&shared), &plan, None),
             )
         }),
     )?;
+    run.checked(Invariant::D4);
+    if let Err(error) = stale_fenced(&memory) {
+        run.fail(Invariant::D4, format!("runtime: {error}"));
+    }
     let bodies = shared.bodies.read(Clone::clone);
     let resumed = &bodies[sent..];
     judge_replies(run, &published, &existing, resumed);
@@ -740,8 +944,16 @@ fn scenario(run: &mut Run) -> Result<(), String> {
         }
     }
     let runs = shared.runs.read(Clone::clone);
-    let unknown = judge_effects(run, &plan, &runs, last);
-    judge_render(run, expected.as_deref(), resumed, &live, unknown);
+    let undispatched = shared.undispatched.load(Ordering::Acquire) > 0;
+    if undispatched {
+        run.cover("runtime_not_dispatched");
+    }
+    let unknown = judge_effects(run, &plan, &runs, last) || undispatched;
+    let rerun = undispatched;
+    if shared.recovered.load(Ordering::Acquire) > 0 {
+        run.cover("runtime_receipt_recovered");
+    }
+    judge_render(run, expected.as_deref(), resumed, &live, unknown, rerun);
     let read = memory.reads().gate_bytes - reads.gate_bytes;
     let stored = memory.meter().gate_bytes;
     run.checked(Invariant::D8);
@@ -759,7 +971,19 @@ fn scenario(run: &mut Run) -> Result<(), String> {
 }
 
 pub fn drive(run: &mut Run, _workload: &Workload) {
-    if let Err(error) = scenario(run) {
+    let mutation = ALL
+        .into_iter()
+        .find(|mutation| run.is(super::WriteSetMutation::Runtime(*mutation)));
+    nanocode_gates::sim::mutate(
+        mutation.map_or(nanocode_gates::sim::Mutation::None, Mutation::gates),
+    );
+    nanocode::claude::sim::mutate(
+        mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
+    );
+    let scenario = scenario(run, mutation == Some(Mutation::ExecUngated));
+    nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    nanocode::claude::sim::mutate(nanocode::claude::sim::Mutation::None);
+    if let Err(error) = scenario {
         run.fail(Invariant::D1, format!("runtime: {error}"));
     }
 }

@@ -97,6 +97,7 @@ pub enum WriteSetMutation {
     Core(real_core::Mutation),
     Sql(real_sql::Mutation),
     Subagents(real_subagents::Mutation),
+    Runtime(real_runtime::Mutation),
 }
 
 impl WriteSetMutation {
@@ -117,6 +118,7 @@ impl WriteSetMutation {
         all.extend(real_core::ALL.map(Self::Core));
         all.extend(real_sql::ALL.map(Self::Sql));
         all.extend(real_subagents::ALL.map(Self::Subagents));
+        all.extend(real_runtime::ALL.map(Self::Runtime));
         all
     }
 
@@ -144,6 +146,7 @@ impl WriteSetMutation {
             Self::Core(mutation) => mutation.name(),
             Self::Sql(mutation) => mutation.name(),
             Self::Subagents(mutation) => mutation.name(),
+            Self::Runtime(mutation) => mutation.name(),
         }
     }
 
@@ -165,6 +168,7 @@ impl WriteSetMutation {
             Self::Core(mutation) => mutation.target(),
             Self::Sql(mutation) => mutation.target(),
             Self::Subagents(mutation) => mutation.target(),
+            Self::Runtime(mutation) => mutation.target(),
         })
     }
 

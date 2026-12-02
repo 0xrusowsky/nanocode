@@ -213,6 +213,7 @@ fn gates(fact: &StoredFact, at_risk: bool, tools: &dyn Tools) -> bool {
         Fact::Intent(intent) => external(tools, &intent.tool),
         Fact::Marker(Marker::Status { status, .. }) => {
             matches!(status, TurnStatus::Finished { .. })
+                && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate)
         }
         Fact::ModelOut(_) => at_risk,
         _ => false,

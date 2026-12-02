@@ -4,6 +4,7 @@ mod extract;
 mod facts;
 mod input;
 mod open;
+pub mod sim;
 mod task;
 mod writer;
 
