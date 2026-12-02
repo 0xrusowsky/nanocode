@@ -83,6 +83,10 @@ impl Fault {
         Self::Duplicate,
     ];
 
+    pub fn uncertain(rng: &mut Rng) -> Self {
+        Self::UNCERTAIN[rng.pick(Self::UNCERTAIN.len())]
+    }
+
     const fn point(self) -> &'static str {
         match self {
             Self::Crash(Side::Before) => "crash_before",
@@ -454,7 +458,7 @@ pub fn takeover(run: &mut Run, store: &mut dyn Store, epoch: &mut u64, head: &mu
     *epoch = claimed.epoch;
     head.epoch = claimed.epoch;
     let at = store.meter().ops + run.rng.range(1, appends.max(1));
-    store.fault(at, Fault::UNCERTAIN[run.rng.pick(Fault::UNCERTAIN.len())]);
+    store.fault(at, Fault::uncertain(&mut run.rng));
 }
 
 fn absorb(run: &mut Run, audit: Audit) {

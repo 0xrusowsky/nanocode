@@ -51,6 +51,7 @@ pub struct World {
     pub owed: Vec<Owed>,
     pub durable: BTreeMap<[u8; ID_BYTES], u64>,
     pub armed: Option<u64>,
+    pub lost: Option<u64>,
     pub crash: Option<u64>,
     pub touched: BTreeSet<u64>,
     pub workspace: render::Workspace,
@@ -99,6 +100,20 @@ impl World {
             tool: tool.to_vec(),
         });
         Ok(output.to_vec())
+    }
+
+    pub fn lose(&mut self) -> bool {
+        match self.lost {
+            Some(left) if left > 1 => {
+                self.lost = Some(left - 1);
+                false
+            }
+            Some(_) => {
+                self.lost = None;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn recover(&mut self, run: &mut Run, key: &[u8; ID_BYTES]) -> Recovery {

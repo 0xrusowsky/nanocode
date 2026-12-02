@@ -49,8 +49,10 @@ const SEEN_WINDOW: (u64, u64) = (2, 8);
 const STEER_PPM: u64 = 150_000;
 const RECEIPT_PPM: u64 = 500_000;
 const ACK_LOST_PPM: u64 = 100_000;
+const LATE_ACK_PPM: u64 = 200_000;
 const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz ";
 const ADAPTIVE_LABEL: &str = "write_set_thinking";
+const LATE_ACK_LABEL: &str = "write_set_late_acks";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -209,11 +211,16 @@ impl Turn {
 }
 
 fn sends(run: &mut Run, turns: &[Turn], window: usize) -> Vec<usize> {
+    let mut late = Rng::derive(run.seed, LATE_ACK_LABEL);
     let mut due: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (at, turn) in turns.iter().enumerate() {
-        if !run.rng.chance(ACK_LOST_PPM) {
+        let rng = if run.rng.chance(ACK_LOST_PPM) {
+            &mut run.rng
+        } else if late.chance(LATE_ACK_PPM) {
+            &mut late
+        } else {
             continue;
-        }
+        };
         let mut after = turn.steers();
         let mut reach = at;
         while after < window && reach + 1 < turns.len() {
@@ -227,7 +234,7 @@ fn sends(run: &mut Run, turns: &[Turn], window: usize) -> Vec<usize> {
         if after >= window {
             continue;
         }
-        let delay = run.rng.range(0, (reach - at) as u64);
+        let delay = rng.range(0, (reach - at) as u64);
         due.entry(at + usize::try_from(delay).expect("a delay fits"))
             .or_default()
             .push(at);

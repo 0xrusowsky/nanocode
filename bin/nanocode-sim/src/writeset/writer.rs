@@ -13,6 +13,7 @@ use super::{
     workload::{Call, Effect, Turn, Workload},
     world::{Owed, Recovery, World},
 };
+use crate::rng::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
@@ -88,11 +89,15 @@ const TEMPLATE: &[u8] = b"write_set template v1";
 const COMPLETED: u8 = 0;
 const UNKNOWN_OUTCOME: &[u8] =
     b"the outcome of this tool call is unknown: the process stopped after dispatching it and no receipt recovers it";
-const CRASHES: (u64, u64) = (1, 6);
-const DISPATCH_CRASH_PPM: u64 = 400_000;
+const CRASHES: (u64, u64) = (2, 8);
+const LOSSES: (u64, u64) = (1, 2);
+const LOSS_LABEL: &str = "write_set_losses";
+const STORE_FAULTS: (u64, u64) = (1, 3);
+const FAULT_LABEL: &str = "write_set_faults";
+const DISPATCH_CRASH_PPM: u64 = 200_000;
 const RESTART_CRASH_PPM: u64 = 200_000;
 const RESTART_OPS: u64 = 2;
-const REPLY_AND_COMPACTION_OPS: u64 = 2;
+const REPLY_OPS: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -577,6 +582,10 @@ impl Writer {
                 };
                 self.dispatched = true;
                 world.workspace.edit(tool);
+                if world.lose() {
+                    run.cover("crash_in_batch");
+                    return Err(Stop::Crashed);
+                }
                 Content::Inline(output)
             } else {
                 render::content(&mut world.workspace, tool, tool.output.clone())
@@ -912,20 +921,28 @@ fn open(run: &mut Run, store: &mut dyn Store, world: &mut World) -> Result<Write
     ))
 }
 
-fn arm(run: &mut Run, store: &mut dyn Store, world: &mut World, turn: &Turn) {
-    let tools = turn
-        .calls
+fn externals(turn: &Turn) -> u64 {
+    turn.calls
         .iter()
         .flat_map(|call| &call.tools)
         .filter(|tool| tool.effect == Effect::External)
-        .count() as u64;
+        .count() as u64
+}
+
+fn arm(run: &mut Run, store: &mut dyn Store, world: &mut World, turn: &Turn, compacts: bool) {
+    let tools = externals(turn);
     if tools > 0 && run.rng.chance(DISPATCH_CRASH_PPM) {
         world.armed = Some(run.rng.range(1, tools));
         return;
     }
-    let batches = turn.calls.iter().filter(|call| external(call)).count() as u64;
     let ops = store.meter().ops;
-    world.crash = Some(ops + run.rng.range(1, batches + REPLY_AND_COMPACTION_OPS));
+    world.crash = Some(ops + run.rng.range(1, gates(turn, compacts)));
+}
+
+fn gates(turn: &Turn, compacts: bool) -> u64 {
+    turn.calls.iter().filter(|call| external(call)).count() as u64
+        + REPLY_OPS
+        + u64::from(compacts)
 }
 
 fn restart(
@@ -940,6 +957,7 @@ fn restart(
             store.crash();
         }
         world.armed = None;
+        world.lost = None;
         world.crash = None;
         run.count("restarts", 1);
         if run.rng.chance(RESTART_CRASH_PPM) {
@@ -1009,18 +1027,47 @@ pub fn drive(run: &mut Run, workload: &Workload) {
     let mut plan: Vec<usize> = (0..crashes)
         .map(|_| run.rng.pick(workload.sends.len()))
         .collect();
+    let effects: Vec<usize> = (0..workload.sends.len())
+        .filter(|&send| externals(&workload.turns[workload.sends[send]]) > 0)
+        .collect();
+    let mut losing = Rng::derive(run.seed, LOSS_LABEL);
+    let mut losses: Vec<usize> = if effects.is_empty() {
+        Vec::new()
+    } else {
+        (0..losing.range(LOSSES.0, LOSSES.1))
+            .map(|_| effects[losing.pick(effects.len())])
+            .collect()
+    };
+    let mut faulting = Rng::derive(run.seed, FAULT_LABEL);
+    let mut faults: Vec<usize> = (0..faulting.range(STORE_FAULTS.0, STORE_FAULTS.1))
+        .map(|_| faulting.pick(workload.sends.len()))
+        .collect();
     let mut at = 0;
     let mut fenced = false;
     while let Some(&index) = workload.sends.get(at) {
         let turn = &workload.turns[index];
+        let compacts = writer.live.plain > workload.compact_at;
         if let Some(planned) = plan.iter().position(|&send| send == at) {
             plan.swap_remove(planned);
-            arm(run, store.as_mut(), &mut world, turn);
+            arm(run, store.as_mut(), &mut world, turn, compacts);
         }
+        if let Some(planned) = faults.iter().position(|&send| send == at) {
+            faults.swap_remove(planned);
+            let ops = store.meter().ops + faulting.range(1, gates(turn, compacts));
+            store.fault(ops, store::Fault::uncertain(&mut faulting));
+        }
+        if let Some(planned) = losses.iter().position(|&send| send == at) {
+            losses.swap_remove(planned);
+            world.lost = Some(losing.range(1, externals(turn)));
+        }
+        let ops = store.meter().ops;
         let stop = match writer.input(run, store.as_mut(), &mut world, workload, turn) {
             Ok(()) => {
-                world.crash = None;
-                world.armed = None;
+                if store.meter().ops > ops {
+                    world.crash = None;
+                    world.armed = None;
+                    world.lost = None;
+                }
                 fenced = false;
                 at += 1;
                 continue;
