@@ -1,0 +1,1547 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use nanocode_durability_core::{
+    Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
+    StoreFuture,
+};
+use nanocode_gatelog::{
+    self as gatelog, Accepted, AtRisk, Block, Call, ChunkKey, Codec, Committed, Effect, Entry,
+    GateStore, Hash, Head, InputClass, Kind, Outcome, Status, ThinkingRetention,
+};
+use nanocode_gates::{Batch, GateSession, GatesError, Policy, Recovery, Window};
+use nanocode_sync::{Slot, block_on};
+
+use super::{Invariant, Run, workload::Workload};
+use crate::rng::Rng;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation {
+    DuplicateCommitted,
+    FenceUnchecked,
+    UncertainRetried,
+}
+
+pub const ALL: [Mutation; 3] = [
+    Mutation::DuplicateCommitted,
+    Mutation::FenceUnchecked,
+    Mutation::UncertainRetried,
+];
+
+pub const COVERAGE: &[&str] = &[
+    "sqlite_fenced",
+    "sqlite_sole",
+    "sqlite_text",
+    "sqlite_binary",
+    "sqlite_chunked",
+    "sqlite_spilled",
+    "sqlite_compacted",
+    "sqlite_fault_before",
+    "sqlite_fault_unadmitted",
+    "sqlite_fault_within",
+    "sqlite_fault_after",
+    "sqlite_tip_lost",
+    "sqlite_claim_lost",
+    "sqlite_live_lost",
+    "sqlite_resolved_committed",
+    "sqlite_resolved_retry",
+    "sqlite_head_read",
+    "sqlite_duplicate_id",
+    "sqlite_cas_lost",
+    "sqlite_fenced_stopped",
+    "sqlite_reconciled",
+    "sqlite_reopened",
+];
+
+impl Mutation {
+    pub const fn name(self) -> &'static str {
+        self.crate_mutation().name()
+    }
+
+    pub const fn target(self) -> Invariant {
+        match self {
+            Self::DuplicateCommitted => Invariant::D1,
+            Self::FenceUnchecked => Invariant::D4,
+            Self::UncertainRetried => Invariant::D3,
+        }
+    }
+
+    const fn crate_mutation(self) -> gatelog::sim::Mutation {
+        match self {
+            Self::DuplicateCommitted => gatelog::sim::Mutation::SqliteDuplicateCommitted,
+            Self::FenceUnchecked => gatelog::sim::Mutation::SqliteFenceUnchecked,
+            Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
+        }
+    }
+}
+
+const SESSION: &str = "write_set_sqlite";
+const SPAN: i64 = 1 << u32::BITS;
+const CHECK_TAIL: i64 = -(gatelog::CHECK_BYTES as i64);
+const SEEN_TURNS: u64 = 4;
+const TURNS_MIN: u64 = 8;
+const TURNS_MAX: u64 = 20;
+const WRITERS: usize = 2;
+const LAYOUT_ODDS: u64 = 2;
+const BINARY_ODDS: u64 = 2;
+const SPILL_ODDS: u64 = 2;
+const STAY_ODDS: u64 = 2;
+const FAULT_ODDS: u64 = 3;
+const TIP_ODDS: u64 = 4;
+const OPEN_ODDS: u64 = 3;
+const TOOL_ODDS: u64 = 2;
+const COMPACT_ODDS: u64 = 5;
+const CRASH_ODDS: u64 = 6;
+const ROW_LIMIT: u64 = 2 * gatelog::CHUNK_MAX as u64;
+const RESULT_MAX: u64 = 2 * ROW_LIMIT;
+const FAULTS_PER_GATE: u64 = 2;
+const SENDS_MAX: u64 = FAULTS_PER_GATE + 1;
+const GATES_PER_TURN: u64 = 2;
+const ATTEMPTS_MAX: u64 = GATES_PER_TURN * SENDS_MAX;
+const OPENS_MAX: u64 = 2;
+const TEMPLATE_BODY: &[u8] = b"write_set sqlite template";
+const UNIQUE_GATE: &str = "UNIQUE constraint failed: mws_gate.id";
+const UNIQUE_SPILL: &str = "UNIQUE constraint failed: mws_spill.gate, mws_spill.piece";
+const TOO_BIG: &str = "string or blob too big";
+const DROPPED: &str = "the sim SQLite connection dropped before the batch was sent";
+const RESTARTED: &str = "the sim SQLite host restarted inside the transaction";
+const REPLY_LOST: &str = "the sim SQLite reply was lost after the commit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Fenced,
+    Sole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Before,
+    Unadmitted,
+    Within,
+    After,
+}
+
+impl Fault {
+    const ALL: [Self; 4] = [Self::Before, Self::Unadmitted, Self::Within, Self::After];
+
+    const fn point(self) -> &'static str {
+        match self {
+            Self::Before => "sqlite_fault_before",
+            Self::Unadmitted => "sqlite_fault_unadmitted",
+            Self::Within => "sqlite_fault_within",
+            Self::After => "sqlite_fault_after",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Root {
+    slot: i64,
+    root: i64,
+    id: String,
+}
+
+#[derive(Clone)]
+struct GateRow {
+    body: Arc<[u8]>,
+    chunks: Option<Arc<[u8]>>,
+}
+
+#[derive(Clone, Default)]
+struct Tables {
+    formats: BTreeMap<String, String>,
+    roots: BTreeMap<i64, Root>,
+    gates: BTreeMap<i64, GateRow>,
+    spill: BTreeMap<(i64, i64), Arc<[u8]>>,
+    templates: BTreeMap<Vec<u8>, Arc<[u8]>>,
+}
+
+#[derive(Clone, Debug)]
+struct Sent {
+    body: Vec<u8>,
+    packed: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Trace {
+    gate: Option<Fault>,
+    tip_lost: bool,
+    claim_lost: bool,
+    live_lost: bool,
+    unresolved: Option<u64>,
+    writes: u64,
+    sent: BTreeMap<u64, Sent>,
+    last: Option<u64>,
+    faulted: BTreeMap<u64, Fault>,
+    blind: Vec<u64>,
+}
+
+enum Cell {
+    Int(i64),
+    Text(String),
+    Blob(Arc<[u8]>),
+    Null,
+}
+
+impl Cell {
+    fn text(&self) -> Option<String> {
+        match self {
+            Self::Int(value) => Some(value.to_string()),
+            Self::Text(text) => Some(text.clone()),
+            Self::Blob(bytes) => Some(bytes.iter().map(|byte| format!("{byte:02X}")).collect()),
+            Self::Null => None,
+        }
+    }
+
+    fn binary(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Int(value) => Some(value.to_string().into_bytes()),
+            Self::Text(text) => Some(text.clone().into_bytes()),
+            Self::Blob(bytes) => Some(bytes.to_vec()),
+            Self::Null => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Params<'p> {
+    Text(&'p [&'p str]),
+    Typed(&'p [SqlParam<'p>]),
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            u8::from_str_radix(std::str::from_utf8(pair).expect("hex is ASCII"), 16)
+                .expect("SqlGates sends hex")
+        })
+        .collect()
+}
+
+impl Params<'_> {
+    fn int(self, at: usize) -> i64 {
+        match self {
+            Self::Text(params) => params[at].parse().expect("SqlGates sends integers"),
+            Self::Typed(params) => match params[at] {
+                SqlParam::Int(value) => value,
+                other => panic!("SqlGates sent {other:?} for an integer"),
+            },
+        }
+    }
+
+    fn text(self, at: usize) -> String {
+        match self {
+            Self::Text(params) => params[at].to_owned(),
+            Self::Typed(params) => match params[at] {
+                SqlParam::Text(text) => text.to_owned(),
+                other => panic!("SqlGates sent {other:?} for text"),
+            },
+        }
+    }
+
+    fn blob(self, at: usize) -> Vec<u8> {
+        match self {
+            Self::Text(params) => unhex(params[at]),
+            Self::Typed(params) => match params[at] {
+                SqlParam::Bytes(bytes) => bytes.to_vec(),
+                other => panic!("SqlGates sent {other:?} for a blob"),
+            },
+        }
+    }
+
+    fn size(self) -> u64 {
+        match self {
+            Self::Text(params) => params.iter().map(|param| param.len() as u64).sum(),
+            Self::Typed(params) => params
+                .iter()
+                .map(|param| match param {
+                    SqlParam::Int(value) => value.to_string().len() as u64,
+                    SqlParam::Text(text) => text.len() as u64,
+                    SqlParam::Bytes(bytes) => bytes.len() as u64,
+                    SqlParam::BytesArray(values) => {
+                        values.iter().map(|value| value.len() as u64).sum()
+                    }
+                })
+                .sum(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Statement {
+    Create,
+    ReadFormat,
+    WriteFormat,
+    Enrol,
+    MoveRootSole,
+    MoveRoot,
+    Gate,
+    SoleGate,
+    Spill,
+    SoleSpill,
+    Head,
+    Chunked,
+    Spilled,
+    Live,
+    Template,
+    PutTemplate,
+}
+
+impl Statement {
+    fn of(sql: &str) -> Self {
+        let kind = if sql.starts_with("CREATE TABLE") {
+            Self::Create
+        } else if sql.starts_with("SELECT CAST(version AS TEXT) FROM nanocode_formats") {
+            Self::ReadFormat
+        } else if sql.starts_with("INSERT INTO nanocode_formats") {
+            Self::WriteFormat
+        } else if sql.starts_with("INSERT INTO mws_root") {
+            Self::Enrol
+        } else if sql.starts_with("UPDATE mws_root SET root = CAST(?2") {
+            Self::MoveRootSole
+        } else if sql.starts_with("UPDATE mws_root SET root = CAST(?3") {
+            Self::MoveRoot
+        } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks) SELECT") {
+            Self::Gate
+        } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks) VALUES") {
+            Self::SoleGate
+        } else if sql.starts_with("INSERT INTO mws_spill (gate, piece, body) SELECT") {
+            Self::Spill
+        } else if sql.starts_with("INSERT INTO mws_spill (gate, piece, body) VALUES") {
+            Self::SoleSpill
+        } else if sql.starts_with("SELECT CAST(m.root AS TEXT)") {
+            Self::Head
+        } else if sql.contains("json_each") && sql.contains("mws_spill") {
+            Self::Spilled
+        } else if sql.contains("json_each") && sql.contains("g.chunks") {
+            Self::Chunked
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") {
+            Self::Live
+        } else if sql.contains("FROM mws_template WHERE digest") {
+            Self::Template
+        } else if sql.starts_with("INSERT INTO mws_template") {
+            Self::PutTemplate
+        } else {
+            panic!("the sim SQLite has no statement {sql}");
+        };
+        kind
+    }
+
+    const fn blobs(self) -> bool {
+        matches!(
+            self,
+            Self::Gate
+                | Self::SoleGate
+                | Self::Spill
+                | Self::SoleSpill
+                | Self::Head
+                | Self::Chunked
+                | Self::Spilled
+                | Self::Live
+                | Self::Template
+                | Self::PutTemplate
+        )
+    }
+
+    const fn writes_rows(self) -> bool {
+        matches!(
+            self,
+            Self::Gate | Self::SoleGate | Self::Spill | Self::SoleSpill | Self::PutTemplate
+        )
+    }
+}
+
+fn list(text: &str) -> Vec<i64> {
+    text.strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .expect("SqlGates sends a JSON list")
+        .split(',')
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse().expect("a JSON integer"))
+        .collect()
+}
+
+impl Tables {
+    fn last(&self, slot: i64) -> i64 {
+        self.gates
+            .range(slot * SPAN..(slot + 1) * SPAN)
+            .next_back()
+            .map_or(slot * SPAN, |(id, _)| *id)
+    }
+
+    fn next(&self, key: i64, at: i64) -> Option<i64> {
+        let root = self.roots.get(&key)?;
+        (self.last(root.slot) == root.slot * SPAN + at - 1).then_some(root.slot)
+    }
+
+    fn insert_gate(&mut self, id: i64, body: Vec<u8>, inline: Vec<u8>) -> Result<(), StoreError> {
+        if self.gates.contains_key(&id) {
+            return Err(StoreError::Backend(UNIQUE_GATE.to_owned()));
+        }
+        let chunks = (!inline.is_empty()).then(|| Arc::from(inline));
+        self.gates.insert(
+            id,
+            GateRow {
+                body: Arc::from(body),
+                chunks,
+            },
+        );
+        Ok(())
+    }
+
+    fn insert_piece(&mut self, gate: i64, piece: i64, body: Vec<u8>) -> Result<(), StoreError> {
+        if self.spill.contains_key(&(gate, piece)) {
+            return Err(StoreError::Backend(UNIQUE_SPILL.to_owned()));
+        }
+        self.spill.insert((gate, piece), Arc::from(body));
+        Ok(())
+    }
+
+    fn exec(
+        &mut self,
+        kind: Statement,
+        params: Params<'_>,
+        points: &mut BTreeSet<&'static str>,
+    ) -> Result<Vec<Vec<Cell>>, StoreError> {
+        let span = |at: usize| {
+            assert_eq!(
+                params.int(at),
+                SPAN,
+                "SqlGates spans a session's ids by its sequence"
+            );
+        };
+        match kind {
+            Statement::Create => Ok(Vec::new()),
+            Statement::ReadFormat => Ok(self
+                .formats
+                .get(&params.text(0))
+                .map(|version| vec![vec![Cell::Text(version.clone())]])
+                .unwrap_or_default()),
+            Statement::WriteFormat => {
+                self.formats.insert(params.text(0), params.text(1));
+                Ok(Vec::new())
+            }
+            Statement::Enrol => {
+                let key = params.int(0);
+                if !self.roots.contains_key(&key) {
+                    let slot = self.roots.values().map(|root| root.slot).max().unwrap_or(0) + 1;
+                    self.roots.insert(
+                        key,
+                        Root {
+                            slot,
+                            root: 0,
+                            id: params.text(1),
+                        },
+                    );
+                }
+                Ok(Vec::new())
+            }
+            Statement::MoveRootSole => {
+                if let Some(root) = self.roots.get_mut(&params.int(0)) {
+                    root.root = params.int(1);
+                }
+                Ok(Vec::new())
+            }
+            Statement::MoveRoot => {
+                span(1);
+                let (key, at) = (params.int(0), params.int(2));
+                if self.next(key, at).is_some() {
+                    self.roots.get_mut(&key).expect("an enrolled session").root = at;
+                }
+                Ok(Vec::new())
+            }
+            Statement::Gate => {
+                span(1);
+                let (key, at) = (params.int(0), params.int(2));
+                let Some(slot) = self.next(key, at) else {
+                    points.insert("sqlite_cas_lost");
+                    return Ok(Vec::new());
+                };
+                let id = slot * SPAN + at;
+                self.insert_gate(id, params.blob(3), params.blob(4))?;
+                Ok(vec![vec![Cell::Text(id.to_string())]])
+            }
+            Statement::SoleGate => {
+                let answer = self.insert_gate(params.int(0), params.blob(1), params.blob(2));
+                if answer.is_err() {
+                    points.insert("sqlite_duplicate_id");
+                }
+                answer.map(|()| Vec::new())
+            }
+            Statement::Spill => {
+                span(1);
+                let (key, at) = (params.int(0), params.int(2));
+                if let Some(slot) = self.next(key, at) {
+                    self.insert_piece(slot * SPAN + at, params.int(3), params.blob(4))?;
+                }
+                Ok(Vec::new())
+            }
+            Statement::SoleSpill => {
+                let answer = self.insert_piece(params.int(0), params.int(1), params.blob(2));
+                if answer.is_err() {
+                    points.insert("sqlite_duplicate_id");
+                }
+                answer.map(|()| Vec::new())
+            }
+            Statement::Head => {
+                span(1);
+                assert_eq!(
+                    params.int(2),
+                    CHECK_TAIL,
+                    "SqlGates reads a gate's check as its tail"
+                );
+                let Some(root) = self.roots.get(&params.int(0)) else {
+                    return Ok(Vec::new());
+                };
+                let last = self.last(root.slot);
+                let check = self.gates.get(&last).map_or(Cell::Null, |gate| {
+                    let tail = gate.body.len() - gatelog::CHECK_BYTES;
+                    Cell::Blob(Arc::from(&gate.body[tail..]))
+                });
+                Ok(vec![vec![
+                    Cell::Int(root.root),
+                    Cell::Int(last - root.slot * SPAN),
+                    check,
+                    Cell::Text(root.id.clone()),
+                    Cell::Int(root.slot),
+                ]])
+            }
+            Statement::Live => {
+                span(1);
+                let Some(root) = self.roots.get(&params.int(0)) else {
+                    return Ok(Vec::new());
+                };
+                let base = root.slot * SPAN;
+                Ok(self
+                    .gates
+                    .range(base + root.root.max(1)..base + SPAN)
+                    .map(|(id, gate)| vec![Cell::Int(id - base), Cell::Blob(gate.body.clone())])
+                    .collect())
+            }
+            Statement::Chunked => {
+                span(1);
+                let Some(root) = self.roots.get(&params.int(0)) else {
+                    return Ok(Vec::new());
+                };
+                let base = root.slot * SPAN;
+                let mut rows: Vec<(i64, Arc<[u8]>)> = list(&params.text(2))
+                    .into_iter()
+                    .filter_map(|seq| {
+                        let chunks = self.gates.get(&(base + seq))?.chunks.clone()?;
+                        Some((seq, chunks))
+                    })
+                    .collect();
+                rows.sort_by_key(|(seq, _)| *seq);
+                Ok(rows
+                    .into_iter()
+                    .map(|(seq, chunks)| vec![Cell::Int(seq), Cell::Blob(chunks)])
+                    .collect())
+            }
+            Statement::Spilled => {
+                span(1);
+                let Some(root) = self.roots.get(&params.int(0)) else {
+                    return Ok(Vec::new());
+                };
+                let base = root.slot * SPAN;
+                let mut rows: Vec<(i64, i64, Arc<[u8]>)> = Vec::new();
+                for seq in list(&params.text(2)) {
+                    rows.extend(
+                        self.spill
+                            .range((base + seq, i64::MIN)..=(base + seq, i64::MAX))
+                            .map(|((_, piece), body)| (seq, *piece, body.clone())),
+                    );
+                }
+                rows.sort_by_key(|(seq, piece, _)| (*seq, *piece));
+                Ok(rows
+                    .into_iter()
+                    .map(|(seq, _, body)| vec![Cell::Int(seq), Cell::Blob(body)])
+                    .collect())
+            }
+            Statement::Template => Ok(self
+                .templates
+                .get(&params.blob(0))
+                .map(|body| vec![vec![Cell::Blob(body.clone())]])
+                .unwrap_or_default()),
+            Statement::PutTemplate => {
+                self.templates
+                    .entry(params.blob(0))
+                    .or_insert_with(|| Arc::from(params.blob(1)));
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+struct State {
+    tables: Tables,
+    traces: Vec<Trace>,
+    rng: Rng,
+    binary: bool,
+    limit: Option<u64>,
+    key: u64,
+    points: BTreeSet<&'static str>,
+    oversized: Vec<String>,
+}
+
+impl State {
+    fn gate_of(&self, statements: &[(&'static str, Params<'_>)]) -> (u64, Sent) {
+        let mut body = None;
+        let mut inline = Vec::new();
+        let mut pieces = Vec::new();
+        for (sql, params) in statements {
+            match Statement::of(sql) {
+                Statement::Gate => {
+                    body = Some(params.blob(3));
+                    inline = params.blob(4);
+                }
+                Statement::SoleGate => {
+                    body = Some(params.blob(1));
+                    inline = params.blob(2);
+                }
+                Statement::Spill => pieces.push((params.int(3), params.blob(4))),
+                Statement::SoleSpill => pieces.push((params.int(1), params.blob(2))),
+                _ => {}
+            }
+        }
+        let body = body.expect("a gate batch inserts its gate");
+        pieces.sort_by_key(|(piece, _)| *piece);
+        let packed = if inline.is_empty() {
+            pieces.into_iter().flat_map(|(_, piece)| piece).collect()
+        } else {
+            inline
+        };
+        let seq = gatelog::decode(self.key, &body)
+            .expect("SqlGates sends gates the wire decodes")
+            .header
+            .seq;
+        (seq, Sent { body, packed })
+    }
+
+    fn batch(
+        &mut self,
+        conn: usize,
+        operation: &str,
+        statements: &[(&'static str, Params<'_>)],
+    ) -> Result<Vec<Vec<Vec<Cell>>>, StoreError> {
+        let gate = (operation == "mws_gate").then(|| self.gate_of(statements));
+        let trace = &mut self.traces[conn];
+        if matches!(operation, "mws_tip" | "mws_claim" | "mws_live")
+            && trace.unresolved.take().is_some()
+        {
+            self.points.insert("sqlite_head_read");
+        }
+        let fault = match operation {
+            "mws_gate" => trace.gate.take(),
+            "mws_tip" if std::mem::take(&mut trace.tip_lost) => {
+                self.points.insert("sqlite_tip_lost");
+                Some(Fault::Before)
+            }
+            "mws_claim" if std::mem::take(&mut trace.claim_lost) => {
+                self.points.insert("sqlite_claim_lost");
+                Some(Fault::After)
+            }
+            "mws_live" if std::mem::take(&mut trace.live_lost) => {
+                self.points.insert("sqlite_live_lost");
+                Some(Fault::Before)
+            }
+            _ => None,
+        };
+        let seq = gate.as_ref().map(|(seq, _)| *seq);
+        if let Some((seq, sent)) = gate {
+            trace.writes += 1;
+            if trace.unresolved == Some(seq) {
+                trace.blind.push(seq);
+            }
+            trace.unresolved = None;
+            trace.sent.insert(seq, sent);
+            trace.last = Some(seq);
+            if let Some(fault) = fault {
+                trace.faulted.insert(seq, fault);
+                self.points.insert(fault.point());
+            }
+        }
+        let uncertain = |state: &mut Self, error: StoreError| {
+            state.traces[conn].unresolved = seq;
+            Err(error)
+        };
+        match fault {
+            Some(Fault::Before) => return uncertain(self, StoreError::Backend(DROPPED.to_owned())),
+            Some(Fault::Unadmitted) => {
+                return Err(StoreError::Unadmitted {
+                    capacity: 1,
+                    admit_ms: 0,
+                });
+            }
+            _ => {}
+        }
+        let within = (fault == Some(Fault::Within)).then(|| self.rng.pick(statements.len()));
+        let mut staged = self.tables.clone();
+        let mut results = Vec::with_capacity(statements.len());
+        for (at, (sql, params)) in statements.iter().enumerate() {
+            if within == Some(at) {
+                return uncertain(self, StoreError::Backend(RESTARTED.to_owned()));
+            }
+            let kind = Statement::of(sql);
+            if kind.blobs() {
+                assert_eq!(
+                    sql.contains("hex("),
+                    !self.binary,
+                    "SqlGates sends hex statements only to a text host"
+                );
+            }
+            if kind.writes_rows()
+                && let Some(limit) = self.limit
+                && params.size() > limit
+            {
+                self.oversized.push(format!(
+                    "{operation} sent a {kind:?} row of {} bytes over the host's {limit}",
+                    params.size()
+                ));
+                return uncertain(self, StoreError::Backend(TOO_BIG.to_owned()));
+            }
+            match staged.exec(kind, *params, &mut self.points) {
+                Ok(rows) => results.push(rows),
+                Err(error) => return uncertain(self, error),
+            }
+        }
+        self.tables = staged;
+        if fault == Some(Fault::After) {
+            return uncertain(self, StoreError::Backend(REPLY_LOST.to_owned()));
+        }
+        Ok(results)
+    }
+}
+
+struct SimDb {
+    state: Slot<State>,
+}
+
+impl SimDb {
+    fn with<T>(&self, call: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self
+            .state
+            .take()
+            .expect("the sim SQLite state is home between batches");
+        let answer = call(&mut state);
+        self.state.put(state);
+        answer
+    }
+}
+
+struct Conn {
+    db: Arc<SimDb>,
+    id: usize,
+}
+
+struct BinaryConn(Conn);
+
+impl Sql for Conn {
+    fn transaction<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        Box::pin(async move {
+            let statements: Vec<(&'static str, Params<'_>)> = statements
+                .iter()
+                .map(|statement| (statement.sql, Params::Text(&statement.params)))
+                .collect();
+            let results = self
+                .db
+                .with(|state| state.batch(self.id, operation, &statements))?;
+            Ok(results
+                .iter()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| row.iter().map(Cell::text).collect())
+                        .collect()
+                })
+                .collect())
+        })
+    }
+
+    fn call_bound(&self) -> Option<Duration> {
+        None
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.db.with(|state| state.limit)
+    }
+}
+
+impl Sql for BinaryConn {
+    fn transaction<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        self.0.transaction(operation, statements)
+    }
+
+    fn call_bound(&self) -> Option<Duration> {
+        None
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.0.row_bytes_max()
+    }
+
+    fn binary_rows(&self) -> bool {
+        true
+    }
+
+    fn stream<'a>(
+        &'a self,
+        _access: SqlAccess,
+        _settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let typed: Vec<(&'static str, Params<'_>)> = statements
+                .iter()
+                .map(|statement| (statement.sql, Params::Typed(&statement.params)))
+                .collect();
+            let results = self
+                .0
+                .db
+                .with(|state| state.batch(self.0.id, operation, &typed))?;
+            for (statement, rows) in results.iter().enumerate() {
+                for row in rows {
+                    let cells: Vec<Option<Vec<u8>>> = row.iter().map(Cell::binary).collect();
+                    let columns: Vec<Option<&[u8]>> = cells.iter().map(Option::as_deref).collect();
+                    sink.row(statement, &columns)?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+struct Collect(Vec<(u64, Vec<u8>)>, Option<Head>);
+
+impl gatelog::LiveSink for Collect {
+    fn head(&mut self, head: Head) -> Result<(), StoreError> {
+        self.1 = Some(head);
+        Ok(())
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        self.0.push((seq, record.to_vec()));
+        Ok(())
+    }
+}
+
+struct Bodies(Vec<(ChunkKey, Vec<u8>)>);
+
+impl gatelog::ChunkSink for Bodies {
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        self.0.push((key, body.to_vec()));
+        Ok(())
+    }
+}
+
+struct Plan {
+    id: gatelog::ClientId,
+    prompt: Vec<u8>,
+    tool: bool,
+    result: Vec<u8>,
+}
+
+fn bytes(rng: &mut Rng, len: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(usize::try_from(len).expect("a length fits in usize"));
+    while (out.len() as u64) < len {
+        out.extend_from_slice(&rng.draw().to_le_bytes());
+    }
+    out.truncate(usize::try_from(len).expect("a length fits in usize"));
+    out
+}
+
+impl Plan {
+    fn new(rng: &mut Rng, turn: u64) -> Self {
+        let mut id = [0; gatelog::ID_BYTES];
+        id.copy_from_slice(&bytes(rng, gatelog::ID_BYTES as u64));
+        let tool = rng.below(TOOL_ODDS) == 0;
+        let inline = gatelog::INLINE_MAX as u64;
+        let whole = gatelog::WHOLE_MAX as u64;
+        let len = match rng.below(3) {
+            0 => rng.below(inline),
+            1 => rng.range(inline, whole),
+            _ => rng.range(whole + 1, RESULT_MAX),
+        };
+        Self {
+            id,
+            prompt: format!("turn {turn}").into_bytes(),
+            tool,
+            result: bytes(rng, len),
+        }
+    }
+}
+
+enum Settled {
+    Committed(Committed),
+    Fenced,
+    Lost,
+}
+
+enum Step {
+    Done,
+    Again,
+}
+
+struct Writer {
+    conn: usize,
+    store: Arc<gatelog::SqlGates<dyn Sql>>,
+    session: GateSession,
+}
+
+struct Sim<'r> {
+    run: &'r mut Run,
+    db: Arc<SimDb>,
+    layout: Layout,
+    binary: bool,
+    session: gatelog::Session,
+    rng: Rng,
+    writers: Vec<Option<Writer>>,
+    acked: BTreeMap<u64, Sent>,
+    template: Hash,
+    fenced: u64,
+    restarts: u64,
+}
+
+const POLICY: Policy = Policy {
+    codec: Codec::Plain,
+    at_risk: AtRisk { max: None },
+    seen: Window::Turns(SEEN_TURNS),
+    thinking: ThinkingRetention::Session,
+};
+
+impl Sim<'_> {
+    fn connect(&self) -> usize {
+        self.db.with(|state| {
+            state.traces.push(Trace::default());
+            state.traces.len() - 1
+        })
+    }
+
+    fn open(&mut self, w: usize) -> bool {
+        self.writers[w] = None;
+        for attempt in 0..OPENS_MAX {
+            let conn = self.connect();
+            let faulted = attempt == 0 && self.rng.below(OPEN_ODDS) == 0;
+            if faulted {
+                let claim = self.rng.below(2) == 0;
+                self.db.with(|state| {
+                    let trace = &mut state.traces[conn];
+                    trace.claim_lost = claim;
+                    trace.live_lost = !claim;
+                });
+            }
+            let host = Conn {
+                db: Arc::clone(&self.db),
+                id: conn,
+            };
+            let sql: Arc<dyn Sql> = if self.binary {
+                Arc::new(BinaryConn(host))
+            } else {
+                Arc::new(host)
+            };
+            let gates = match self.layout {
+                Layout::Fenced => block_on(gatelog::SqlGates::open(sql, 0)),
+                Layout::Sole => block_on(gatelog::SqlGates::sole(sql)),
+            }
+            .expect("the sim SQLite takes the gate log schema");
+            let store = Arc::new(gates);
+            match block_on(GateSession::open(
+                Arc::clone(&store) as Arc<dyn GateStore>,
+                self.session.clone(),
+                POLICY,
+            )) {
+                Ok(session) => {
+                    self.writers[w] = Some(Writer {
+                        conn,
+                        store,
+                        session,
+                    });
+                    self.durable(w);
+                    return true;
+                }
+                Err(_) if faulted => {}
+                Err(error) => {
+                    self.run
+                        .fail(Invariant::D1, format!("a writer failed to reopen: {error}"));
+                    return false;
+                }
+            }
+        }
+        self.run.fail(
+            Invariant::D1,
+            format!("a writer did not reopen in {OPENS_MAX} tries"),
+        );
+        false
+    }
+
+    fn restart(&mut self, w: usize) {
+        self.restarts += 1;
+        self.run.cover("sqlite_reopened");
+        self.open(w);
+    }
+
+    fn writer(&mut self, w: usize) -> &mut Writer {
+        self.writers[w].as_mut().expect("an open writer")
+    }
+
+    fn rows(&self) -> Vec<(u64, GateRow)> {
+        let key = i64::from_ne_bytes(self.session.key().to_ne_bytes());
+        self.db.with(|state| {
+            let Some(root) = state.tables.roots.get(&key) else {
+                return Vec::new();
+            };
+            let base = root.slot * SPAN;
+            state
+                .tables
+                .gates
+                .range(base..base + SPAN)
+                .map(|(id, gate)| {
+                    (
+                        u64::try_from(id - base).expect("a positive seq"),
+                        gate.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn stored(&self, seq: u64) -> Option<Arc<[u8]>> {
+        self.rows()
+            .into_iter()
+            .find(|(at, _)| *at == seq)
+            .map(|(_, gate)| gate.body)
+    }
+
+    fn durable(&mut self, w: usize) {
+        let rows = self.rows();
+        let key = self.session.key();
+        let mut ids = BTreeSet::new();
+        self.run.checked(Invariant::D4);
+        self.run.checked(Invariant::D2);
+        for (at, (seq, gate)) in rows.iter().enumerate() {
+            let expected = at as u64 + 1;
+            let decoded = match gatelog::decode(key, &gate.body) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    self.run.fail(
+                        Invariant::D4,
+                        format!("gate {seq} does not decode: {error}"),
+                    );
+                    return;
+                }
+            };
+            if *seq != expected || decoded.header.seq != *seq {
+                self.run.fail(
+                    Invariant::D4,
+                    format!(
+                        "the stored gates run {expected} then row {seq} holding gate {}",
+                        decoded.header.seq
+                    ),
+                );
+                return;
+            }
+            for entry in &decoded.entries {
+                if let Entry::Input { id, .. } = entry
+                    && !ids.insert(*id)
+                {
+                    self.run.fail(
+                        Invariant::D2,
+                        format!("gate {seq} stores an input a gate before it already holds"),
+                    );
+                }
+            }
+        }
+        self.run.checked(Invariant::D1);
+        for (seq, sent) in &self.acked {
+            let held = rows.get(usize::try_from(*seq).expect("a seq fits") - 1);
+            if held.is_none_or(|(_, gate)| *gate.body != sent.body[..]) {
+                self.run.fail(
+                    Invariant::D1,
+                    format!(
+                        "gate {seq} was acknowledged durable but a reopen finds {}",
+                        if held.is_some() {
+                            "another gate there"
+                        } else {
+                            "no gate"
+                        }
+                    ),
+                );
+            }
+        }
+        let store = Arc::clone(&self.writer(w).store);
+        let session = self.session.clone();
+        let mut live = Collect(Vec::new(), None);
+        let head = match block_on(store.live(&session, &mut live)) {
+            Ok(head) => head,
+            Err(error) => {
+                self.run.fail(
+                    Invariant::D1,
+                    format!("the live gates do not read: {error}"),
+                );
+                return;
+            }
+        };
+        let tip = rows.len() as u64;
+        let first = head.first();
+        let matches = head.last == tip
+            && live.0.len() as u64 == tip + 1 - first.min(tip + 1)
+            && live.0.iter().zip(first..).all(|((seq, bytes), want)| {
+                *seq == want
+                    && rows
+                        .get(usize::try_from(want).expect("a seq fits") - 1)
+                        .is_some_and(|(_, gate)| *gate.body == bytes[..])
+            });
+        if !matches {
+            self.run.fail(
+                Invariant::D1,
+                format!(
+                    "a reopen reads {} live gates to {} from {first} over {tip} stored",
+                    live.0.len(),
+                    head.last
+                ),
+            );
+            return;
+        }
+        if head.root > 0 {
+            let root = rows
+                .get(usize::try_from(head.root).expect("a seq fits") - 1)
+                .and_then(|(_, gate)| gatelog::decode(key, &gate.body).ok());
+            if root.is_none_or(|root| root.header.kind != Kind::Compaction) {
+                self.run.fail(
+                    Invariant::D1,
+                    format!("the root {} is not a stored compaction gate", head.root),
+                );
+            }
+        }
+        for (seq, sent) in self.acked.range(first..) {
+            if sent.packed.is_empty() {
+                continue;
+            }
+            let Ok(rows) = gatelog::unpack_chunks(&sent.packed) else {
+                self.run.fail(
+                    Invariant::D1,
+                    format!("gate {seq} sent chunks that do not unpack"),
+                );
+                continue;
+            };
+            let keys: Vec<ChunkKey> = rows
+                .iter()
+                .enumerate()
+                .map(|(ord, (hash, _))| ChunkKey {
+                    seq: *seq,
+                    ord: u32::try_from(ord).expect("a chunk ordinal fits"),
+                    hash: *hash,
+                })
+                .collect();
+            let mut bodies = Bodies(Vec::new());
+            let read = block_on(store.chunks(&session, &keys, &mut bodies));
+            let same = read.is_ok()
+                && bodies.0.len() == rows.len()
+                && bodies
+                    .0
+                    .iter()
+                    .zip(&rows)
+                    .all(|((_, got), (_, want))| got[..] == want[..]);
+            if !same {
+                self.run.fail(
+                    Invariant::D1,
+                    format!(
+                        "gate {seq}'s {} chunks do not read back: {read:?}",
+                        rows.len()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn arm(&mut self, w: usize) {
+        let conn = self.writer(w).conn;
+        let fault =
+            (self.rng.below(FAULT_ODDS) == 0).then(|| Fault::ALL[self.rng.pick(Fault::ALL.len())]);
+        let tip = self.rng.below(TIP_ODDS) == 0;
+        self.db.with(|state| {
+            let trace = &mut state.traces[conn];
+            trace.gate = fault;
+            trace.tip_lost |= tip;
+        });
+    }
+
+    fn acked(&mut self, w: usize, seq: u64) {
+        let conn = self.writer(w).conn;
+        let (sent, faulted) = self.db.with(|state| {
+            let trace = &state.traces[conn];
+            (
+                trace.sent.get(&seq).cloned(),
+                trace.faulted.get(&seq).copied(),
+            )
+        });
+        self.run.checked(Invariant::D1);
+        let Some(sent) = sent else {
+            self.run.fail(
+                Invariant::D1,
+                format!("gate {seq} was acknowledged but never sent"),
+            );
+            return;
+        };
+        if self
+            .stored(seq)
+            .is_none_or(|stored| *stored != sent.body[..])
+        {
+            self.run.fail(
+                Invariant::D1,
+                format!(
+                    "gate {seq} was acknowledged durable but the table holds another gate or none"
+                ),
+            );
+        }
+        match faulted {
+            Some(Fault::After) => self.run.cover("sqlite_resolved_committed"),
+            Some(_) => self.run.cover("sqlite_resolved_retry"),
+            None => {}
+        }
+        if !sent.packed.is_empty() {
+            self.run.cover("sqlite_chunked");
+        }
+        self.run.checked(Invariant::D4);
+        if let Some(earlier) = self.acked.get(&seq)
+            && earlier.body != sent.body
+        {
+            self.run.fail(
+                Invariant::D4,
+                format!("two writers acknowledged different gates at {seq}"),
+            );
+        }
+        self.acked.insert(seq, sent);
+    }
+
+    fn fenced(&mut self, w: usize) {
+        self.fenced += 1;
+        self.run.checked(Invariant::D4);
+        self.run.checked(Invariant::D3);
+        let conn = self.writer(w).conn;
+        let (writes, last) = self.db.with(|state| {
+            let trace = &state.traces[conn];
+            (
+                trace.writes,
+                trace
+                    .last
+                    .and_then(|seq| Some((seq, trace.sent.get(&seq)?.body.clone()))),
+            )
+        });
+        if let Some((seq, body)) = last
+            && self.stored(seq).is_some_and(|stored| *stored == body[..])
+        {
+            self.run.fail(
+                Invariant::D3,
+                format!("gate {seq} landed but its writer was answered fenced"),
+            );
+        }
+        let id = [0xff; gatelog::ID_BYTES];
+        let session = &mut self.writer(w).session;
+        let stopped = session.fenced().is_some()
+            && matches!(
+                session.input(InputClass::Prompt, id, b"after the fence"),
+                Err(GatesError::Fenced(_))
+            )
+            && matches!(block_on(session.flush()), Err(GatesError::Fenced(_)));
+        let after = self.db.with(|state| state.traces[conn].writes);
+        if stopped && after == writes {
+            self.run.cover("sqlite_fenced_stopped");
+        } else {
+            self.run.fail(
+                Invariant::D4,
+                format!(
+                    "a fenced writer kept writing: {} more gate batches",
+                    after - writes
+                ),
+            );
+        }
+        self.restart(w);
+    }
+
+    fn settle(&mut self, w: usize, mut error: GatesError) -> Settled {
+        for _ in 0..SENDS_MAX {
+            match error {
+                GatesError::Fenced(_) => {
+                    self.fenced(w);
+                    return Settled::Fenced;
+                }
+                GatesError::Uncommitted | GatesError::Store(_) => {}
+                other => {
+                    self.run
+                        .fail(Invariant::D1, format!("a gate failed outright: {other}"));
+                    self.restart(w);
+                    return Settled::Lost;
+                }
+            }
+            match block_on(self.writer(w).session.flush()) {
+                Ok(committed) => return Settled::Committed(committed),
+                Err(next) => error = next,
+            }
+        }
+        self.run.fail(
+            Invariant::D3,
+            format!("a gate did not resolve in {SENDS_MAX} sends"),
+        );
+        self.restart(w);
+        Settled::Lost
+    }
+
+    fn reply(&mut self, w: usize) -> Step {
+        self.arm(w);
+        let committed = match block_on(self.writer(w).session.reply(Outcome::Completed)) {
+            Ok(committed) => committed,
+            Err(error) => match self.settle(w, error) {
+                Settled::Committed(committed) => committed,
+                Settled::Fenced | Settled::Lost => return Step::Again,
+            },
+        };
+        self.acked(w, committed.head.last);
+        match self.writer(w).session.published() {
+            Ok(()) => Step::Done,
+            Err(error) => {
+                self.run.fail(
+                    Invariant::D1,
+                    format!("a replied turn does not close: {error}"),
+                );
+                self.restart(w);
+                Step::Again
+            }
+        }
+    }
+
+    fn turn(&mut self, w: usize, plan: &Plan) -> Result<Step, GatesError> {
+        let template = self.template;
+        let unresolved = self.writer(w).session.unresolved()?;
+        if !unresolved.is_empty() {
+            self.run.cover("sqlite_reconciled");
+            let session = &mut self.writer(w).session;
+            for open in unresolved {
+                session.recovered(
+                    open,
+                    Recovery::Recovered {
+                        status: Status::Ok,
+                        bytes: plan.result.clone(),
+                    },
+                )?;
+            }
+            block_on(session.output(1, vec![Block::Text("done".to_owned())], 0, true))?;
+            return Ok(self.reply(w));
+        }
+        let session = &mut self.writer(w).session;
+        if session.input(InputClass::Prompt, plan.id, &plan.prompt)? == Accepted::Duplicate {
+            return Ok(Step::Done);
+        }
+        block_on(session.template(template, TEMPLATE_BODY))?;
+        if !plan.tool {
+            block_on(session.output(0, vec![Block::Text("answer".to_owned())], 0, true))?;
+            return Ok(self.reply(w));
+        }
+        let call = Block::ToolUse {
+            id: "call".to_owned(),
+            tool: 0,
+            input: b"{}".to_vec(),
+        };
+        block_on(session.output(0, vec![call], 0, true))?;
+        self.arm(w);
+        let calls = vec![Call {
+            call: 0,
+            block: 0,
+            effect: Effect::External,
+        }];
+        match block_on(self.writer(w).session.batch(calls)) {
+            Ok(Batch::Gated { head, .. }) => self.acked(w, head.last),
+            Ok(Batch::Ungated) => {
+                self.run
+                    .fail(Invariant::D1, "an external call ran ungated".to_owned());
+                return Ok(Step::Done);
+            }
+            Err(error) => {
+                if let Settled::Committed(committed) = self.settle(w, error) {
+                    self.acked(w, committed.head.last);
+                    self.restart(w);
+                }
+                return Ok(Step::Again);
+            }
+        }
+        let session = &mut self.writer(w).session;
+        session.result(0, 0, Status::Ok, &plan.result)?;
+        block_on(session.output(1, vec![Block::Text("done".to_owned())], 0, true))?;
+        Ok(self.reply(w))
+    }
+
+    fn compact(&mut self, w: usize) {
+        self.arm(w);
+        let template = self.template;
+        let committed = match block_on(self.writer(w).session.compact(
+            template,
+            b"summary",
+            Vec::new(),
+        )) {
+            Ok(committed) => committed,
+            Err(error) => match self.settle(w, error) {
+                Settled::Committed(committed) => committed,
+                Settled::Fenced | Settled::Lost => return,
+            },
+        };
+        self.run.cover("sqlite_compacted");
+        self.acked(w, committed.head.last);
+    }
+
+    fn drive(&mut self, writers: usize) {
+        for w in 0..writers {
+            if !self.open(w) {
+                return;
+            }
+        }
+        let turns = self.rng.range(TURNS_MIN, TURNS_MAX);
+        let mut w = 0;
+        for turn in 0..turns {
+            let plan = Plan::new(&mut self.rng, turn);
+            if self.rng.below(STAY_ODDS) == 0 {
+                w = self.rng.pick(writers);
+            }
+            let mut attempts = 0;
+            loop {
+                if self.writers[w].is_none() && !self.open(w) {
+                    return;
+                }
+                match self.turn(w, &plan) {
+                    Ok(Step::Done) => break,
+                    Ok(Step::Again) => {}
+                    Err(error) => {
+                        self.run
+                            .fail(Invariant::D1, format!("turn {turn} stopped: {error}"));
+                        self.restart(w);
+                    }
+                }
+                attempts += 1;
+                if attempts > ATTEMPTS_MAX {
+                    self.run.fail(
+                        Invariant::D1,
+                        format!("turn {turn} did not close in {ATTEMPTS_MAX} attempts"),
+                    );
+                    return;
+                }
+            }
+            if self.rng.below(COMPACT_ODDS) == 0 {
+                self.compact(w);
+            }
+            if self.rng.below(CRASH_ODDS) == 0 {
+                self.restart(w);
+            }
+        }
+        self.restart(w);
+    }
+}
+
+pub fn drive(run: &mut Run, _workload: &Workload) {
+    let mutation = ALL
+        .into_iter()
+        .find(|mutation| run.is(super::WriteSetMutation::Sqlite(*mutation)))
+        .map_or(gatelog::sim::Mutation::None, Mutation::crate_mutation);
+    let mut rng = Rng::derive(run.seed, "write_set_sqlite");
+    let layout = if rng.below(LAYOUT_ODDS) == 0 {
+        Layout::Fenced
+    } else {
+        Layout::Sole
+    };
+    let binary = rng.below(BINARY_ODDS) == 0;
+    let limit = (rng.below(SPILL_ODDS) == 0).then_some(ROW_LIMIT);
+    let writers = WRITERS;
+    let session = gatelog::Session::new(SESSION);
+    let db = Arc::new(SimDb {
+        state: Slot::new(Some(State {
+            tables: Tables::default(),
+            traces: Vec::new(),
+            rng: Rng::derive(run.seed, "write_set_sqlite_host"),
+            binary,
+            limit,
+            key: session.key(),
+            points: BTreeSet::new(),
+            oversized: Vec::new(),
+        })),
+    });
+    run.cover(match layout {
+        Layout::Fenced => "sqlite_fenced",
+        Layout::Sole => "sqlite_sole",
+    });
+    run.cover(if binary {
+        "sqlite_binary"
+    } else {
+        "sqlite_text"
+    });
+    gatelog::sim::mutate(mutation);
+    let mut sim = Sim {
+        run,
+        db: Arc::clone(&db),
+        layout,
+        binary,
+        session,
+        rng,
+        writers: (0..writers).map(|_| None).collect(),
+        acked: BTreeMap::new(),
+        template: gatelog::hash(TEMPLATE_BODY),
+        fenced: 0,
+        restarts: 0,
+    };
+    sim.drive(writers);
+    let (acked, fenced, restarts) = (sim.acked.len() as u64, sim.fenced, sim.restarts);
+    drop(sim);
+    gatelog::sim::mutate(gatelog::sim::Mutation::None);
+    let (points, oversized, blind, spilled, bodies) = db.with(|state| {
+        (
+            std::mem::take(&mut state.points),
+            std::mem::take(&mut state.oversized),
+            state
+                .traces
+                .iter()
+                .flat_map(|trace| trace.blind.clone())
+                .collect::<Vec<_>>(),
+            state.tables.spill.len() as u64,
+            state
+                .tables
+                .gates
+                .values()
+                .map(|gate| gate.body.clone())
+                .collect::<Vec<_>>(),
+        )
+    });
+    for point in points {
+        run.cover(point);
+    }
+    if spilled > 0 {
+        run.cover("sqlite_spilled");
+    }
+    run.checked(Invariant::D1);
+    for message in oversized {
+        run.fail(Invariant::D1, message);
+    }
+    run.checked(Invariant::D3);
+    for seq in blind {
+        run.fail(
+            Invariant::D3,
+            format!("gate {seq} was sent again after an uncertain answer without reading the head"),
+        );
+    }
+    for body in &bodies {
+        run.mix(body);
+    }
+    run.count("sqlite_gates", bodies.len() as u64);
+    run.count("sqlite_acked", acked);
+    run.count("sqlite_fenced", fenced);
+    run.count("sqlite_restarts", restarts);
+    run.count("sqlite_spill_rows", spilled);
+}

@@ -734,6 +734,10 @@ default_table='
 1 canary_write_set_workspace_roots_kept canary:16 --scenario write_set --subject runtime_workspace --mutation workspace_roots_kept
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split
+1 write_set_sqlite pass --scenario write_set --subject sqlite
+1 canary_write_set_sqlite_duplicate_committed canary:16 --scenario write_set --subject sqlite --mutation sqlite_duplicate_committed
+1 canary_write_set_sqlite_fence_unchecked canary:16 --scenario write_set --subject sqlite --mutation sqlite_fence_unchecked
+1 canary_write_set_sqlite_uncertain_retried canary:16 --scenario write_set --subject sqlite --mutation sqlite_uncertain_retried
 1 write_set_shard pass --scenario write_set --subject shard
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame

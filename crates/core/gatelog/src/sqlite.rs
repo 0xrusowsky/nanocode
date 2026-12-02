@@ -381,10 +381,24 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     "the gate was never sent".to_owned(),
                 )));
             }
+            Err(_) if crate::sim::mutated(crate::sim::Mutation::SqliteUncertainRetried) => {
+                return Err(GateError::Backend(StoreError::NotCommitted(
+                    "the gate failed".to_owned(),
+                )));
+            }
+            Err(_)
+                if sole.is_some()
+                    && crate::sim::mutated(crate::sim::Mutation::SqliteDuplicateCommitted) =>
+            {
+                return Ok(head.after(gate.header.kind, seq));
+            }
             Err(_) => return Err(GateError::Uncertain),
         }
         match (sole, landed) {
             (Some(_), _) | (None, 1) => Ok(head.after(gate.header.kind, seq)),
+            (None, 0) if crate::sim::mutated(crate::sim::Mutation::SqliteFenceUnchecked) => {
+                Ok(head.after(gate.header.kind, seq))
+            }
             (None, 0) => {
                 let tip = self
                     .tip_sqlite(session)

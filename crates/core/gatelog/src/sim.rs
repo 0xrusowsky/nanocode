@@ -16,10 +16,13 @@ pub enum Mutation {
     SpillDropsBeforePut,
     PackIndexOffByOne,
     SpillDeletesRows,
+    SqliteDuplicateCommitted,
+    SqliteFenceUnchecked,
+    SqliteUncertainRetried,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -32,6 +35,9 @@ impl Mutation {
         Self::SpillDropsBeforePut,
         Self::PackIndexOffByOne,
         Self::SpillDeletesRows,
+        Self::SqliteDuplicateCommitted,
+        Self::SqliteFenceUnchecked,
+        Self::SqliteUncertainRetried,
     ];
 
     #[must_use]
@@ -50,6 +56,9 @@ impl Mutation {
             Self::SpillDropsBeforePut => "spill_drops_before_put",
             Self::PackIndexOffByOne => "pack_index_off_by_one",
             Self::SpillDeletesRows => "spill_deletes_rows",
+            Self::SqliteDuplicateCommitted => "sqlite_duplicate_committed",
+            Self::SqliteFenceUnchecked => "sqlite_fence_unchecked",
+            Self::SqliteUncertainRetried => "sqlite_uncertain_retried",
         }
     }
 

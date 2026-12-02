@@ -15,6 +15,7 @@ mod real_deferred;
 mod real_runtime;
 mod real_shard;
 mod real_sql;
+mod real_sqlite;
 mod real_subagents;
 mod real_workspace;
 mod record;
@@ -100,6 +101,7 @@ pub enum WriteSetMutation {
     Scale(scale::Mutation),
     Core(real_core::Mutation),
     Sql(real_sql::Mutation),
+    Sqlite(real_sqlite::Mutation),
     Shard(real_shard::Mutation),
     Subagents(real_subagents::Mutation),
     Runtime(real_runtime::Mutation),
@@ -125,6 +127,7 @@ impl WriteSetMutation {
         all.extend(scale::ALL.map(Self::Scale));
         all.extend(real_core::ALL.map(Self::Core));
         all.extend(real_sql::ALL.map(Self::Sql));
+        all.extend(real_sqlite::ALL.map(Self::Sqlite));
         all.extend(real_shard::ALL.map(Self::Shard));
         all.extend(real_subagents::ALL.map(Self::Subagents));
         all.extend(real_runtime::ALL.map(Self::Runtime));
@@ -157,6 +160,7 @@ impl WriteSetMutation {
             Self::Scale(mutation) => mutation.name(),
             Self::Core(mutation) => mutation.name(),
             Self::Sql(mutation) => mutation.name(),
+            Self::Sqlite(mutation) => mutation.name(),
             Self::Shard(mutation) => mutation.name(),
             Self::Subagents(mutation) => mutation.name(),
             Self::Runtime(mutation) => mutation.name(),
@@ -183,6 +187,7 @@ impl WriteSetMutation {
             Self::Scale(mutation) => mutation.target(),
             Self::Core(mutation) => mutation.target(),
             Self::Sql(mutation) => mutation.target(),
+            Self::Sqlite(mutation) => mutation.target(),
             Self::Shard(mutation) => mutation.target(),
             Self::Subagents(mutation) => mutation.target(),
             Self::Runtime(mutation) => mutation.target(),
@@ -213,6 +218,7 @@ pub enum Subject {
     Model,
     Core,
     Sql,
+    Sqlite,
     Shard,
     Runtime,
     Subagents,
@@ -253,6 +259,7 @@ impl Subject {
                 scale::COVERAGE,
             ],
             Self::Runtime => &[real_runtime::COVERAGE],
+            Self::Sqlite => &[real_sqlite::COVERAGE],
             Self::Subagents => &[real_subagents::COVERAGE],
             Self::RuntimeDeferred => &[real_deferred::COVERAGE],
             Self::RuntimeWorkspace => &[real_workspace::COVERAGE],
@@ -322,6 +329,7 @@ impl WriteSetArgs {
                     "model" => Subject::Model,
                     "core" => Subject::Core,
                     "sql" => Subject::Sql,
+                    "sqlite" => Subject::Sqlite,
                     "shard" => Subject::Shard,
                     "runtime" => Subject::Runtime,
                     "subagents" => Subject::Subagents,
@@ -419,6 +427,7 @@ impl Run {
             | Subject::RuntimeWorkspace
             | Subject::CodexChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
+            Subject::Sqlite => store::Shape::Do,
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
             }
@@ -487,6 +496,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::Model => writer::drive(&mut run, &turns),
             Subject::Core => real_core::drive(&mut run, &turns),
             Subject::Sql => real_sql::drive(&mut run, &turns),
+            Subject::Sqlite => real_sqlite::drive(&mut run, &turns),
             Subject::Shard => real_shard::drive(&mut run, &turns),
             Subject::Runtime => real_runtime::drive(&mut run, &turns),
             Subject::Subagents => real_subagents::drive(&mut run, &turns),
@@ -545,6 +555,9 @@ pub fn replay(seed: u64, args: WriteSetArgs) -> String {
     }
     if args.subject == Subject::Sql {
         command.push_str(" --subject sql");
+    }
+    if args.subject == Subject::Sqlite {
+        command.push_str(" --subject sqlite");
     }
     if args.subject == Subject::Shard {
         command.push_str(" --subject shard");
