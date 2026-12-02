@@ -786,6 +786,31 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     })
 }
 
+#[must_use]
+pub fn pack_chunks(rows: &[ChunkRow]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(
+        rows.iter()
+            .map(|row| HASH_BYTES + var_len(row.body.len() as u64) + row.body.len())
+            .sum(),
+    );
+    for row in rows {
+        packed.extend_from_slice(&row.hash);
+        put_var(&mut packed, row.body.len() as u64);
+        packed.extend_from_slice(&row.body);
+    }
+    packed
+}
+
+pub fn unpack_chunks(packed: &[u8]) -> Result<Vec<(Hash, &[u8])>, WireError> {
+    let mut reader = Reader::new(packed);
+    let mut rows = Vec::new();
+    while reader.rest() > 0 {
+        let hash = reader.array::<HASH_BYTES>()?;
+        rows.push((hash, reader.bytes()?));
+    }
+    Ok(rows)
+}
+
 pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
     let body = match compressed {
         None => row.body.clone(),

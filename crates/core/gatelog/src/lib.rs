@@ -7,6 +7,7 @@ mod gate;
 mod live;
 mod memory;
 mod sql;
+mod sqlite;
 mod store;
 mod wire;
 
@@ -32,5 +33,6 @@ pub use wire::{
     Block, CHECK_BYTES, CHUNK_ENVELOPE, ChunkRef, ChunkRow, ClientId, Content, Decoded,
     ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX, HASH_BYTES, Hash, Header, ID_BYTES,
     InputClass, Kind, Outcome, Status, VARINT_MAX, ValueKind, WireError, chunk_body, decode,
-    decode_entries, encode, entries_body, put_entry, put_var, session_key, var_len,
+    decode_entries, encode, entries_body, pack_chunks, put_entry, put_var, session_key,
+    unpack_chunks, var_len,
 };

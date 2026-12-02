@@ -26,7 +26,7 @@ const SCHEMA_PG: &[&str] = &[
 ];
 
 const MIGRATIONS: [Migration; 1] = [Migration {
-    statements: [&[], SCHEMA_PG],
+    statements: [crate::sqlite::SCHEMA, SCHEMA_PG],
     adopt: None,
 }];
 
@@ -65,7 +65,7 @@ fn nibble(digit: u8) -> Result<u8, StoreError> {
     }
 }
 
-fn unhex(digits: &[u8]) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn unhex(digits: &[u8]) -> Result<Vec<u8>, StoreError> {
     if !digits.len().is_multiple_of(2) {
         return Err(invalid("a bytea column has an odd number of hex digits"));
     }
@@ -77,19 +77,19 @@ fn unhex(digits: &[u8]) -> Result<Vec<u8>, StoreError> {
         .collect()
 }
 
-fn invalid(message: impl Into<String>) -> StoreError {
+pub(crate) fn invalid(message: impl Into<String>) -> StoreError {
     StoreError::Backend(message.into())
 }
 
-const fn signed(value: u64) -> i64 {
+pub(crate) const fn signed(value: u64) -> i64 {
     i64::from_ne_bytes(value.to_ne_bytes())
 }
 
-const fn unsigned(value: i64) -> u64 {
+pub(crate) const fn unsigned(value: i64) -> u64 {
     u64::from_ne_bytes(value.to_ne_bytes())
 }
 
-fn present<'c>(columns: &[Option<&'c [u8]>], at: usize) -> Result<&'c [u8], StoreError> {
+pub(crate) fn present<'c>(columns: &[Option<&'c [u8]>], at: usize) -> Result<&'c [u8], StoreError> {
     columns
         .get(at)
         .ok_or_else(|| invalid(format!("a mws row has no column {at}")))?
@@ -97,7 +97,7 @@ fn present<'c>(columns: &[Option<&'c [u8]>], at: usize) -> Result<&'c [u8], Stor
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rows {
+pub(crate) enum Rows {
     Text,
     Binary,
 }
@@ -147,25 +147,46 @@ pub struct Retire {
     pub rebase: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Postgres(Rows),
+    Sqlite(Rows),
+}
+
 pub struct SqlGates<H: ?Sized> {
-    rows: Rows,
-    host: Arc<H>,
+    layout: Layout,
+    pub(crate) host: Arc<H>,
 }
 
 impl<H: Sql + ?Sized> SqlGates<H> {
     pub async fn open(host: Arc<H>, days_ahead: u32) -> Result<Self, StoreError> {
-        if host.dialect() != SqlDialect::Postgres {
-            return Err(invalid("the gate log's SQL store runs only on Postgres"));
-        }
         migrate_format(host.as_ref(), FAMILY, &MIGRATIONS).await?;
-        let rows = if host.binary_rows() {
-            Rows::Binary
-        } else {
-            Rows::Text
+        let layout = match host.dialect() {
+            SqlDialect::Sqlite if host.binary_rows() => Layout::Sqlite(Rows::Binary),
+            SqlDialect::Sqlite => Layout::Sqlite(Rows::Text),
+            SqlDialect::Postgres if host.binary_rows() => Layout::Postgres(Rows::Binary),
+            SqlDialect::Postgres => Layout::Postgres(Rows::Text),
         };
-        let gates = Self { rows, host };
-        gates.days(days_ahead).await?;
+        let gates = Self { layout, host };
+        if let Layout::Postgres(_) = layout {
+            gates.days(days_ahead).await?;
+        }
         Ok(gates)
+    }
+
+    pub(crate) const fn sqlite_rows(&self) -> Rows {
+        match self.layout {
+            Layout::Postgres(rows) | Layout::Sqlite(rows) => rows,
+        }
+    }
+
+    fn rows(&self) -> Result<Rows, StoreError> {
+        match self.layout {
+            Layout::Postgres(rows) => Ok(rows),
+            Layout::Sqlite(_) => Err(invalid(
+                "day partitions and their retirement run only on Postgres",
+            )),
+        }
     }
 
     pub async fn days(&self, ahead: u32) -> Result<(), StoreError> {
@@ -183,6 +204,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     pub async fn rebase_plan(&self, before_day: u32) -> Result<Retire, StoreError> {
+        self.rows()?;
         let mut rebase = Vec::new();
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             let id = std::str::from_utf8(present(columns, 0)?)
@@ -251,7 +273,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         sql: &'static str,
         params: Vec<SqlParam<'_>>,
     ) -> Result<Option<[i64; N]>, StoreError> {
-        let rows = self.rows;
+        let rows = self.rows()?;
         let mut read = None;
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             if read.is_some() {
@@ -342,7 +364,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             SqlParam::BytesArray(&hashes),
             SqlParam::BytesArray(&bodies),
         ];
-        let rows = self.rows;
+        let rows = self.rows().map_err(GateError::Backend)?;
         let mut answer = None;
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             answer = Some(rows.int(columns, 0).and_then(|gates| {
@@ -414,7 +436,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         session: &Session,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
-        let rows = self.rows;
+        let rows = self.rows()?;
         let mut read: Option<(Head, u64)> = None;
         let mut gates = |_: usize, columns: &[Option<&[u8]>]| {
             let (_, expected) = match read.as_mut() {
@@ -480,7 +502,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             .map(|chunk| chunk.ord.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let rows = self.rows;
+        let rows = self.rows()?;
         let mut read = 0;
         let mut chunks = |_: usize, columns: &[Option<&[u8]>]| {
             let at = unsigned(rows.int(columns, 0)?);
@@ -524,7 +546,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
     }
 
     async fn template_now(&self, digest: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let rows = self.rows;
+        let rows = self.rows()?;
         let mut body = None;
         let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
             if body.is_some() {
@@ -559,11 +581,21 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 
 impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(self.claim_now(session))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.claim_now(session).await,
+                Layout::Sqlite(_) => self.claim_sqlite(session).await,
+            }
+        })
     }
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
-        Box::pin(self.tip_now(session))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.tip_now(session).await,
+                Layout::Sqlite(_) => self.tip_sqlite(session).await,
+            }
+        })
     }
 
     fn append<'a>(
@@ -572,7 +604,12 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         head: Head,
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(self.append_now(session, head, gate))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.append_now(session, head, gate).await,
+                Layout::Sqlite(_) => self.append_sqlite(session, head, gate).await,
+            }
+        })
     }
 
     fn live<'a>(
@@ -580,7 +617,12 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         session: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(self.live_now(session, sink))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.live_now(session, sink).await,
+                Layout::Sqlite(_) => self.live_sqlite(session, sink).await,
+            }
+        })
     }
 
     fn chunks<'a>(
@@ -589,14 +631,24 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         keys: &'a [ChunkKey],
         sink: &'a mut dyn ChunkSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(self.chunks_now(session, keys, sink))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.chunks_now(session, keys, sink).await,
+                Layout::Sqlite(_) => self.chunks_sqlite(session, keys, sink).await,
+            }
+        })
     }
 
     fn template<'a>(
         &'a self,
         digest: &'a Hash,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(self.template_now(digest))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.template_now(digest).await,
+                Layout::Sqlite(_) => self.template_sqlite(digest).await,
+            }
+        })
     }
 
     fn put_template<'a>(
@@ -604,6 +656,11 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         digest: &'a Hash,
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(self.put_template_now(digest, body))
+        Box::pin(async move {
+            match self.layout {
+                Layout::Postgres(_) => self.put_template_now(digest, body).await,
+                Layout::Sqlite(_) => self.put_template_sqlite(digest, body).await,
+            }
+        })
     }
 }
