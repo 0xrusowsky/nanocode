@@ -85,6 +85,9 @@ const DO_ROW_BYTES: u64 = 2 * 1024 * 1024;
 const SMALL_ROW_BYTES: u64 = 96 * 1024;
 const ROW_LIMITS: [u64; 2] = [DO_ROW_BYTES, SMALL_ROW_BYTES];
 const PEER_GATE_BYTES: (u64, u64) = (16, 24 * 1024);
+const PEER_ROOT_ODDS: u64 = 4;
+const PEER_CHECK_ODDS: u64 = 2;
+const ROW_FIXED_MAX: usize = "-9223372036854775808".len() + "{}".len();
 const WAL: u8 = 1;
 const DIR_FIELDS: usize = 8;
 
@@ -388,6 +391,7 @@ struct Flush {
     rows: u64,
     pieces: u64,
     frames: u64,
+    written: Vec<ShardRow>,
 }
 
 struct Home {
@@ -680,6 +684,13 @@ impl Home {
                             _ => 0,
                         })
                         .sum(),
+                    written: ops
+                        .iter()
+                        .filter_map(|op| match op {
+                            Op::Row(_, row) => Some(row.clone()),
+                            _ => None,
+                        })
+                        .collect(),
                 });
             }
             let mut record = Vec::new();
@@ -846,6 +857,15 @@ struct Peer {
     landed: Vec<Vec<u8>>,
 }
 
+impl Peer {
+    fn land(&mut self, gate: &gatelog::Encoded) {
+        if gate.header.kind == gatelog::Kind::Compaction {
+            self.landed.clear();
+        }
+        self.landed.push(gate.bytes.clone());
+    }
+}
+
 struct RealShard {
     home: Option<Home>,
     lite: Arc<SimLite>,
@@ -1009,7 +1029,8 @@ impl RealShard {
             .map(|&at| {
                 let head = self.peers[at].head;
                 let bytes = self.peer_gate();
-                (at, encoded(head.next(), false, bytes, &[]))
+                let root = self.rng.below(PEER_ROOT_ODDS) == 0;
+                (at, encoded(head.next(), root, bytes, &[]))
             })
             .collect();
         let mine = encoded(
@@ -1078,7 +1099,7 @@ impl RealShard {
             match answer {
                 Ok(head) => {
                     self.peers[*at].head = head;
-                    self.peers[*at].landed.push(gate.bytes.clone());
+                    self.peers[*at].land(gate);
                 }
                 _ => {
                     let tip = self
@@ -1086,7 +1107,7 @@ impl RealShard {
                         .expect("the shard lends");
                     if let Ok(Some(tip)) = tip {
                         if tip.head.last == gate.header.seq {
-                            self.peers[*at].landed.push(gate.bytes.clone());
+                            self.peers[*at].land(gate);
                         }
                         self.peers[*at].head = tip.head;
                     }
@@ -1095,6 +1116,9 @@ impl RealShard {
         }
         if flushed {
             self.judge_flush();
+            if self.rng.below(PEER_CHECK_ODDS) == 0 {
+                self.peers_match();
+            }
         }
         let appended = match answer {
             Ok(_) => Appended::Durable,
@@ -1131,10 +1155,12 @@ impl RealShard {
 
     fn judge_flush(&mut self) {
         let limit = self.limit;
+        let binary = self.binary;
         let Some(flush) = self.home().flushes.last() else {
             return;
         };
         let (rows, pieces, frames) = (flush.rows, flush.pieces, flush.frames);
+        let loose = Self::loose_split(&flush.written, limit, binary);
         self.ops.meter.shard_rows += rows;
         self.ops.meter.agent_gates += frames;
         if frames > 1 {
@@ -1155,6 +1181,38 @@ impl RealShard {
                 ),
             ));
         }
+        if let Some(at) = loose {
+            self.wrong.push((
+                Invariant::D8,
+                format!(
+                    "a flush of {frames} frames closed row {at} of {rows} before a frame that fit it under the {limit}-byte row limit"
+                ),
+            ));
+        }
+    }
+
+    fn loose_split(written: &[ShardRow], limit: u64, binary: bool) -> Option<usize> {
+        let per_byte: u64 = if binary { 1 } else { 2 };
+        written.windows(2).position(|pair| {
+            let (row, next) = (&pair[0], &pair[1]);
+            let Some((key, fields)) = next.dir.first() else {
+                return false;
+            };
+            let off = row.body.len() as i64 + 1;
+            let (len, clen) = (fields[5], fields[7]);
+            let spilled = clen > 0 && fields[6] == 0;
+            let coff = if clen == 0 || spilled { 0 } else { off + len };
+            let bytes = len + if spilled { 0 } else { clen };
+            let separator = if row.dir.is_empty() { "" } else { "," };
+            let entry = format!(
+                "{separator}\"{key}\":[{},{},{},{},{off},{len},{coff},{clen}]",
+                fields[0], fields[1], fields[2], fields[3]
+            );
+            let dir = dir_text(&row.dir).len() - "{}".len();
+            let tips = row.tips.as_deref().map_or(0, <[u8]>::len);
+            let bound = per_byte * (row.body.len() + tips) as u64 + dir as u64 + ROW_FIXED_MAX as u64;
+            bound + per_byte * bytes.cast_unsigned() + entry.len() as u64 <= limit
+        })
     }
 
     fn peers_match(&mut self) {
