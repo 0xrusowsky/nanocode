@@ -23,6 +23,8 @@ pub const ALL: [Mutation; 3] = [
     Mutation::ThinkingDroppedLiveOnly,
 ];
 
+pub const COVERAGE: &[&str] = &["resume_workspace_ref"];
+
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {

@@ -312,6 +312,7 @@ impl Core {
         }
         torn(run, &gate.bytes);
         run.meter.gate(&decoded, gate.bytes.len(), chunks.len());
+        run.meter.chunked(&chunks);
         run.mix(&gate.bytes);
         loop {
             if due(world, store) {
@@ -339,7 +340,16 @@ impl Core {
                 }
             }
         }
-        self.writer.committed(head.after(kind, seq))?;
+        let after = head.after(kind, seq);
+        self.writer.committed(after)?;
+        run.meter.stored(
+            store.meter(),
+            store::Head {
+                epoch: after.epoch,
+                last: after.last,
+                root: after.root,
+            },
+        );
         ledger(run, world, seq, &decoded.entries);
         self.last = Some(kind);
         self.dispatched = false;
@@ -801,10 +811,11 @@ pub fn drive_on(
     };
     let crashes = run.rng.range(CRASHES.0, CRASHES.1);
     let mut plan: Vec<usize> = (0..crashes)
-        .map(|_| run.rng.pick(workload.turns.len()))
+        .map(|_| run.rng.pick(workload.sends.len()))
         .collect();
     let mut at = 0;
-    while let Some(turn) = workload.turns.get(at) {
+    while let Some(&index) = workload.sends.get(at) {
+        let turn = &workload.turns[index];
         if let Some(planned) = plan.iter().position(|&send| send == at) {
             plan.swap_remove(planned);
             arm(run, store, &mut world, turn);
@@ -817,7 +828,7 @@ pub fn drive_on(
                 at += 1;
                 continue;
             }
-            Err(Stop::Crashed) => {}
+            Err(Stop::Crashed) => run.meter.attempted(store.meter()),
             Err(stop) => {
                 run.fail(
                     Invariant::D1,
@@ -841,4 +852,5 @@ pub fn drive_on(
     run.count("acks", world.acked.len() as u64);
     run.count("effects", world.effects.values().sum());
     run.meter.store = store.meter();
+    store::audit(run, store);
 }

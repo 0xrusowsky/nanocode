@@ -19,7 +19,6 @@ pub const ALL: [Mutation; 2] = [Mutation::ResumeCollectsAll, Mutation::ResumeRea
 pub const COVERAGE: &[&str] = &[
     "resume_from_root",
     "resume_inline_spilled",
-    "resume_workspace_ref",
     "render_prefix_checked",
     "render_edit_compaction",
     "render_edit_cleared",

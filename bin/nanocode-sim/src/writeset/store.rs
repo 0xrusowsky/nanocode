@@ -2,8 +2,8 @@ use super::{
     Invariant, Run, WriteSetMutation,
     disk::Disk,
     record::{self, Gate, HASH_BYTES, Kind},
-    store_do::{DoShardStore, DoStore},
-    store_pg::PgStore,
+    store_do::{self, DoShardStore, DoStore},
+    store_pg::{self, PgStore},
 };
 use crate::rng::Rng;
 
@@ -14,20 +14,17 @@ pub enum Mutation {
 
 pub const ALL: [Mutation; 1] = [Mutation::UncertainRetriedBlind];
 
-pub const COVERAGE: &[&str] = &[
+pub const COVERAGE: &[&str] = &["twin_matched", "idle_matched"];
+
+pub const FAULTS: &[&str] = &[
     "fault_before",
     "fault_after",
     "fault_duplicate",
     "uncertain_resolved",
     "duplicate_fenced",
-    "takeover",
-    "stale_fenced",
-    "twin_matched",
-    "idle_matched",
-    "shape_pg",
-    "shape_do",
-    "shape_do_shard",
 ];
+
+pub const TAKEOVER: &[&str] = &["takeover", "stale_fenced"];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
@@ -189,9 +186,9 @@ impl Shape {
 
     const fn points(self) -> &'static [&'static str] {
         match self {
-            Self::Pg => &["shape_pg", "pg_toasted"],
-            Self::Do => &["shape_do", "do_overflow_page"],
-            Self::DoShard => &["shape_do_shard", "shard_spilled", "shard_resume_packs"],
+            Self::Pg => store_pg::COVERAGE,
+            Self::Do => store_do::COVERAGE,
+            Self::DoShard => store_do::SHARD,
         }
     }
 

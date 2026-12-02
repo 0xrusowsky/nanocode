@@ -16,7 +16,7 @@ pub enum Mutation {
 
 pub const ALL: [Mutation; 2] = [Mutation::CasIgnoresEpoch, Mutation::CasIgnoresLast];
 
-pub const COVERAGE: &[&str] = &["pg_toasted"];
+pub const COVERAGE: &[&str] = &["shape_pg", "pg_toasted"];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {

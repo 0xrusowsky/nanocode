@@ -185,6 +185,52 @@ pub enum Subject {
     Sql,
 }
 
+impl Subject {
+    const fn coverage(self) -> &'static [&'static [&'static str]] {
+        match self {
+            Self::Model => &[
+                disk::COVERAGE,
+                meter::COVERAGE,
+                store::COVERAGE,
+                store::FAULTS,
+                store::TAKEOVER,
+                store_pg::COVERAGE,
+                store_do::COVERAGE,
+                store_do::SHARD,
+                workload::COVERAGE,
+                writer::COVERAGE,
+                world::COVERAGE,
+                resume::COVERAGE,
+                render::COVERAGE,
+                scale::COVERAGE,
+            ],
+            Self::Core => &[
+                meter::COVERAGE,
+                store::COVERAGE,
+                store_pg::COVERAGE,
+                store_do::COVERAGE,
+                store_do::SHARD,
+                workload::COVERAGE,
+                writer::COVERAGE,
+                world::COVERAGE,
+                resume::COVERAGE,
+                scale::COVERAGE,
+            ],
+            Self::Sql => &[
+                meter::COVERAGE,
+                store::COVERAGE,
+                store::FAULTS,
+                store_pg::COVERAGE,
+                workload::COVERAGE,
+                writer::COVERAGE,
+                world::COVERAGE,
+                resume::COVERAGE,
+                scale::COVERAGE,
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WriteSetArgs {
     pub mutation: WriteSetMutation,
@@ -275,21 +321,11 @@ impl WriteSetStats {
         self.covered.extend(other.covered.iter().copied());
     }
 
-    fn uncovered(&self) -> Vec<&'static str> {
-        [
-            disk::COVERAGE,
-            meter::COVERAGE,
-            store::COVERAGE,
-            store_pg::COVERAGE,
-            store_do::COVERAGE,
-            workload::COVERAGE,
-            writer::COVERAGE,
-            world::COVERAGE,
-            resume::COVERAGE,
-            scale::COVERAGE,
-        ]
-        .concat()
-        .into_iter()
+    fn uncovered(&self, subject: Subject) -> Vec<&'static str> {
+        subject
+            .coverage()
+            .concat()
+            .into_iter()
         .filter(|point| !self.covered.contains(point))
         .collect()
     }
@@ -493,7 +529,7 @@ pub fn report(
         println!("LAYOUT current unexpectedly holds {}", held.join(","));
         return ExitCode::FAILURE;
     }
-    let uncovered = totals.uncovered();
+    let uncovered = totals.uncovered(args.subject);
     if !args.mutated() {
         if failed == 0 && (totals.seeds < COVERAGE_SEEDS || uncovered.is_empty()) {
             return ExitCode::SUCCESS;

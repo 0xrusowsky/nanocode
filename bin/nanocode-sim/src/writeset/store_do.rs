@@ -26,8 +26,10 @@ pub const ALL: [Mutation; 4] = [
     Mutation::DoContentAfterGate,
 ];
 
-pub const COVERAGE: &[&str] = &[
-    "do_overflow_page",
+pub const COVERAGE: &[&str] = &["shape_do", "do_overflow_page"];
+
+pub const SHARD: &[&str] = &[
+    "shape_do_shard",
     "shard_spilled",
     "shard_resume_packs",
     "shard_batched",
