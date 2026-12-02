@@ -53,6 +53,7 @@ pub const COVERAGE: &[&str] = &[
     "runtime_compaction_resumed",
     "runtime_seen_aged",
     "runtime_carried_chunks",
+    "runtime_ack_early",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +66,13 @@ pub enum Mutation {
     CompactionIgnored,
     CompactionFlushed,
     SeenUnaged,
+    AckSkipped,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
     JournalOnStore,
 }
 
-pub const ALL: [Mutation; 11] = [
+pub const ALL: [Mutation; 12] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -79,6 +81,7 @@ pub const ALL: [Mutation; 11] = [
     Mutation::CompactionIgnored,
     Mutation::CompactionFlushed,
     Mutation::SeenUnaged,
+    Mutation::AckSkipped,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
     Mutation::JournalOnStore,
@@ -97,7 +100,8 @@ impl Mutation {
             | Self::RecoverSkipped
             | Self::CompactionIgnored
             | Self::CompactionFlushed
-            | Self::SeenUnaged => self.gates().name(),
+            | Self::SeenUnaged
+            | Self::AckSkipped => self.gates().name(),
         }
     }
 
@@ -109,7 +113,7 @@ impl Mutation {
             | Self::ExecUngated
             | Self::ResumeEstimatesContext => Invariant::D3,
             Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
-            Self::CompactionIgnored | Self::CompactionFlushed => Invariant::D7,
+            Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
             Self::JournalOnStore => Invariant::D6,
         }
@@ -123,6 +127,7 @@ impl Mutation {
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
             Self::CompactionFlushed => nanocode_gates::sim::Mutation::CompactionFlushed,
             Self::SeenUnaged => nanocode_gates::sim::Mutation::SeenUnaged,
+            Self::AckSkipped => nanocode_gates::sim::Mutation::AckSkipped,
             Self::ExecUngated
             | Self::FoldResumeReadmits
             | Self::ResumeEstimatesContext
@@ -143,6 +148,7 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
+            | Self::AckSkipped
             | Self::JournalOnStore => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -158,6 +164,7 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
+            | Self::AckSkipped
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage => nanocode_durability::sim::Mutation::None,
         }
@@ -631,6 +638,13 @@ async fn session(
         log.start(&id)
             .await
             .map_err(|error| format!("start turn {turn}: {error}"))?;
+        if plan.ack == Ack::Early {
+            facts
+                .log(SESSION)
+                .ack()
+                .await
+                .map_err(|error| format!("acknowledge turn {turn}: {error}"))?;
+        }
         let text = agent
             .prompt(PromptRequest::new(prompt(turn)).request_id(&id))
             .await
@@ -780,7 +794,14 @@ fn finished<T>(what: &str, outcome: (Ended, Option<Result<T, String>>)) -> Resul
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ack {
+    Deferred,
+    Early,
+}
+
 struct Plan {
+    ack: Ack,
     turns: u64,
     rounds: Vec<u64>,
     external: bool,
@@ -826,7 +847,8 @@ fn reference(
         run.checked(Invariant::D7);
         let batches = if plan.external { plan.rounds[turn] } else { 0 };
         let compactions = u64::from(plan.compact.is_some_and(|(at, _)| at == turn as u64));
-        if commits != batches + compactions + 1 {
+        let acks = u64::from(plan.ack == Ack::Early);
+        if commits != batches + compactions + acks + 1 {
             run.fail(
                 Invariant::D7,
                 format!(
@@ -1213,7 +1235,14 @@ fn scenario(run: &mut Run, ungated: bool) -> Result<(), String> {
         let at = open[run.rng.below(open.len() as u64) as usize];
         (at, run.rng.below(rounds[at as usize]))
     });
+    let ack = if run.rng.below(LEANS) == 0 {
+        run.cover("runtime_ack_early");
+        Ack::Early
+    } else {
+        Ack::Deferred
+    };
     let plan = Plan {
+        ack,
         turns,
         rounds,
         external,

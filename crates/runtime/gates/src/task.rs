@@ -101,6 +101,10 @@ impl GateTask {
         owned!(self, |session| session.published())
     }
 
+    pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
+        owned!(self, |session| session.ack().await)
+    }
+
     pub async fn flush(&self) -> Result<Committed, GatesError> {
         owned!(self, |session| session.flush().await)
     }

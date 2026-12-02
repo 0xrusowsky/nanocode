@@ -20,10 +20,11 @@ pub enum Mutation {
     SeenIgnored,
     CompactionFlushed,
     SeenUnaged,
+    AckSkipped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -37,6 +38,7 @@ impl Mutation {
         Self::SeenIgnored,
         Self::CompactionFlushed,
         Self::SeenUnaged,
+        Self::AckSkipped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -54,6 +56,7 @@ impl Mutation {
             Self::SeenIgnored => "gates_seen_ignored",
             Self::CompactionFlushed => "runtime_compaction_flushed",
             Self::SeenUnaged => "runtime_seen_unaged",
+            Self::AckSkipped => "runtime_ack_skipped",
         }
     }
 }

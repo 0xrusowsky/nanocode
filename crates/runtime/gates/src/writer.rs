@@ -241,6 +241,15 @@ impl GateSession {
         self.flush().await.map(Some)
     }
 
+    pub async fn ack(&mut self) -> Result<Option<Committed>, GatesError> {
+        let writer = self.writing()?;
+        if writer.pending().is_empty() || crate::sim::mutated(crate::sim::Mutation::AckSkipped) {
+            return Ok(None);
+        }
+        writer.at_risk()?;
+        self.flush().await.map(Some)
+    }
+
     pub async fn batch(&mut self, calls: Vec<Call>) -> Result<Batch, GatesError> {
         if self.writing()?.batch(calls)?.is_none() {
             return Ok(Batch::Ungated);

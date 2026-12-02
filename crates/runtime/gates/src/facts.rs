@@ -9,7 +9,8 @@ use nanocode_durability_core::{
     StoreError, StoreFuture, StoreRecord, StoredFact, StoredState, TurnStatus, Value,
 };
 use nanocode_gatelog::{
-    Block, Call, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status, ValueKind, hash,
+    Block, Call, Committed, Content, Effect, GateStore, Hash, Key, Outcome, Session, Status,
+    ValueKind, hash,
 };
 use nanocode_sync::{AtomMap, OnceCell};
 use nanocode_workspace_fs::{Digest as WorkspaceDigest, Manifest};
@@ -683,6 +684,11 @@ impl GateFactLog {
                 )
             })
             .await
+    }
+
+    pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
+        self.apply(None).await?;
+        self.task().await?.ack().await
     }
 
     pub(crate) async fn apply(&self, call: Option<String>) -> Result<(), GatesError> {
