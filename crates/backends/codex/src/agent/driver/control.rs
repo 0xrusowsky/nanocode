@@ -335,6 +335,28 @@ fn spawn_facts_child(
     }
 }
 
+fn spawn_facts_fork(
+    fork: BranchSpawner,
+    store: nanocode_durability::SharedStore,
+    session_id: SessionId,
+    workspace: Arc<str>,
+    initial: InitialResume,
+    origin: crate::Origin,
+    result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
+) {
+    let task = async move {
+        drop(
+            result.send(
+                fork.spawn_facts_fork(store, session_id, workspace, initial, origin)
+                    .await,
+            ),
+        );
+    };
+    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
+        nanocode_trace::warn!(target: "nanocode", %error, "facts-only fork could not start");
+    }
+}
+
 fn spawn_facts_children(
     children: Vec<(BranchSpawner, SessionId)>,
     store: nanocode_durability::SharedStore,
@@ -461,6 +483,30 @@ pub(super) fn handle_idle_command(
             policy,
             result,
         } => {
+            if let Some(store) = execution.facts_store().filter(|_| policy.is_none()) {
+                match spawner.facts_fork(
+                    point,
+                    latest,
+                    session_id,
+                    defaults.model,
+                    defaults.thinking,
+                    defaults.service_tier,
+                    spawner.host_context.as_ref().map(Arc::clone),
+                    origin,
+                ) {
+                    Ok((fork, workspace, initial)) => spawn_facts_fork(
+                        fork,
+                        store,
+                        child_session_id,
+                        workspace,
+                        initial,
+                        origin,
+                        result,
+                    ),
+                    Err(error) => drop(result.send(Err(error))),
+                }
+                return;
+            }
             let outcome = spawner.spawn_fork(
                 point,
                 latest,

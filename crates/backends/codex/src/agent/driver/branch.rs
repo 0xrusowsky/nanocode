@@ -109,7 +109,100 @@ impl BranchSpawner {
         session_id: SessionId,
         branch_policy: Option<Arc<dyn execution::ExecutionPolicy>>,
     ) -> Result<(Agent, AgentEvents)> {
-        let mut spawner = self.for_new_thread("fork", branch_policy)?;
+        let execution =
+            self.execution
+                .for_new_thread("fork", branch_policy, self.child_journal.is_some())?;
+        let (spawner, workspace, initial) = self.fork_parts(
+            point,
+            latest,
+            parent_session_id,
+            model,
+            thinking,
+            service_tier,
+            host_context,
+            origin,
+            execution,
+        )?;
+        let service = (spawner.service_factory)(Arc::clone(&spawner.config));
+        spawn_agent_driver(
+            spawner,
+            session_id,
+            Some(workspace),
+            service,
+            Some(initial),
+            crate::session::SessionStart::New(origin),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn facts_fork(
+        &self,
+        point: ForkFrom,
+        latest: Option<&Arc<CommittedSession>>,
+        parent_session_id: &str,
+        model: Model,
+        thinking: Thinking,
+        service_tier: ServiceTier,
+        host_context: Option<Arc<str>>,
+        origin: crate::Origin,
+    ) -> Result<(Self, Arc<str>, InitialResume)> {
+        self.fork_parts(
+            point,
+            latest,
+            parent_session_id,
+            model,
+            thinking,
+            service_tier,
+            host_context,
+            origin,
+            self.execution.for_facts_child(),
+        )
+    }
+
+    pub(super) async fn spawn_facts_fork(
+        mut self,
+        store: nanocode_durability::SharedStore,
+        session_id: SessionId,
+        workspace: Arc<str>,
+        initial: InitialResume,
+        origin: crate::Origin,
+    ) -> Result<(Agent, AgentEvents)> {
+        if !crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
+            let (opened, journal) =
+                crate::durability::open_child(store, session_id.to_string()).await?;
+            if opened.snapshot.is_some() {
+                return Err(NanocodeError::InvalidCheckpoint(
+                    "a fork opened on a session that already holds history".into(),
+                ));
+            }
+            self.child_journal = Some(journal);
+            self.execution.set_policy(opened.policy);
+        }
+        let service = (self.service_factory)(Arc::clone(&self.config));
+        spawn_agent_driver(
+            self,
+            session_id,
+            Some(workspace),
+            service,
+            Some(initial),
+            crate::session::SessionStart::New(origin),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fork_parts(
+        &self,
+        point: ForkFrom,
+        latest: Option<&Arc<CommittedSession>>,
+        parent_session_id: &str,
+        model: Model,
+        thinking: Thinking,
+        service_tier: ServiceTier,
+        host_context: Option<Arc<str>>,
+        origin: crate::Origin,
+        execution: ExecutionConfig,
+    ) -> Result<(Self, Arc<str>, InitialResume)> {
+        let mut spawner = self.with_execution(execution);
         spawner.context_source = spawner.context_config.build();
         let (workspace, initial) = match point {
             ForkFrom::Latest => {
@@ -148,15 +241,7 @@ impl BranchSpawner {
         config.service_tier = service_tier;
         spawner.config = Arc::new(config);
         spawner.lineage = Lineage::child_of(&self.lineage, parent_session_id, origin);
-        let service = (spawner.service_factory)(Arc::clone(&spawner.config));
-        spawn_agent_driver(
-            spawner,
-            session_id,
-            Some(workspace),
-            service,
-            Some(initial),
-            crate::session::SessionStart::New(origin),
-        )
+        Ok((spawner, workspace, initial))
     }
 
     #[allow(clippy::too_many_arguments)]

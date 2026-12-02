@@ -37,6 +37,7 @@ pub const COVERAGE: &[&str] = &[
     "codex_children_tool_rounds",
     "codex_children_batch",
     "codex_children_reopened_other_model",
+    "codex_children_fork",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,13 +46,15 @@ pub enum Mutation {
     PromptTwice,
     BatchInMemory,
     ModelUnrestored,
+    ForkInMemory,
 }
 
-pub const ALL: [Mutation; 4] = [
+pub const ALL: [Mutation; 5] = [
     Mutation::ChildInMemory,
     Mutation::PromptTwice,
     Mutation::BatchInMemory,
     Mutation::ModelUnrestored,
+    Mutation::ForkInMemory,
 ];
 
 impl Mutation {
@@ -61,6 +64,7 @@ impl Mutation {
             Self::PromptTwice => "codex_children_prompt_twice",
             Self::BatchInMemory => "codex_children_batch_in_memory",
             Self::ModelUnrestored => "codex_children_model_unrestored",
+            Self::ForkInMemory => "codex_children_fork_in_memory",
         }
     }
 
@@ -70,6 +74,7 @@ impl Mutation {
             Self::PromptTwice => Invariant::D2,
             Self::BatchInMemory => Invariant::D1,
             Self::ModelUnrestored => Invariant::D5,
+            Self::ForkInMemory => Invariant::D1,
         }
     }
 
@@ -79,6 +84,7 @@ impl Mutation {
             Self::PromptTwice => nanocode_backend_codex::sim::Mutation::HistoryDiffedStale,
             Self::BatchInMemory => nanocode_backend_codex::sim::Mutation::FactsBatchInMemory,
             Self::ModelUnrestored => nanocode_backend_codex::sim::Mutation::FactsModelUnrestored,
+            Self::ForkInMemory => nanocode_backend_codex::sim::Mutation::FactsForkInMemory,
         }
     }
 }
@@ -90,14 +96,24 @@ const SPAWN_CALL: &str = "call_spawn_codex_child";
 const BASE_URL: &str = "http://model.sim/v1";
 const TOOL: &str = "act";
 const MARK: &str = "CHILDTURN ";
+const PARENT_PROMPT: &str = "PARENTTURN";
+const PARENT_TURN: &str = "codex-parent-turn";
+const ARMS: u64 = 3;
 const TURNS: (u64, u64) = (2, 4);
 const ROUNDS: u64 = 3;
 const SEEN_TURNS: u64 = 2;
 const EPOCH_LIMIT: Duration = Duration::from_secs(600);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Spawn,
+    Batch,
+    Fork,
+}
+
 struct Shared {
     rounds: Vec<u64>,
-    batch: bool,
+    arm: Arm,
     reopened_model: Option<Model>,
     spawned: Atom<Option<String>>,
     bodies: Atom<Vec<String>>,
@@ -303,8 +319,38 @@ async fn child(
         .map_err(|error| format!("facts-only parent: {error}"))?
         .build()
         .map_err(|error| format!("build the parent: {error}"))?;
-    let (child, _): (Agent, _) = match (shared.batch, reopened) {
-        (true, false) => {
+    let (child, _): (Agent, _) = match (shared.arm, reopened) {
+        (Arm::Fork, false) => {
+            let log = gates.scoped(ROOT, false);
+            let request = PromptRequest::new(PARENT_PROMPT).request_id(PARENT_TURN);
+            let value = serde_json::value::to_raw_value(&request.prompt)
+                .map_err(|error| format!("parent turn prompt: {error}"))?;
+            let prompted = facts::prompted(PARENT_TURN, value)
+                .map_err(|error| format!("parent turn prompt: {error}"))?;
+            let after = facts::append(&*log, 0, facts::stored(prompted))
+                .await
+                .map_err(|error| format!("parent turn prompt: {error}"))?;
+            parent
+                .prompt(request)
+                .await
+                .map_err(|error| format!("parent turn: {error}"))?
+                .result()
+                .await
+                .map_err(|error| format!("parent turn result: {error}"))?;
+            let closed = facts::finished(PARENT_TURN, after, Outcome::Completed)
+                .map_err(|error| format!("parent turn close: {error}"))?;
+            if facts::append(&*log, after, closed).await.is_err() {
+                shared.unclosed.fetch_add(1, Ordering::AcqRel);
+            }
+            let child = parent
+                .fork(nanocode::ForkRequest::latest())
+                .await
+                .map_err(|error| format!("fork the facts-only parent: {error}"))?;
+            let id = child.0.session_id().to_owned();
+            shared.spawned.update(|spawned| *spawned = Some(id.clone()));
+            child
+        }
+        (Arm::Batch, false) => {
             let handle = host
                 .take()
                 .ok_or("the facts-only parent built no tools for its own session")?;
@@ -438,10 +484,10 @@ fn prompt_ids(bodies: &[String]) -> BTreeMap<u64, String> {
     ids
 }
 
-fn shared(rounds: &[u64], batch: bool, reopened_model: Option<Model>) -> Arc<Shared> {
+fn shared(rounds: &[u64], arm: Arm, reopened_model: Option<Model>) -> Arc<Shared> {
     Arc::new(Shared {
         rounds: rounds.to_vec(),
-        batch,
+        arm,
         reopened_model,
         spawned: Atom::default(),
         bodies: Atom::default(),
@@ -475,16 +521,22 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     if rounds.iter().any(|&rounds| rounds > 0) {
         run.cover("codex_children_tool_rounds");
     }
-    let batch = run.rng.below(2) == 0;
-    if batch {
-        run.cover("codex_children_batch");
+    let arm = match run.rng.below(ARMS) {
+        0 => Arm::Batch,
+        1 => Arm::Fork,
+        _ => Arm::Spawn,
+    };
+    match arm {
+        Arm::Batch => run.cover("codex_children_batch"),
+        Arm::Fork => run.cover("codex_children_fork"),
+        Arm::Spawn => {}
     }
     let reopened_model = (run.rng.below(2) == 0).then_some(Model::Sol);
     if reopened_model.is_some() {
         run.cover("codex_children_reopened_other_model");
     }
     let clock = Clock::new();
-    let reference = shared(&rounds, batch, reopened_model);
+    let reference = shared(&rounds, arm, reopened_model);
     finished(
         "the never-crashed child",
         epoch(
@@ -512,7 +564,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     let crashed = run.rng.range(1, turns - 1);
     let in_call = run.rng.below(2) == 0;
     let memory = Arc::new(MemoryGates::new());
-    let live = shared(&rounds, batch, reopened_model);
+    let live = shared(&rounds, arm, reopened_model);
     let (resumed_from, kept) = if in_call {
         run.cover("codex_children_crash_in_model_call");
         let held = first_turns[usize::try_from(crashed).expect("a turn index fits in usize")];

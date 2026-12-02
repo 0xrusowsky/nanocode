@@ -434,6 +434,13 @@ impl ExecutionConfig {
         self.policy = Some(ExecutionPolicyRecipe::PerAgent(factory));
     }
 
+    pub(crate) fn for_facts_child(&self) -> Self {
+        Self {
+            platform: self.platform.for_new_thread(),
+            policy: None,
+        }
+    }
+
     pub(crate) fn for_new_thread(
         &self,
         operation: &'static str,
