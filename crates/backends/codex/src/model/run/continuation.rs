@@ -109,6 +109,25 @@ impl ModelRun {
         let Some(steps) = &self.execution_steps else {
             return Ok(None);
         };
+        if steps
+            .facts()
+            .is_some_and(crate::durability::CodexFacts::keeps_only_facts)
+        {
+            if !steps.resumes_from_facts().await? {
+                return Ok(None);
+            }
+            let mut session = self.session.take().ok_or_else(|| {
+                NanocodeError::InvalidExecutionPolicy(
+                    "a facts-only Codex turn resumed without the session its facts rebuilt".into(),
+                )
+            })?;
+            session.validate_workspace(requested_workspace)?;
+            session.factory = session.factory.for_logical_turn(logical_turn);
+            session
+                .conversation
+                .prepare_request_policy(self.continuation_policy());
+            return Ok(Some((session, ExecutionPhase::Generate)));
+        }
         let Some((mut saved, history, prefix)) = steps.continuation::<CurrentExecution>().await?
         else {
             return Ok(None);

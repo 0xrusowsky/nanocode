@@ -31,6 +31,7 @@ use crate::{
 mod context;
 mod extract;
 mod facts;
+mod facts_only;
 mod fold;
 mod format;
 mod registration;
@@ -46,6 +47,11 @@ const MAINTENANCE_KINDS: &[&str] = &["standalone_compaction"];
 
 impl<F> DurableAgentExt for CodexBuilder<F> {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
+        if state.facts_only()
+            && let Some(log) = state.facts()
+        {
+            return facts_only::keep_only_facts(self, &state, log).await;
+        }
         let state_id = state.state_id().to_owned();
         let (owner, checkpoint) = state
             .acquire_agent_with_initial(InitialSettings {
@@ -997,8 +1003,7 @@ impl LazyExecution {
                             .logs_facts()
                             .await
                             .map_err(nanocode_durability::agent_store_error)?;
-                        let facts =
-                            CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
+                        let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
                         if let Some(payload) = based.as_ref().filter(|_| !logged) {
                             import_payload(&facts, &owner, &record.session_id, payload).await?;
                         }

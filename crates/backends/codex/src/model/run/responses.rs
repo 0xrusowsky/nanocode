@@ -75,6 +75,7 @@ impl ModelRun {
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
+        workspace: &str,
         conversation: &ConversationState,
         factory: &ResponsesAttemptFactory,
         admitted: Option<crate::agent::ExecutionStep<RecordedModelResult>>,
@@ -164,6 +165,12 @@ impl ModelRun {
                                 "a Codex render template does not encode: {error}"
                             ))
                         })?,
+                    context: facts.keeps_only_facts().then(|| {
+                        (
+                            workspace.to_owned(),
+                            (*conversation.canonical_context).clone(),
+                        )
+                    }),
                 },
             )
             .await?;

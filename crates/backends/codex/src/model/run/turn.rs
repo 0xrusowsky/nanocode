@@ -981,6 +981,7 @@ impl ModelRun {
             } = self
                 .perform_model_call(
                     call_index,
+                    &session.workspace,
                     &session.conversation,
                     &session.factory,
                     admitted,

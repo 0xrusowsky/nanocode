@@ -10,6 +10,8 @@ pub enum Mutation {
     SamplingSteerPreemptsCell,
     ToolSteerWaits,
     ExtractUnshifted,
+    FactsResumeExecutes,
+    FactsTurnUnseeded,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

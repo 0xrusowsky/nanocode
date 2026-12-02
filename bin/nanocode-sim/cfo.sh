@@ -285,6 +285,8 @@ default_table='
 1 canary_steer_carry_pass_end_skips_steer_read canary:8 --scenario steer_carry --mutation pass_end_skips_steer_read
 1 canary_codex_sampling_steer_preempts_cell canary:8 --scenario steer_carry --mutation codex_sampling_steer_preempts_cell
 1 canary_codex_tool_steer_waits canary:8 --scenario steer_carry --mutation codex_tool_steer_waits
+1 canary_codex_facts_resume_executes canary:16 --scenario steer_carry --mutation codex_facts_resume_executes
+1 canary_codex_facts_turn_unseeded canary:16 --scenario steer_carry --mutation codex_facts_turn_unseeded
 4 request_close pass --scenario request_close
 2 request_close_twice pass --scenario request_close --twice
 1 canary_request_close_owned_request_held canary:8 --scenario request_close --mutation owned_request_held

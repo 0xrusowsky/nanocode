@@ -1049,6 +1049,16 @@ pub struct RenderTemplate {
 }
 
 impl RenderTemplate {
+    #[must_use]
+    pub fn prompt_cache_key(&self) -> &str {
+        &self.prompt_cache_key
+    }
+
+    #[must_use]
+    pub const fn stores(&self) -> bool {
+        self.store
+    }
+
     pub fn resolve(
         config: &ModelConfig,
         model: crate::client::Model,

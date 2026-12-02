@@ -108,6 +108,11 @@ pub trait ExecutionPolicy: Send + Sync {
         false
     }
 
+    #[doc(hidden)]
+    fn logical_turn(&self) -> Option<(u64, Option<String>)> {
+        None
+    }
+
     fn branch(&self, _child: &crate::SessionInfo) -> Result<Option<Arc<dyn ExecutionPolicy>>> {
         Ok(None)
     }
@@ -803,6 +808,12 @@ impl Execution {
             .is_some_and(|policy| policy.commits_initial())
     }
 
+    pub(crate) fn logical_turn(&self) -> Option<(u64, Option<String>)> {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.logical_turn())
+    }
+
     pub(crate) async fn commit_initial_checkpoint(
         &self,
         checkpoint: Option<&CommittedSession>,
@@ -986,6 +997,14 @@ impl ExecutionSteps {
 
     pub(crate) fn facts(&self) -> Option<&crate::durability::CodexFacts> {
         self.policy.facts()
+    }
+
+    pub(crate) async fn resumes_from_facts(&self) -> Result<bool> {
+        Ok(self
+            .policy
+            .continuation(self.operation_id.clone())
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn continuation<T: DeserializeOwned>(

@@ -40,6 +40,8 @@ const FIRST_REQUEST: &str = "turn-first";
 const NEXT_REQUEST: &str = "turn-next";
 const AGAIN_REQUEST: &str = "turn-again";
 const OTHER_REQUEST: &str = "turn-other";
+const FACTS_TURN: &str = "NEXTTURN facts-only";
+const TURN_ID_KEY: &str = "turn_id";
 const CRASH_AFTER: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(5);
 const EPOCHS_MAX: u64 = 4;
@@ -58,10 +60,12 @@ pub enum CarryMutation {
     PassEndSkipsSteerRead,
     CodexSamplingSteerPreemptsCell,
     CodexToolSteerWaits,
+    CodexFactsResumeExecutes,
+    CodexFactsTurnUnseeded,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -74,6 +78,8 @@ impl CarryMutation {
         Self::PassEndSkipsSteerRead,
         Self::CodexSamplingSteerPreemptsCell,
         Self::CodexToolSteerWaits,
+        Self::CodexFactsResumeExecutes,
+        Self::CodexFactsTurnUnseeded,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -96,6 +102,8 @@ impl CarryMutation {
             Self::PassEndSkipsSteerRead => "pass_end_skips_steer_read",
             Self::CodexSamplingSteerPreemptsCell => "codex_sampling_steer_preempts_cell",
             Self::CodexToolSteerWaits => "codex_tool_steer_waits",
+            Self::CodexFactsResumeExecutes => "codex_facts_resume_executes",
+            Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
         }
     }
 
@@ -114,7 +122,9 @@ impl CarryMutation {
             | Self::SteerWaitsRound
             | Self::PassEndSkipsSteerRead
             | Self::CodexSamplingSteerPreemptsCell
-            | Self::CodexToolSteerWaits => nanocode_durability::sim::Mutation::None,
+            | Self::CodexToolSteerWaits
+            | Self::CodexFactsResumeExecutes
+            | Self::CodexFactsTurnUnseeded => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -132,6 +142,12 @@ impl CarryMutation {
             }
             Self::CodexToolSteerWaits => nanocode_backend_codex::sim::Mutation::ToolSteerWaits,
             Self::CodexExtractUnshifted => nanocode_backend_codex::sim::Mutation::ExtractUnshifted,
+            Self::CodexFactsResumeExecutes => {
+                nanocode_backend_codex::sim::Mutation::FactsResumeExecutes
+            }
+            Self::CodexFactsTurnUnseeded => {
+                nanocode_backend_codex::sim::Mutation::FactsTurnUnseeded
+            }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
     }
@@ -527,10 +543,12 @@ async fn carry_turn(
     mutation: CarryMutation,
     request_id: &str,
     hang: bool,
+    receipts: bool,
 ) -> Result<(), String> {
     wire.plan(&[false]);
     wire.hang.store(hang, Ordering::Release);
     let request = match mutation {
+        _ if !receipts => PromptRequest::new(format!("{FACTS_TURN} {request_id}")),
         CarryMutation::None
         | CarryMutation::CodexFactDropped
         | CarryMutation::CodexRenderTurnDropped
@@ -539,7 +557,9 @@ async fn carry_turn(
         | CarryMutation::SteerWaitsRound
         | CarryMutation::PassEndSkipsSteerRead
         | CarryMutation::CodexSamplingSteerPreemptsCell
-        | CarryMutation::CodexToolSteerWaits => {
+        | CarryMutation::CodexToolSteerWaits
+        | CarryMutation::CodexFactsResumeExecutes
+        | CarryMutation::CodexFactsTurnUnseeded => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -830,7 +850,8 @@ async fn epoch_work(
         .map(|parts| Arc::clone(&parts.gate));
     let runtime = runtime(case.backend, wire, store.clone(), gate)?;
     let at = *seen.stage.get();
-    let agent = open(&runtime, case.backend, at == Stage::Fresh).await?;
+    let receipts = case.store != Store::FactsLog;
+    let agent = open(&runtime, case.backend, at == Stage::Fresh || !receipts).await?;
     if at == Stage::Fresh {
         first_turn(&agent, wire, case.first).await?;
         if let Some(parts) = &parts {
@@ -844,7 +865,7 @@ async fn epoch_work(
     }
     if case.store == Store::PrunedKv {
         plain_turn(&agent, wire).await?;
-        if let Err(error) = carry_turn(&agent, wire, mutation, NEXT_REQUEST, false).await {
+        if let Err(error) = carry_turn(&agent, wire, mutation, NEXT_REQUEST, false, true).await {
             seen.refused.set(Some(error));
         }
         seen.stage.set(Stage::Done);
@@ -853,10 +874,10 @@ async fn epoch_work(
     if *seen.stage.get() != Stage::Again {
         let hang = case.crash == Crash::WhileCarrying && *seen.stage.get() == Stage::BetweenTurns;
         seen.stage.set(Stage::Carrying);
-        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang).await?;
+        carry_turn(&agent, wire, mutation, NEXT_REQUEST, hang, receipts).await?;
         seen.stage.set(Stage::Again);
     }
-    carry_turn(&agent, wire, mutation, AGAIN_REQUEST, false).await?;
+    carry_turn(&agent, wire, mutation, AGAIN_REQUEST, false, receipts).await?;
     seen.stage.set(Stage::Done);
     Ok(())
 }
@@ -981,6 +1002,41 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         ));
         return (run, calls);
     }
+    if case.store == Store::FactsLog {
+        let marks = [
+            STEER_MARK.to_owned(),
+            "FIRSTTURN".to_owned(),
+            format!("{FACTS_TURN} {NEXT_REQUEST}\""),
+            format!("{FACTS_TURN} {AGAIN_REQUEST}\""),
+        ];
+        for mark in marks {
+            let most = wire.bodies.read(|bodies| {
+                bodies
+                    .iter()
+                    .map(|(body, _)| body.matches(&mark).count())
+                    .max()
+                    .unwrap_or(0)
+            });
+            if most > 1 {
+                run.wrong.push(format!(
+                    "a facts-only session's model request held {mark} {most} times"
+                ));
+            }
+        }
+        let turns = wire.bodies.read(|bodies| {
+            bodies
+                .iter()
+                .filter_map(|(body, _)| logical_turn(body))
+                .collect::<Vec<_>>()
+        });
+        if let Some(pair) = turns.windows(2).find(|pair| pair[1] < pair[0]) {
+            run.wrong.push(format!(
+                "a facts-only session sent logical turn {} after turn {}",
+                pair[1], pair[0]
+            ));
+        }
+        return (run, calls);
+    }
     let expected = Some(Some(case.first != First::Unread));
     let before = *seen.first_read.get();
     if before != expected {
@@ -1032,6 +1088,15 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             .push(format!("after the carrying turns steer_read was {after:?}"));
     }
     (run, calls)
+}
+
+fn logical_turn(body: &str) -> Option<u64> {
+    let start = body.find(TURN_ID_KEY)? + TURN_ID_KEY.len();
+    let id = body[start..]
+        .trim_start_matches(['\\', '"', ':'])
+        .split(['\\', '"'])
+        .next()?;
+    id.rsplit(':').next()?.parse().ok()
 }
 
 async fn facts_only_parts(

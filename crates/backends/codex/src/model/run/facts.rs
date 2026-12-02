@@ -61,6 +61,7 @@ struct Synced {
     kept: usize,
     ready: bool,
     render: (bool, bool),
+    context: bool,
 }
 
 pub(super) struct FactRequest {
@@ -69,6 +70,7 @@ pub(super) struct FactRequest {
     pub(super) prefix: Arc<[ResponseItem]>,
     pub(super) sent: ResponseHistory,
     pub(super) render: Option<(RenderTemplate, u64)>,
+    pub(super) context: Option<(String, ResponseItem)>,
     pub(super) turn: String,
 }
 
@@ -79,12 +81,13 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         prefix,
         sent,
         render,
+        context,
         turn,
     } = request;
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
-    let (synced, template, prefix, sent, render) = facts
+    let (synced, template, prefix, sent, render, context) = facts
         .read(move |fold| {
             let items = sent.iter().collect::<Vec<_>>();
             let history = fold.history();
@@ -106,18 +109,24 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 to: history.len(),
                 kept,
                 ready: fold.ready(),
-                render: render.as_ref().map_or((false, false), |(_, encoded, turn)| {
-                    let held = fold.rendered_template();
-                    (
-                        held.is_none_or(|(held, _)| {
-                            serde_json::to_string(held).ok().as_deref() != Some(encoded.get())
-                        }),
-                        held.is_none_or(|(_, held)| held != *turn),
-                    )
+                render: render
+                    .as_ref()
+                    .map_or((false, false), |(_, encoded, turn)| {
+                        let held = fold.rendered_template();
+                        (
+                            held.is_none_or(|(held, _)| {
+                                serde_json::to_string(held).ok().as_deref() != Some(encoded.get())
+                            }),
+                            held.is_none_or(|(_, held)| held != *turn),
+                        )
+                    }),
+                context: context.as_ref().is_some_and(|(workspace, item)| {
+                    fold.context()
+                        .is_none_or(|(held, context)| held != workspace || !same(context, item))
                 }),
             };
             drop(items);
-            (synced, template, prefix, sent, render)
+            (synced, template, prefix, sent, render, context)
         })
         .await?;
     let sent = sent.iter().collect::<Vec<_>>();
@@ -134,6 +143,17 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 facts,
                 &turn,
                 CodexDecision::Prefix(prefix.to_vec()),
+            )?)
+            .await?;
+    }
+    if synced.context
+        && let Some((workspace, item)) = context
+    {
+        facts
+            .commit(decided(
+                facts,
+                &turn,
+                CodexDecision::Context { workspace, item },
             )?)
             .await?;
     }
@@ -243,10 +263,11 @@ pub(super) async fn fact_result(
         return Ok(());
     };
     let id = completed.call_id.clone();
+    let only = facts.keeps_only_facts();
     let open = facts
         .read(move |fold| {
             fold.open_call(&id)
-                .is_some_and(|call| call.intended && !call.output)
+                .is_some_and(|call| (call.intended || only) && !call.output)
         })
         .await?;
     if !open {

@@ -358,6 +358,40 @@ impl fmt::Debug for SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a facts-only session names each field its fold holds"
+    )]
+    pub(crate) fn from_facts(
+        model: String,
+        lineage_id: String,
+        prompt_cache_key: String,
+        workspace: String,
+        request_prefix: Option<Arc<[ResponseItem]>>,
+        canonical_context: ResponseItem,
+        history: ResponseHistory,
+        client_authored: std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self {
+            version: SESSION_SNAPSHOT_VERSION,
+            model,
+            lineage_id,
+            prompt_cache_key,
+            workspace,
+            base_instructions: None,
+            request_prefix,
+            canonical_context,
+            history,
+            client_authored,
+            context_snapshot: None,
+            context_usage: None,
+            reasoning: crate::reasoning::ReasoningState::default(),
+            thinking: None,
+            service_tier: None,
+            reasoning_mode: None,
+        }
+    }
+
     pub(crate) const fn shared_history(&self) -> &ResponseHistory {
         &self.history
     }

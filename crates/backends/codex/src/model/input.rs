@@ -109,6 +109,8 @@ pub(in crate::model) fn host_context(instructions: String) -> ResponseItem {
     item
 }
 
+pub(crate) const UNKNOWN_OUTCOME: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
+
 pub(crate) fn custom_tool_output(call_id: String, output: ToolOutputBody) -> ResponseItem {
     ResponseItem::custom_tool_output(call_id, None, function_output(output))
 }
@@ -125,7 +127,7 @@ pub(crate) fn function_tool_output(call_id: String, output: ToolOutputBody) -> R
     ResponseItem::function_call_output(call_id, function_output(output))
 }
 
-pub(in crate::model) fn tool_search_output(call_id: String, tools: Vec<Value>) -> ResponseItem {
+pub(crate) fn tool_search_output(call_id: String, tools: Vec<Value>) -> ResponseItem {
     ResponseItem::ToolSearchOutput {
         id: None,
         call_id: Some(call_id.into_boxed_str()),
