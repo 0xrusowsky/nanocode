@@ -34,6 +34,8 @@ pub(crate) const TOOL: &str = "hold";
 const COMPACTION_TRIGGER: &str = "\"type\":\"compaction_trigger\"";
 const SET_THINKING: Thinking = Thinking::High;
 const SET_EFFORT: &str = "\"effort\":\"high\"";
+const OPEN_THINKING: Thinking = Thinking::Low;
+const OPEN_EFFORT: &str = "\"effort\":\"low\"";
 const SIDE_QUESTION: &str = "SIDEQUESTION which ledger";
 const CUSTOM_MODEL: &str = "sim-custom";
 const LONG_RESULT: &str = "held ledger line ";
@@ -78,10 +80,11 @@ pub enum CarryMutation {
     CodexResultUntruncated,
     CodexFactsRedispatches,
     CodexFactsRoundUnreplayed,
+    CodexFoldedSettingsOverride,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -103,6 +106,7 @@ impl CarryMutation {
         Self::CodexResultUntruncated,
         Self::CodexFactsRedispatches,
         Self::CodexFactsRoundUnreplayed,
+        Self::CodexFoldedSettingsOverride,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -134,6 +138,7 @@ impl CarryMutation {
             Self::CodexResultUntruncated => "codex_result_untruncated",
             Self::CodexFactsRedispatches => "codex_facts_redispatches",
             Self::CodexFactsRoundUnreplayed => "codex_facts_round_unreplayed",
+            Self::CodexFoldedSettingsOverride => "codex_folded_settings_override",
         }
     }
 
@@ -161,7 +166,8 @@ impl CarryMutation {
             | Self::CodexContinuationUnrestored
             | Self::CodexResultUntruncated
             | Self::CodexFactsRedispatches
-            | Self::CodexFactsRoundUnreplayed => nanocode_durability::sim::Mutation::None,
+            | Self::CodexFactsRoundUnreplayed
+            | Self::CodexFoldedSettingsOverride => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -205,6 +211,9 @@ impl CarryMutation {
             }
             Self::CodexFactsRoundUnreplayed => {
                 nanocode_backend_codex::sim::Mutation::FactsRoundUnreplayed
+            }
+            Self::CodexFoldedSettingsOverride => {
+                nanocode_backend_codex::sim::Mutation::FoldedSettingsOverride
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -578,6 +587,7 @@ async fn open(
     backend: Backend,
     fresh: bool,
     stored: bool,
+    thinking: Option<Thinking>,
 ) -> Result<nanocode::Agent, String> {
     let opened = if fresh {
         let spawn = runtime.spawn().session_id(SESSION);
@@ -590,11 +600,15 @@ async fn open(
                     .await
             }
             Backend::Codex => {
-                spawn
+                let spawn = spawn
                     .backend::<nanocode::Codex>()
-                    .model(codex_model(stored))
-                    .build()
-                    .await
+                    .model(codex_model(stored));
+                match thinking {
+                    Some(thinking) => spawn.thinking(thinking),
+                    None => spawn,
+                }
+                .build()
+                .await
             }
         }
     } else {
@@ -686,7 +700,8 @@ async fn carry_turn(
         | CarryMutation::CodexContinuationUnrestored
         | CarryMutation::CodexResultUntruncated
         | CarryMutation::CodexFactsRedispatches
-        | CarryMutation::CodexFactsRoundUnreplayed => {
+        | CarryMutation::CodexFactsRoundUnreplayed
+        | CarryMutation::CodexFoldedSettingsOverride => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -974,6 +989,7 @@ struct Seen {
     stage: Atom<Stage>,
     first_read: Atom<Option<Option<bool>>>,
     refused: Atom<Option<String>>,
+    explicit_from: Atom<Option<usize>>,
 }
 
 async fn epoch_work(
@@ -982,6 +998,7 @@ async fn epoch_work(
     wire: &Arc<Wire>,
     media: &Media,
     seen: &Seen,
+    explicit: bool,
 ) -> Result<(), String> {
     let (store, parts) = media.open(case.store).await?;
     let gate = parts
@@ -1003,11 +1020,17 @@ async fn epoch_work(
     wire.long
         .store(case.store.facts_only() && !imaged, Ordering::Release);
     wire.image.store(imaged, Ordering::Release);
+    let reopened = explicit && at != Stage::Fresh;
+    if reopened && seen.explicit_from.get().is_none() {
+        seen.explicit_from
+            .set(Some(wire.bodies.read(|bodies| bodies.len())));
+    }
     let agent = open(
         &runtime,
         case.backend,
         at == Stage::Fresh || !receipts,
         case.store == Store::FactsStored,
+        reopened.then_some(OPEN_THINKING),
     )
     .await?;
     if at == Stage::Fresh {
@@ -1124,7 +1147,9 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         stage: Atom::new(Stage::Fresh),
         first_read: Atom::new(None),
         refused: Atom::new(None),
+        explicit_from: Atom::new(None),
     };
+    let explicit = case.store == Store::FactsLog && seed % 2 == 1;
     let mut run = Run::default();
     let label = format!(
         "steer_carry {:?} {:?} {:?} {:?}",
@@ -1136,7 +1161,7 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             seed,
             &clock,
             &format!("{label} {number}"),
-            epoch_work(case, mutation, &wire, &media, &seen),
+            epoch_work(case, mutation, &wire, &media, &seen, explicit),
         );
         match (ended, result) {
             (Ended::Finished, Some(Ok(()))) if *seen.stage.get() == Stage::Done => break,
@@ -1267,9 +1292,11 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
                 "{restarted} requests of a stored facts-only session sent its whole history instead of continuing"
             ));
         }
+        let opened = seen.explicit_from.get().unwrap_or(usize::MAX);
         let unset = wire.bodies.read(|bodies| {
             bodies
                 .iter()
+                .take(opened)
                 .skip_while(|(body, _)| !body.contains(COMPACTION_TRIGGER))
                 .filter(|(body, _)| !body.contains(SET_EFFORT))
                 .count()
@@ -1277,6 +1304,18 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
         if unset > 0 {
             run.wrong.push(format!(
                 "{unset} facts-only requests after the session set its thinking to {SET_THINKING:?} sent another effort"
+            ));
+        }
+        let unopened = wire.bodies.read(|bodies| {
+            bodies
+                .iter()
+                .skip(opened)
+                .filter(|(body, _)| !body.contains(OPEN_EFFORT))
+                .count()
+        });
+        if unopened > 0 {
+            run.wrong.push(format!(
+                "{unopened} facts-only requests after a reopen that asked for thinking {OPEN_THINKING:?} sent another effort"
             ));
         }
         if let Some(pair) = turns

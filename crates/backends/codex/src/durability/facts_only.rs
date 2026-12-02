@@ -153,10 +153,7 @@ pub(super) async fn keep_only_facts<F>(
         Some(resumed) => {
             builder = builder.resume_native_snapshot(resumed.snapshot);
             if let Some(settings) = resumed.settings {
-                builder = builder
-                    .thinking(settings.thinking)
-                    .service_tier(settings.service_tier)
-                    .reasoning_mode(settings.reasoning_mode);
+                builder = builder.folded_settings(settings);
             }
             (resumed.open, resumed.logical_turn, resumed.round)
         }

@@ -440,6 +440,26 @@ impl<F> CodexBuilder<F> {
         self
     }
 
+    pub(crate) fn folded_settings(mut self, settings: crate::durability::Settings) -> Self {
+        let folded = crate::sim::mutated(crate::sim::Mutation::FoldedSettingsOverride);
+        if folded || self.config.thinking == self.config.model.default_thinking() {
+            self = self.thinking(settings.thinking);
+        }
+        if folded
+            || !self.service_tier_explicit
+            || self.config.service_tier == ServiceTier::Standard
+        {
+            self = self.service_tier(settings.service_tier);
+        }
+        if folded
+            || !self.reasoning_mode_explicit
+            || self.config.reasoning_mode == ReasoningMode::default()
+        {
+            self = self.reasoning_mode(settings.reasoning_mode);
+        }
+        self
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn initial_settings(

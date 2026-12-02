@@ -291,6 +291,7 @@ default_table='
 1 canary_codex_compaction_unclassified canary:16 --scenario steer_carry --mutation codex_compaction_unclassified
 1 canary_codex_compaction_turn_uncounted canary:16 --scenario steer_carry --mutation codex_compaction_turn_uncounted
 1 canary_codex_settings_unrestored canary:16 --scenario steer_carry --mutation codex_settings_unrestored
+1 canary_codex_folded_settings_override canary:16 --scenario steer_carry --mutation codex_folded_settings_override
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
 1 canary_codex_facts_redispatches canary:16 --scenario steer_carry --mutation codex_facts_redispatches
