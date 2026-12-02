@@ -126,6 +126,19 @@ pub struct ClaudeFold {
     code_calls: CodeCalls,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     continuing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answered: Option<Answered>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rapid: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rounds: u8,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+struct Answered {
+    at: usize,
+    tools: bool,
+    tokens: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -133,7 +146,7 @@ struct Open {
     turn: String,
     calls: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
-    start: usize,
+    anchor: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -152,6 +165,8 @@ pub struct Lasting {
     tasks: Option<Value>,
     #[serde(default, skip_serializing_if = "CodeCalls::is_empty")]
     code_calls: CodeCalls,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rapid: u8,
 }
 
 pub(crate) struct Restored {
@@ -162,6 +177,8 @@ pub(crate) struct Restored {
     pub(crate) open: Option<(String, u32)>,
     pub(crate) model: Option<String>,
     pub(crate) summary: Option<String>,
+    pub(crate) tokens: u64,
+    pub(crate) settled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -287,6 +304,7 @@ const fn is_thinking(block: &ContentBlock) -> bool {
 }
 
 const SUMMARY_SEPARATOR: &str = "\n\n";
+const SETTLED_ROUND: usize = 2;
 
 fn summarized(summary: &str, messages: Vec<Message>) -> Vec<Message> {
     let mut packed = vec![Message::text(
@@ -533,6 +551,11 @@ impl ClaudeFold {
                 .as_ref()
                 .map(|template| template.request.model.clone()),
             summary: self.summary(),
+            tokens: self.answered.map_or(0, |answered| answered.tokens),
+            settled: matches!(self.phase, Phase::Ready)
+                && self.answered.is_some_and(|answered| {
+                    answered.tools && self.messages.len() == answered.at + SETTLED_ROUND
+                }),
         }
     }
 
@@ -556,11 +579,12 @@ impl ClaudeFold {
             .map(str::to_owned)
     }
 
-    pub(crate) fn lasting(&self) -> Lasting {
+    pub(crate) fn lasting(&self, rapid: u8) -> Lasting {
         if crate::sim::mutated(crate::sim::Mutation::CompactionForgetsLasting) {
             return Lasting::default();
         }
         Lasting {
+            rapid,
             inputs: self.inputs.clone(),
             nested: self.nested.clone(),
             abandoned: self.abandoned.clone(),
@@ -580,15 +604,19 @@ impl ClaudeFold {
             course,
             tasks,
             code_calls,
+            rapid,
         } = lasting;
+        self.rapid = rapid;
+        self.rounds = 0;
         self.inputs = inputs;
         self.nested = nested;
         self.abandoned = abandoned;
-        self.open = open.map(|open| Open { start: 0, ..open });
+        self.open = open;
         self.course = course;
         self.tasks = tasks;
         self.code_calls = code_calls;
         self.continuing = true;
+        self.answered = None;
     }
 
     fn estimate(&self, messages: &[&Message]) -> u64 {
@@ -598,6 +626,21 @@ impl ClaudeFold {
                     .to_string(),
             )
         })
+    }
+
+    fn context(&self) -> u64 {
+        match self.answered {
+            Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
+                let last = self.messages.last().and_then(Kept::message);
+                answered.tokens.saturating_add(last.map_or(0, |last| {
+                    serde_json::to_string(last)
+                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json))
+                }))
+            }
+            Some(answered) => answered.tokens,
+            None if self.continuing => self.context_tokens(&self.messages),
+            None => 0,
+        }
     }
 
     fn context_tokens(&self, kept: &[Kept]) -> u64 {
@@ -715,7 +758,7 @@ impl ClaudeFold {
                 self.open = Some(Open {
                     turn: input.turn.clone(),
                     calls: 0,
-                    start: self.messages.len(),
+                    anchor: self.context(),
                 });
             }
             return self.backend(seq, &decision);
@@ -767,6 +810,20 @@ impl ClaudeFold {
         match std::mem::take(&mut self.phase) {
             Phase::Ready => {
                 self.continuing = false;
+                self.rounds = self.rounds.saturating_add(1);
+                let usage = &response.usage;
+                self.answered = Some(Answered {
+                    at: self.messages.len(),
+                    tools: response
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. })),
+                    tokens: usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_input_tokens)
+                        .saturating_add(usage.cache_creation_input_tokens)
+                        .saturating_add(usage.output_tokens),
+                });
                 if let Some(open) = &mut self.open
                     && open.turn == out.turn
                 {
@@ -1421,6 +1478,9 @@ pub(crate) struct Standing {
     pub(crate) effort_pin: crate::agent::EffortPin,
     pub(crate) active_context_tokens: Option<u64>,
     pub(crate) tokens_anchor: u64,
+    pub(crate) suppressed: bool,
+    pub(crate) rapid_compactions: u8,
+    pub(crate) rounds_since_compaction: u8,
     pub(crate) tasks: Option<Value>,
     pub(crate) code_rounds: Vec<Value>,
     pub(crate) code_omitted: u64,
@@ -1441,13 +1501,18 @@ impl ClaudeFold {
         Standing {
             course: self.course.clone(),
             effort_pin,
-            active_context_tokens: crate::sim::mutated(
-                crate::sim::Mutation::ResumeEstimatesContext,
-            )
-            .then(|| self.context_tokens(&self.messages)),
-            tokens_anchor: self.open.as_ref().map_or(0, |open| {
-                self.context_tokens(self.messages.get(..open.start).unwrap_or_default())
-            }),
+            active_context_tokens: match (
+                crate::sim::mutated(crate::sim::Mutation::ResumeEstimatesContext),
+                &self.open,
+            ) {
+                (true, _) => Some(self.context_tokens(&self.messages)),
+                (false, None) => Some(self.context()),
+                (false, Some(_)) => None,
+            },
+            tokens_anchor: self.open.as_ref().map_or(0, |open| open.anchor),
+            suppressed: self.continuing,
+            rapid_compactions: self.rapid,
+            rounds_since_compaction: self.rounds,
             tasks: self.tasks.clone(),
             code_rounds: self.code_calls.rounds.iter().cloned().collect(),
             code_omitted: self.code_calls.omitted,

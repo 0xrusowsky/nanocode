@@ -568,8 +568,15 @@ fn open_round(request: &[u8]) -> bool {
         body["messages"]
             .as_array()
             .and_then(|messages| messages.last())
-            .is_some_and(|last| last["role"] == "assistant")
+            .is_some_and(|last| last["role"] == "assistant" || round_results(last))
     })
+}
+
+fn round_results(message: &Value) -> bool {
+    message["role"] == "user"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
+        })
 }
 
 fn compacted(request: &[u8]) -> bool {

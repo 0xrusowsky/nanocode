@@ -22,6 +22,8 @@ impl ClaudeBuilder {
             container,
             model,
             summary,
+            tokens,
+            settled,
             ..
         } = restored;
         let summary = match summary {
@@ -31,21 +33,35 @@ impl ClaudeBuilder {
             }
             None => String::new(),
         };
-        let unresolved = match (
-            round.iter().any(|(_, result)| result.is_none()),
-            messages.last(),
-        ) {
-            (true, Some(assistant)) => Some(Box::new(MessageResponse {
+        let settled = settled && !crate::sim::mutated(crate::sim::Mutation::SettledRoundUnreplayed);
+        let replayed = match (round.iter().any(|(_, result)| result.is_none()), settled) {
+            (true, _) => messages.last(),
+            (false, true) => messages
+                .len()
+                .checked_sub(2)
+                .and_then(|at| messages.get(at)),
+            (false, false) => None,
+        };
+        let unresolved = match replayed {
+            Some(assistant) => Some(Box::new(MessageResponse {
                 id: previous_message_id.clone().unwrap_or_default(),
                 role: Role::Assistant,
                 model: model.unwrap_or_default(),
                 content: assistant.content.clone(),
                 stop_reason: Some(StopReason::ToolUse),
                 stop_details: None,
-                usage: Usage::default(),
+                usage: Usage {
+                    input_tokens: match crate::sim::mutated(
+                        crate::sim::Mutation::ResumeForgetsUsage,
+                    ) {
+                        true => 0,
+                        false => tokens,
+                    },
+                    ..Usage::default()
+                },
                 container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
             })),
-            _ => None,
+            None => None,
         };
         if !round.is_empty() {
             messages.push(Message::tool_results(
@@ -823,10 +839,14 @@ impl State {
             return;
         }
         for (definition, _) in self.dynamic_catalog() {
-            let admitted = cursor.template.tools.iter_mut().find_map(|tool| match tool {
-                ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
-                _ => None,
-            });
+            let admitted = cursor
+                .template
+                .tools
+                .iter_mut()
+                .find_map(|tool| match tool {
+                    ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
+                    _ => None,
+                });
             if let Some(admitted) = admitted {
                 cursor.dynamic_tool_names.insert(definition.name.clone());
                 *admitted = definition;
@@ -2015,12 +2035,13 @@ pub(super) async fn load_paged(
             for (message, record) in messages.iter().zip(records) {
                 match policy.load_records(vec![record]).await {
                     Ok(loaded) => {
-                        let [record] = <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
-                            recovery_error(format!(
-                                "loading a paged message returned {}",
-                                loaded.len()
-                            ))
-                        })?;
+                        let [record] =
+                            <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+                                recovery_error(format!(
+                                    "loading a paged message returned {}",
+                                    loaded.len()
+                                ))
+                            })?;
                         let json = record.json().map_err(provider_error)?;
                         kept.push(HistoryMessage::loaded(json).map_err(provider_error)?);
                     }
@@ -2369,10 +2390,7 @@ impl ToolIds {
         assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
     }
 
-    fn base_record(
-        &mut self,
-        admitted: &history::AdmittedIds,
-    ) -> Result<Option<EncodedPayload>> {
+    fn base_record(&mut self, admitted: &history::AdmittedIds) -> Result<Option<EncodedPayload>> {
         if matches!(self.base, BaseRecord::Stale) {
             let ids = admitted
                 .before(self.mark)
@@ -3542,6 +3560,9 @@ impl ClaudeBuilder {
             effort_pin,
             active_context_tokens,
             tokens_anchor,
+            suppressed,
+            rapid_compactions,
+            rounds_since_compaction,
             tasks,
             code_rounds,
             code_omitted,
@@ -3554,7 +3575,12 @@ impl ClaudeBuilder {
         if let Some(tokens) = active_context_tokens {
             conversation.active_context_tokens = tokens;
         }
-        conversation.tokens_anchor = tokens_anchor;
+        conversation.auto_compaction_suppressed |= suppressed;
+        conversation.rapid_compactions = rapid_compactions;
+        conversation.rounds_since_compaction = rounds_since_compaction;
+        if !crate::sim::mutated(crate::sim::Mutation::TokensAnchorUnrestored) {
+            conversation.tokens_anchor = tokens_anchor;
+        }
         conversation.tool_error_streak = course.tool_error_streak;
         conversation.code_calls = code_rounds
             .into_iter()

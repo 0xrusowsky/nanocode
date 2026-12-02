@@ -46,6 +46,9 @@ pub enum Mutation {
     RestoredOwnersHeld,
     ResumeEstimatesContext,
     AdmittedBaseKept,
+    SettledRoundUnreplayed,
+    TokensAnchorUnrestored,
+    ResumeForgetsUsage,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

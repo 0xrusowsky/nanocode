@@ -517,12 +517,20 @@ pub(super) fn summarize_locked<'a>(
         context.previous_message_id = Some(response.id.clone());
         context.summary = continued;
         context.recovery_notices.drain(..summarized_notices);
+        context.rapid_compactions = match mode {
+            CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
+                context.rapid_compactions.saturating_add(1)
+            }
+            CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
+            CompactionMode::Manual => 0,
+        };
+        context.rounds_since_compaction = 0;
         state
             .fact_compacted(
                 cursor.operation.as_deref().unwrap_or_default(),
                 &response,
                 &context.packed_messages(),
-                context.container.as_deref(),
+                (context.container.as_deref(), context.rapid_compactions),
             )
             .await?;
 
@@ -533,15 +541,6 @@ pub(super) fn summarize_locked<'a>(
         });
         context.active_context_tokens = estimate_text_tokens(&packed.to_string());
         context.auto_compaction_suppressed = true;
-
-        context.rapid_compactions = match mode {
-            CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
-                context.rapid_compactions.saturating_add(1)
-            }
-            CompactionMode::Automatic | CompactionMode::ContextRecovery => 1,
-            CompactionMode::Manual => 0,
-        };
-        context.rounds_since_compaction = 0;
         let outcome = state
             .lifecycle(
                 cursor,

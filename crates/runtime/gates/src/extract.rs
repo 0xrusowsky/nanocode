@@ -74,6 +74,13 @@ pub trait Extract: Send + Sync {
 const CONTENT: &str = "content";
 const USAGE: &str = "usage";
 const OUTPUT_TOKENS: &str = "output_tokens";
+const INPUT_TOKENS: &str = "input_tokens";
+const CONTEXT_TOKENS: [&str; 4] = [
+    INPUT_TOKENS,
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    OUTPUT_TOKENS,
+];
 const KIND: &str = "type";
 const TEXT_FIELDS: usize = 2;
 const COMPACTING: &str = "compacting";
@@ -175,10 +182,21 @@ impl Extract for Messages {
         let Some(Value::Array(content)) = envelope.remove(CONTENT) else {
             return Err("a model response has no content array".to_owned());
         };
-        let cost = envelope
-            .remove(USAGE)
-            .and_then(|usage| usage.get(OUTPUT_TOKENS).and_then(Value::as_u64))
-            .unwrap_or_default();
+        let usage = envelope.remove(USAGE);
+        let field = |name: &str| {
+            usage
+                .as_ref()
+                .and_then(|usage| usage.get(name).and_then(Value::as_u64))
+                .unwrap_or_default()
+        };
+        let cost = field(OUTPUT_TOKENS);
+        let context = CONTEXT_TOKENS
+            .iter()
+            .map(|name| field(name))
+            .fold(0_u64, u64::saturating_add);
+        if context > 0 {
+            envelope.insert(USAGE.to_owned(), json!({INPUT_TOKENS: context}));
+        }
         let mut blocks = Vec::with_capacity(content.len() + 1);
         blocks.push(Self::native(&Value::Object(envelope))?);
         for block in &content {
@@ -202,10 +220,9 @@ impl Extract for Messages {
             .map(|block| self.rendered(block))
             .collect::<Result<Vec<_>, _>>()?;
         envelope.insert(CONTENT.to_owned(), Value::Array(content));
-        envelope.insert(
-            USAGE.to_owned(),
-            json!({"input_tokens": 0, OUTPUT_TOKENS: 0}),
-        );
+        envelope
+            .entry(USAGE.to_owned())
+            .or_insert_with(|| json!({INPUT_TOKENS: 0, OUTPUT_TOKENS: 0}));
         serde_json::value::to_raw_value(&envelope).map_err(|error| error.to_string())
     }
 

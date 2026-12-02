@@ -684,6 +684,7 @@ pub(super) fn run_rounds<'a>(
                 conversation.recovery_notices.push(upgrade.notice);
             }
             let record = response.record;
+            let replayed = response.replayed;
             let mut response = response.message;
             let assistant = Message {
                 role: Role::Assistant,
@@ -1198,7 +1199,7 @@ pub(super) fn run_rounds<'a>(
             pending.push(assistant.clone());
             if has_tool_calls {
                 let results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
-                if state.escalation.is_some() && !conversation.escalated {
+                if state.escalation.is_some() && !conversation.escalated && !replayed {
                     for result in &results {
                         conversation.tool_error_streak = match result {
                             ContentBlock::ToolResult {
@@ -1292,6 +1293,7 @@ pub(super) fn run_rounds<'a>(
 
                 if let Some(escalation) = &state.escalation
                     && !conversation.escalated
+                    && !replayed
                     && state.lineage.root_session_id == state.session_id
                     && escalation.trigger.due(
                         conversation.tool_error_streak,

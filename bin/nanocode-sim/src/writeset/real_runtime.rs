@@ -48,7 +48,7 @@ pub const COVERAGE: &[&str] = &[
     "runtime_not_dispatched",
     "runtime_crash_after_run",
     "runtime_compacted_mid_turn",
-    "runtime_compaction_redecided",
+    "runtime_compaction_resumed",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,9 +60,10 @@ pub enum Mutation {
     FoldResumeReadmits,
     CompactionIgnored,
     ResumeEstimatesContext,
+    ResumeForgetsUsage,
 }
 
-pub const ALL: [Mutation; 7] = [
+pub const ALL: [Mutation; 8] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -70,6 +71,7 @@ pub const ALL: [Mutation; 7] = [
     Mutation::FoldResumeReadmits,
     Mutation::CompactionIgnored,
     Mutation::ResumeEstimatesContext,
+    Mutation::ResumeForgetsUsage,
 ];
 
 impl Mutation {
@@ -78,6 +80,7 @@ impl Mutation {
             Self::ExecUngated => "runtime_exec_ungated",
             Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
             Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
+            Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -92,7 +95,7 @@ impl Mutation {
             | Self::RecoverSkipped
             | Self::ExecUngated
             | Self::ResumeEstimatesContext => Invariant::D3,
-            Self::FoldResumeReadmits => Invariant::D5,
+            Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
             Self::CompactionIgnored => Invariant::D7,
         }
     }
@@ -103,7 +106,10 @@ impl Mutation {
             Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
             Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
-            Self::ExecUngated | Self::FoldResumeReadmits | Self::ResumeEstimatesContext => {
+            Self::ExecUngated
+            | Self::FoldResumeReadmits
+            | Self::ResumeEstimatesContext
+            | Self::ResumeForgetsUsage => {
                 nanocode_gates::sim::Mutation::None
             }
         }
@@ -113,6 +119,7 @@ impl Mutation {
         match self {
             Self::FoldResumeReadmits => nanocode::claude::sim::Mutation::FoldResumeReadmits,
             Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
+            Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -816,6 +823,21 @@ fn judge_effects(
     unknown
 }
 
+fn ends_in_round(request: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(request).is_ok_and(|body| {
+        body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| {
+                last["role"] == "user"
+                    && last["content"].as_array().is_some_and(|blocks| {
+                        !blocks.is_empty()
+                            && blocks.iter().all(|block| block["type"] == "tool_result")
+                    })
+            })
+    })
+}
+
 fn judge_render(
     run: &mut Run,
     expected: Option<&[u8]>,
@@ -826,6 +848,7 @@ fn judge_render(
     if !rerun
         && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
         && String::from_utf8_lossy(expected).contains(&prompt(*turn))
+        && !ends_in_round(expected)
     {
         run.checked(Invariant::D5);
         if expected != first.as_bytes() {
@@ -1009,6 +1032,7 @@ fn trial(
     )?;
     let stored: u64 = context.iter().map(|gate| gate.len() as u64).sum();
     let reads = memory.reads();
+    let before = shared.compactions.load(Ordering::Acquire);
     let reopened = CrashGates::new(Arc::clone(&memory), Crash::Never, &shared);
     let existing = finished(
         &format!(
@@ -1076,8 +1100,17 @@ fn trial(
         run.cover("runtime_receipt_recovered");
     }
     let redecided = plan.compact.filter(|_| compacted.is_none());
-    if redecided.is_some() {
-        run.cover("runtime_compaction_redecided");
+    if plan.compact.is_some() && shared.compactions.load(Ordering::Acquire) > before {
+        run.cover("runtime_compaction_resumed");
+    }
+    if let Some((turn, round)) = redecided {
+        run.checked(Invariant::D5);
+        run.fail(
+            Invariant::D5,
+            format!(
+                "runtime: the crash-free session compacts after turn {turn} round {round}, the reopened one never does"
+            ),
+        );
     }
     judge_render(
         run,

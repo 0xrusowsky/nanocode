@@ -63,15 +63,24 @@ pub const COVERAGE: &[&str] = &[
 pub enum Mutation {
     NoticeReopened,
     JournalOnStore,
+    RoundNoticeDropped,
+    AnchorUnrestored,
 }
 
-pub const ALL: [Mutation; 2] = [Mutation::NoticeReopened, Mutation::JournalOnStore];
+pub const ALL: [Mutation; 4] = [
+    Mutation::NoticeReopened,
+    Mutation::JournalOnStore,
+    Mutation::RoundNoticeDropped,
+    Mutation::AnchorUnrestored,
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::NoticeReopened => "deferred_notice_reopened",
             Self::JournalOnStore => "deferred_journal_on_store",
+            Self::RoundNoticeDropped => "deferred_round_notice_dropped",
+            Self::AnchorUnrestored => "deferred_anchor_unrestored",
         }
     }
 
@@ -79,6 +88,7 @@ impl Mutation {
         match self {
             Self::NoticeReopened => Invariant::D2,
             Self::JournalOnStore => Invariant::D6,
+            Self::RoundNoticeDropped | Self::AnchorUnrestored => Invariant::D5,
         }
     }
 
@@ -86,6 +96,8 @@ impl Mutation {
         match self {
             Self::NoticeReopened => nanocode::claude::sim::Mutation::InitialNoticeReopened,
             Self::JournalOnStore => nanocode::claude::sim::Mutation::DeferredJournalOnStore,
+            Self::RoundNoticeDropped => nanocode::claude::sim::Mutation::SettledRoundUnreplayed,
+            Self::AnchorUnrestored => nanocode::claude::sim::Mutation::TokensAnchorUnrestored,
         }
     }
 }
@@ -622,7 +634,7 @@ fn runtime(
         .claude(
             nanocode::ClaudeHarness::new(client)
                 .direct_tools_for(|_| true)
-                .codesign(false),
+                .codesign(true),
         )
         .build()
         .map_err(|error| format!("runtime build: {error}"))?;
@@ -1083,6 +1095,21 @@ fn judge_effects(run: &mut Run, plan: &Plan, runs: &BTreeMap<(u64, u64), u64>, l
     unknown
 }
 
+fn ends_in_round(request: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(request).is_ok_and(|body| {
+        body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| {
+                last["role"] == "user"
+                    && last["content"].as_array().is_some_and(|blocks| {
+                        !blocks.is_empty()
+                            && blocks.iter().all(|block| block["type"] == "tool_result")
+                    })
+            })
+    })
+}
+
 fn judge_render(
     run: &mut Run,
     expected: Option<&[u8]>,
@@ -1094,6 +1121,7 @@ fn judge_render(
     if !rerun
         && let (Some(expected), Some((turn, _, first))) = (expected, resumed.first())
         && String::from_utf8_lossy(expected).contains(&prompt(*turn))
+        && !ends_in_round(expected)
     {
         run.checked(Invariant::D5);
         if expected != first.as_bytes() {
