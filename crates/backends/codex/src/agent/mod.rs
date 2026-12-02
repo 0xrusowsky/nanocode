@@ -89,6 +89,19 @@ impl InitialResume {
         )
     }
 
+    fn provided_by(self, provider_session_id: Arc<str>) -> Self {
+        match self {
+            Self::Exact(mut checkpoint) => {
+                checkpoint.adopt_provider_session(provider_session_id);
+                Self::Exact(checkpoint)
+            }
+            Self::History(mut resume) => {
+                resume.provider_session_id = provider_session_id;
+                Self::History(resume)
+            }
+        }
+    }
+
     fn workspace(&self) -> &str {
         match self {
             Self::Exact(checkpoint) => checkpoint.workspace(),

@@ -9,6 +9,7 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 mod current;
 mod disk;
 mod meter;
+mod real_codex_children;
 mod real_core;
 mod real_deferred;
 mod real_runtime;
@@ -104,6 +105,7 @@ pub enum WriteSetMutation {
     Runtime(real_runtime::Mutation),
     Deferred(real_deferred::Mutation),
     Workspace(real_workspace::Mutation),
+    CodexChildren(real_codex_children::Mutation),
 }
 
 impl WriteSetMutation {
@@ -128,6 +130,7 @@ impl WriteSetMutation {
         all.extend(real_runtime::ALL.map(Self::Runtime));
         all.extend(real_deferred::ALL.map(Self::Deferred));
         all.extend(real_workspace::ALL.map(Self::Workspace));
+        all.extend(real_codex_children::ALL.map(Self::CodexChildren));
         all
     }
 
@@ -159,6 +162,7 @@ impl WriteSetMutation {
             Self::Runtime(mutation) => mutation.name(),
             Self::Deferred(mutation) => mutation.name(),
             Self::Workspace(mutation) => mutation.name(),
+            Self::CodexChildren(mutation) => mutation.name(),
         }
     }
 
@@ -184,6 +188,7 @@ impl WriteSetMutation {
             Self::Runtime(mutation) => mutation.target(),
             Self::Deferred(mutation) => mutation.target(),
             Self::Workspace(mutation) => mutation.target(),
+            Self::CodexChildren(mutation) => mutation.target(),
         })
     }
 
@@ -213,6 +218,7 @@ pub enum Subject {
     Subagents,
     RuntimeDeferred,
     RuntimeWorkspace,
+    CodexChildren,
 }
 
 impl Subject {
@@ -260,6 +266,7 @@ impl Subject {
                 world::COVERAGE,
                 resume::COVERAGE,
             ],
+            Self::CodexChildren => &[real_codex_children::COVERAGE],
             Self::Sql => &[
                 meter::COVERAGE,
                 store::COVERAGE,
@@ -320,6 +327,7 @@ impl WriteSetArgs {
                     "subagents" => Subject::Subagents,
                     "runtime_deferred" => Subject::RuntimeDeferred,
                     "runtime_workspace" => Subject::RuntimeWorkspace,
+                    "codex_children" => Subject::CodexChildren,
                     _ => return None,
                 }
             }
@@ -408,9 +416,8 @@ impl Run {
             | Subject::Runtime
             | Subject::Subagents
             | Subject::RuntimeDeferred
-            | Subject::RuntimeWorkspace => {
-                store::Shape::Pg
-            }
+            | Subject::RuntimeWorkspace
+            | Subject::CodexChildren => store::Shape::Pg,
             Subject::Shard => store::Shape::DoShard,
             Subject::Model | Subject::Core => {
                 args.store.unwrap_or_else(|| store::Shape::pick(&mut rng))
@@ -485,6 +492,7 @@ fn run_seed(seed: u64, args: WriteSetArgs) -> Run {
             Subject::Subagents => real_subagents::drive(&mut run, &turns),
             Subject::RuntimeDeferred => real_deferred::drive(&mut run, &turns),
             Subject::RuntimeWorkspace => real_workspace::drive(&mut run, &turns),
+            Subject::CodexChildren => real_codex_children::drive(&mut run, &turns),
         },
         Layout::Current => current::drive(&mut run, &turns),
     }

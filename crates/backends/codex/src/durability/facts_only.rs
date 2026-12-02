@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+use nanocode_agent_core::backend::ChildJournal;
 use nanocode_agent_core::{NanocodeError, Result as AgentResult, SteerReceiptStatus};
 use nanocode_durability::{
-    DurableSession, EncodedPayload, StepRecovery, agent_error, facts::FactLog,
+    DurableSession, EncodedPayload, SharedStore, StepRecovery, agent_error, facts::FactLog,
 };
 use nanocode_sync::SwapOption;
 use serde_json::Value;
@@ -125,21 +126,14 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
     }))
 }
 
-pub(super) async fn keep_only_facts<F>(
-    mut builder: CodexBuilder<F>,
-    state: &DurableSession,
-    log: Arc<dyn FactLog>,
-) -> AgentResult<CodexBuilder<F>> {
+pub(crate) struct FactsOpened {
+    pub(crate) policy: Arc<dyn ExecutionPolicy>,
+    pub(crate) snapshot: Option<SessionSnapshot>,
+    pub(crate) settings: Option<super::Settings>,
+}
+
+async fn opened(state: &DurableSession, log: Arc<dyn FactLog>) -> AgentResult<FactsOpened> {
     let state_id = state.state_id().to_owned();
-    builder = builder
-        .child_journal(state.child_journal())
-        .inlined_images();
-    if builder.explicit_session_id().is_none()
-        && let Ok(session_id) = state_id.parse::<SessionId>()
-    {
-        builder = builder.session_id(session_id);
-    }
-    builder = builder.default_prompt_cache_key(state_id.clone());
     let facts = CodexFacts::open(log)?.keeping_only_facts(true);
     let resumed = facts
         .read({
@@ -147,15 +141,15 @@ pub(super) async fn keep_only_facts<F>(
             move |fold| resumed(fold, &state_id)
         })
         .await??;
-    let (open, logical_turn, round) = match resumed {
-        Some(resumed) => {
-            builder = builder.resume_native_snapshot(resumed.snapshot);
-            if let Some(settings) = resumed.settings {
-                builder = builder.folded_settings(settings);
-            }
-            (resumed.open, resumed.logical_turn, resumed.round)
-        }
-        None => (None, (0, None), None),
+    let (snapshot, settings, open, logical_turn, round) = match resumed {
+        Some(resumed) => (
+            Some(resumed.snapshot),
+            resumed.settings,
+            resumed.open,
+            resumed.logical_turn,
+            resumed.round,
+        ),
+        None => (None, None, None, (0, None), None),
     };
     let steps = round.map(|round| {
         facts.replay_model(round.model);
@@ -170,6 +164,7 @@ pub(super) async fn keep_only_facts<F>(
     let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
     let policy = FactsExecution {
         journal: DurableExecution::ready(owner, scratch, state_id.clone(), None),
+        store: state.shared_store(),
         state_id,
         facts,
         open: SwapOption::empty(),
@@ -179,11 +174,54 @@ pub(super) async fn keep_only_facts<F>(
     if let Some(open) = open {
         policy.open.store(Some(Arc::new(open)));
     }
-    Ok(builder.execution_policy(Arc::new(policy)))
+    Ok(FactsOpened {
+        policy: Arc::new(policy),
+        snapshot,
+        settings,
+    })
+}
+
+pub(crate) async fn open_child(
+    store: SharedStore,
+    child: String,
+) -> AgentResult<(FactsOpened, ChildJournal)> {
+    let state = DurableSession::open_shared(store, child, None)
+        .await
+        .map_err(agent_error)?;
+    let log = state
+        .facts()
+        .ok_or_else(|| invalid("spawned a child on a store that keeps no facts"))?;
+    Ok((opened(&state, log).await?, state.child_journal()))
+}
+
+pub(super) async fn keep_only_facts<F>(
+    mut builder: CodexBuilder<F>,
+    state: &DurableSession,
+    log: Arc<dyn FactLog>,
+) -> AgentResult<CodexBuilder<F>> {
+    let state_id = state.state_id().to_owned();
+    builder = builder
+        .child_journal(state.child_journal())
+        .inlined_images();
+    if builder.explicit_session_id().is_none()
+        && let Ok(session_id) = state_id.parse::<SessionId>()
+    {
+        builder = builder.session_id(session_id);
+    }
+    builder = builder.default_prompt_cache_key(state_id);
+    let opened = opened(state, log).await?;
+    if let Some(snapshot) = opened.snapshot {
+        builder = builder.resume_native_snapshot(snapshot);
+        if let Some(settings) = opened.settings {
+            builder = builder.folded_settings(settings);
+        }
+    }
+    Ok(builder.execution_policy(opened.policy))
 }
 
 struct FactsExecution {
     state_id: String,
+    store: SharedStore,
     facts: CodexFacts,
     open: SwapOption<String>,
     logical_turn: (u64, Option<String>),
@@ -264,6 +302,10 @@ impl ExecutionPolicy for FactsExecution {
 
     fn facts(&self) -> Option<&CodexFacts> {
         Some(&self.facts)
+    }
+
+    fn facts_store(&self) -> Option<SharedStore> {
+        (!crate::sim::mutated(crate::sim::Mutation::FactsChildInMemory)).then(|| self.store.clone())
     }
 
     fn logical_turn(&self) -> Option<(u64, Option<String>)> {

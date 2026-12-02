@@ -40,6 +40,7 @@ mod steers;
 
 pub use extract::CodexExtract;
 pub use facts::CodexFacts;
+pub(crate) use facts_only::open_child;
 pub use fold::{CodexDecision, CodexFold, Settings};
 pub use format::CodexCheckpointFormat;
 pub use session::DurableSessionExt;

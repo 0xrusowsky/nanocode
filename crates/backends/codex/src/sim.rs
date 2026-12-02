@@ -24,6 +24,7 @@ pub enum Mutation {
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,
     FactsPlacedSteerCarried,
+    FactsChildInMemory,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

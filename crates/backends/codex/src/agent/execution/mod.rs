@@ -104,6 +104,11 @@ pub trait ExecutionPolicy: Send + Sync {
         None
     }
 
+    #[doc(hidden)]
+    fn facts_store(&self) -> Option<nanocode_durability::SharedStore> {
+        None
+    }
+
     fn commits_initial(&self) -> bool {
         false
     }
@@ -582,6 +587,10 @@ impl Execution {
         self.policy
             .as_ref()
             .and_then(|policy| policy.durable_state_id())
+    }
+
+    pub(crate) fn facts_store(&self) -> Option<nanocode_durability::SharedStore> {
+        self.policy.as_ref().and_then(|policy| policy.facts_store())
     }
 
     pub(crate) async fn admit<T: Serialize + ?Sized>(

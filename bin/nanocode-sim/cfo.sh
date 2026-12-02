@@ -722,6 +722,9 @@ default_table='
 1 canary_write_set_shard_acks_before_flush canary:16 --scenario write_set --subject shard --mutation shard_acks_before_flush
 1 canary_write_set_shard_row_per_frame canary:16 --scenario write_set --subject shard --mutation shard_row_per_frame
 1 canary_write_set_shard_index_stale canary:16 --scenario write_set --subject shard --mutation shard_index_stale
+# write_set codex children
+1 write_set_codex_children pass --scenario write_set --subject codex_children
+1 canary_write_set_codex_children_in_memory canary:16 --scenario write_set --subject codex_children --mutation codex_children_in_memory
 # write_set records and disk
 1 canary_write_set_ack_before_sync canary:16 --scenario write_set --mutation ack_before_sync
 1 canary_write_set_resume_trusts_torn_tail canary:16 --scenario write_set --mutation resume_trusts_torn_tail

@@ -192,6 +192,10 @@ pub(crate) struct HistoryCheckpoint {
 }
 
 impl ModelCheckpoint {
+    pub(crate) fn adopt_provider_session(&mut self, provider_session_id: Arc<str>) {
+        self.provider_session_id = provider_session_id;
+    }
+
     pub(crate) fn workspace(&self) -> &str {
         &self.workspace
     }
