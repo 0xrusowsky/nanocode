@@ -40,7 +40,7 @@ pub enum RetentionMutation {
     MergeDrops,
     BlobsUnpaged,
     ColdArchiveIndexed,
-    TurnReadsDropped,
+    RetiredPrintsIgnored,
 }
 
 impl RetentionMutation {
@@ -54,7 +54,7 @@ impl RetentionMutation {
         Self::MergeDrops,
         Self::BlobsUnpaged,
         Self::ColdArchiveIndexed,
-        Self::TurnReadsDropped,
+        Self::RetiredPrintsIgnored,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -74,7 +74,7 @@ impl RetentionMutation {
             Self::MergeDrops => "paged_root_merge_drops",
             Self::BlobsUnpaged => "paged_blobs_unpaged",
             Self::ColdArchiveIndexed => "cold_archive_indexed",
-            Self::TurnReadsDropped => "turn_reads_dropped",
+            Self::RetiredPrintsIgnored => "retired_prints_ignored",
         }
     }
 
@@ -97,7 +97,7 @@ impl RetentionMutation {
             Self::MergeDrops => Rule::RetiredMergeDrops,
             Self::BlobsUnpaged => Rule::BlobsUnpaged,
             Self::ColdArchiveIndexed => Rule::ColdArchiveIndexed,
-            Self::TurnReadsDropped => Rule::TurnReadsDropped,
+            Self::RetiredPrintsIgnored => Rule::RetiredPrintsIgnored,
         }
     }
 }
@@ -603,12 +603,12 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
             ));
         }
     }
-    let retired = ready(log.read(|fold| fold.retired_turns()));
-    let runs = 1 + u64::from(retired.max(1).ilog2());
-    let allowed = ROWS_SLACK * runs;
+    let (runs, leaves) =
+        ready(log.read(|fold| (fold.retired_pages() as u64, fold.retired_leaves())));
+    let allowed = ROWS_SLACK * (runs + leaves);
     if stats.fetches_late > allowed {
         return Err(format!(
-            "the last {WARMUP} turns read {} row ranges from the host, more than {ROWS_SLACK} x the {runs} retired runs: a turn reads again rows the turn before read",
+            "the last {WARMUP} turns read {} row ranges from the host, more than {ROWS_SLACK} x the {runs} retired runs and their {leaves} leaves: a turn reads again rows it could know",
             stats.fetches_late
         ));
     }

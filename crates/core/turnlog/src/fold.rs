@@ -814,6 +814,65 @@ fn retired_value_of<'a>(
     serde_json::value::to_raw_value(&RetiredIndex { hands, rows }).map_err(invalid)
 }
 
+fn print_of(tag: u128) -> u64 {
+    tag as u64
+}
+
+#[derive(Clone, Debug, Default)]
+struct RunPrints {
+    whole: Option<std::sync::Arc<[u64]>>,
+    fences: Option<std::sync::Arc<[u128]>>,
+    leaves: Vec<Option<std::sync::Arc<[u64]>>>,
+}
+
+impl RunPrints {
+    fn whole(mut prints: Vec<u64>) -> Self {
+        prints.sort_unstable();
+        prints.dedup();
+        Self {
+            whole: Some(prints.into()),
+            ..Self::default()
+        }
+    }
+
+    fn excludes(&self, leaf: Option<u64>, print: u64) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::RetiredPrintsIgnored) {
+            return false;
+        }
+        let held = match (&self.whole, leaf) {
+            (Some(whole), _) => whole,
+            (None, Some(leaf)) => match usize::try_from(leaf)
+                .ok()
+                .and_then(|leaf| self.leaves.get(leaf))
+            {
+                Some(Some(held)) => held,
+                _ => return false,
+            },
+            (None, None) => return false,
+        };
+        held.binary_search(&print).is_err()
+    }
+
+    fn learned(&mut self, run: RetiredRun) {
+        let leaves = usize::try_from(run.2).expect("a run's leaf count fits");
+        if self.whole.is_some()
+            || self.leaves.len() != leaves
+            || self.leaves.iter().any(Option::is_none)
+        {
+            return;
+        }
+        let prints = self
+            .leaves
+            .iter()
+            .flatten()
+            .flat_map(|held| held.iter().copied())
+            .collect::<Vec<_>>();
+        if prints.len() as u64 == run.1 {
+            *self = Self::whole(prints);
+        }
+    }
+}
+
 fn retired_entries(value: &str) -> Result<Vec<(u128, Retired)>, StoreError> {
     let index: RetiredIndex = serde_json::from_str(value).map_err(invalid)?;
     let rows = index.rows.as_bytes();
@@ -994,6 +1053,7 @@ pub struct Fold {
     lowered: BTreeSet<String>,
     retired: BTreeMap<u128, Retired>,
     retired_runs: RetiredRuns,
+    retired_prints: Vec<RunPrints>,
     turns: Vec<Turn>,
     wakes: Wakes,
 }
@@ -3305,7 +3365,22 @@ impl Fold {
     }
 
     fn run_lookup(&self, run: RetiredRun, tag: u128) -> Result<Option<Retired>, String> {
-        let key = run.leaf_key(self.run_leaf(run, tag)?);
+        let prints = usize::try_from(run.0)
+            .ok()
+            .and_then(|slot| self.retired_prints.get(slot));
+        if prints.is_some_and(|prints| prints.excludes(None, print_of(tag))) {
+            return Ok(None);
+        }
+        let leaf = match prints.and_then(|prints| prints.fences.as_ref()) {
+            Some(fences) if run.2 > 1 => fences
+                .partition_point(|first| *first <= tag)
+                .saturating_sub(1) as u64,
+            _ => self.run_leaf(run, tag)?,
+        };
+        if prints.is_some_and(|prints| prints.excludes(Some(leaf), print_of(tag))) {
+            return Ok(None);
+        }
+        let key = run.leaf_key(leaf);
         let Some(value) = self.stored(&key) else {
             return Err(key);
         };
@@ -3340,6 +3415,67 @@ impl Fold {
             .collect()
     }
 
+    pub(crate) fn learn_retired(&mut self, keys: &[String]) {
+        for key in keys {
+            let Some(rest) = key.strip_prefix(RETIRED_PAGE_PREFIX) else {
+                continue;
+            };
+            let Some(slot) = rest
+                .get(..4)
+                .and_then(|slot| usize::from_str_radix(slot, 16).ok())
+            else {
+                continue;
+            };
+            let (Some(run), Some(value)) =
+                (self.retired_runs.runs.get(slot).copied(), self.stored(key))
+            else {
+                continue;
+            };
+            let learned = match rest.get(4..5) {
+                Some("f") => serde_json::from_str::<Vec<String>>(value)
+                    .ok()
+                    .and_then(|fences| {
+                        fences
+                            .iter()
+                            .map(|first| u128::from_str_radix(first, 16).ok())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .filter(|fences| fences.len() as u64 == run.2)
+                    .map(|fences| (None, Some(std::sync::Arc::from(fences)))),
+                Some("l") => rest
+                    .get(5..)
+                    .and_then(|leaf| u64::from_str_radix(leaf, 16).ok())
+                    .filter(|leaf| *leaf < run.2)
+                    .zip(retired_entries(value).ok())
+                    .map(|(leaf, entries)| {
+                        let mut prints = entries
+                            .iter()
+                            .map(|(tag, _)| print_of(*tag))
+                            .collect::<Vec<_>>();
+                        prints.sort_unstable();
+                        (Some((leaf, std::sync::Arc::from(prints))), None)
+                    }),
+                _ => None,
+            };
+            let Some((leaf, fences)) = learned else {
+                continue;
+            };
+            let prints = &mut self.retired_prints[slot];
+            if prints.whole.is_some() {
+                continue;
+            }
+            let leaves = usize::try_from(run.2).expect("a run's leaf count fits");
+            prints.leaves.resize(leaves, None);
+            if let Some(fences) = fences {
+                prints.fences = Some(fences);
+            }
+            if let Some((leaf, held)) = leaf {
+                prints.leaves[usize::try_from(leaf).expect("a leaf index fits")] = Some(held);
+            }
+            prints.learned(run);
+        }
+    }
+
     #[must_use]
     pub fn retired_pages_cold(&self) -> Vec<String> {
         self.retired_runs
@@ -3348,6 +3484,11 @@ impl Fold {
             .flat_map(|run| run.keys())
             .filter(|key| self.stored(key).is_none())
             .collect()
+    }
+
+    #[must_use]
+    pub fn retired_leaves(&self) -> u64 {
+        self.retired_runs.runs.iter().map(|run| run.2).sum()
     }
 
     #[must_use]
@@ -3588,12 +3729,44 @@ impl Fold {
                 runs.len()
             )));
         }
+        assert_eq!(
+            self.retired_prints.len(),
+            runs.len(),
+            "a fold holds one print set per retired run"
+        );
+        let prints = if change.merged {
+            let newer = self.retired_prints.pop().and_then(|prints| prints.whole);
+            let older = self.retired_prints.pop().and_then(|prints| prints.whole);
+            older.zip(newer).map(|(older, newer)| {
+                older
+                    .iter()
+                    .chain(newer.iter())
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Some(
+                self.retired
+                    .keys()
+                    .map(|tag| print_of(*tag))
+                    .collect::<Vec<_>>(),
+            )
+        }
+        .map(RunPrints::whole)
+        .filter(|prints| {
+            prints
+                .whole
+                .as_ref()
+                .is_some_and(|whole| whole.len() as u64 == change.run.1)
+        })
+        .unwrap_or_default();
         if change.merged {
             runs.truncate(slot);
         } else {
             self.retired.clear();
         }
         runs.push(change.run);
+        self.retired_prints.push(prints);
         self.retired_runs.next = change.change + 1;
         Ok(())
     }
@@ -6014,6 +6187,12 @@ impl Fold {
                 self.retired_runs = serde_json::from_str(value.get()).map_err(|error| {
                     invalid(format!("turn log retired runs do not decode: {error}"))
                 })?;
+                self.retired_prints = self
+                    .retired_runs
+                    .runs
+                    .iter()
+                    .map(|_| RunPrints::default())
+                    .collect();
             }
             Record::Host { key, value } if key == RETIRED_RUN_KEY => self.change_runs(value)?,
             Record::Host { key, value } if key == SEGMENT_PAGES_KEY => {

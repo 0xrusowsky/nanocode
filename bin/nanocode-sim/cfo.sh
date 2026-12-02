@@ -680,7 +680,7 @@ default_table='
 1 canary_retention_paged_root_merge_drops canary:4 --scenario retention --mutation paged_root_merge_drops
 1 canary_retention_paged_blobs_unpaged canary:4 --scenario retention --mutation paged_blobs_unpaged
 1 canary_retention_cold_archive_indexed canary:4 --scenario retention --seed 235 --mutation cold_archive_indexed
-1 canary_retention_turn_reads_dropped canary:4 --scenario retention --mutation turn_reads_dropped
+1 canary_retention_retired_prints_ignored canary:4 --scenario retention --mutation retired_prints_ignored
 1 canary_one_log_facts_fold_stops_at_own_fact canary:8 --scenario one_log_facts --mutation fold_stops_at_own_fact
 4 migrated pass --scenario migrated
 1 migrated_twice pass --scenario migrated --twice
