@@ -45,6 +45,29 @@ pub enum CodexDecision {
         item: ResponseItem,
     },
     Compacting(Box<Compacting>),
+    Settings(Settings),
+    Reasoning(crate::reasoning::ReasoningState),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Settings {
+    pub(crate) thinking: crate::Thinking,
+    pub(crate) service_tier: crate::ServiceTier,
+    pub(crate) reasoning_mode: crate::ReasoningMode,
+}
+
+impl Settings {
+    pub(crate) const fn new(
+        thinking: crate::Thinking,
+        service_tier: crate::ServiceTier,
+        reasoning_mode: crate::ReasoningMode,
+    ) -> Self {
+        Self {
+            thinking,
+            service_tier,
+            reasoning_mode,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -58,6 +81,10 @@ pub struct Compacting {
     context: Option<Context>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     render: Option<Rendered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<crate::reasoning::ReasoningState>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -83,6 +110,10 @@ pub struct CodexFold {
     compacting: Option<Box<Compacting>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unrooted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<crate::reasoning::ReasoningState>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -658,6 +689,14 @@ impl CodexFold {
                 });
                 Ok(())
             }
+            CodexDecision::Settings(settings) => {
+                self.settings = Some(*settings);
+                Ok(())
+            }
+            CodexDecision::Reasoning(reasoning) => {
+                self.reasoning = Some(reasoning.clone());
+                Ok(())
+            }
             CodexDecision::Compacting(compacting) => {
                 if self.compacting.is_some() {
                     return Err(rejected(seq, "a Codex compaction opened twice"));
@@ -679,8 +718,23 @@ impl CodexFold {
             && matches!(self.phase, Phase::Ready)
     }
 
-    pub(crate) fn compaction(&self, logical_turn: u64, owner: &str) -> Compacting {
+    pub(crate) const fn settings(&self) -> Option<Settings> {
+        self.settings
+    }
+
+    pub(crate) const fn reasoning(&self) -> Option<&crate::reasoning::ReasoningState> {
+        self.reasoning.as_ref()
+    }
+
+    pub(crate) fn compaction(
+        &self,
+        logical_turn: u64,
+        owner: &str,
+        settings: Option<Settings>,
+    ) -> Compacting {
         Compacting {
+            settings: settings.or(self.settings),
+            reasoning: self.reasoning.clone(),
             template: self.template.clone(),
             prefix: self.prefix.clone(),
             client_authored: self.client_authored.clone(),
@@ -715,7 +769,11 @@ impl CodexFold {
             client_authored,
             context,
             render,
+            settings,
+            reasoning,
         } = compacting;
+        self.settings = settings;
+        self.reasoning = reasoning;
         self.template = template;
         self.prefix = prefix;
         self.client_authored = client_authored;

@@ -773,6 +773,11 @@ impl AgentDriver {
                         let (cancel_compaction, mut cancel_compaction_rx) = oneshot::channel();
                         let mut cancel_compaction = Some(cancel_compaction);
                         model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+                        model.set_defaults(crate::durability::Settings::new(
+                            default_thinking,
+                            default_service_tier,
+                            self.spawner.config.reasoning_mode,
+                        ));
                         let mut execution: ExecutionFuture<'_, Result<ModelCompactOutcome>> =
                             Box::pin(
                                 model
@@ -1423,6 +1428,11 @@ impl AgentDriver {
             let input_events = events.clone();
             model.set_events(events);
             model.set_compaction_thinking(self.spawner.config.compaction_thinking);
+            model.set_defaults(crate::durability::Settings::new(
+                default_thinking,
+                default_service_tier,
+                self.spawner.config.reasoning_mode,
+            ));
             let mut execution: ExecutionFuture<'_, Result<ModelTurnOutcome>> = Box::pin(
                 model
                     .execute(

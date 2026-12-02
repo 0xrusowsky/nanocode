@@ -32,6 +32,8 @@ use crate::{
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-00000057ee12";
 pub(crate) const TOOL: &str = "hold";
 const COMPACTION_TRIGGER: &str = "\"type\":\"compaction_trigger\"";
+const SET_THINKING: Thinking = Thinking::High;
+const SET_EFFORT: &str = "\"effort\":\"high\"";
 const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const BASE_URL: &str = "http://model.sim/v1";
 const STEER_ID: &str = "steer-carried";
@@ -65,10 +67,11 @@ pub enum CarryMutation {
     CodexFactsTurnUnseeded,
     CodexCompactionUnclassified,
     CodexCompactionTurnUncounted,
+    CodexSettingsUnrestored,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -85,6 +88,7 @@ impl CarryMutation {
         Self::CodexFactsTurnUnseeded,
         Self::CodexCompactionUnclassified,
         Self::CodexCompactionTurnUncounted,
+        Self::CodexSettingsUnrestored,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -111,6 +115,7 @@ impl CarryMutation {
             Self::CodexFactsTurnUnseeded => "codex_facts_turn_unseeded",
             Self::CodexCompactionUnclassified => "codex_compaction_unclassified",
             Self::CodexCompactionTurnUncounted => "codex_compaction_turn_uncounted",
+            Self::CodexSettingsUnrestored => "codex_settings_unrestored",
         }
     }
 
@@ -133,7 +138,8 @@ impl CarryMutation {
             | Self::CodexFactsResumeExecutes
             | Self::CodexFactsTurnUnseeded
             | Self::CodexCompactionUnclassified
-            | Self::CodexCompactionTurnUncounted => nanocode_durability::sim::Mutation::None,
+            | Self::CodexCompactionTurnUncounted
+            | Self::CodexSettingsUnrestored => nanocode_durability::sim::Mutation::None,
         }
     }
 
@@ -162,6 +168,9 @@ impl CarryMutation {
             }
             Self::CodexCompactionTurnUncounted => {
                 nanocode_backend_codex::sim::Mutation::CompactionTurnUncounted
+            }
+            Self::CodexSettingsUnrestored => {
+                nanocode_backend_codex::sim::Mutation::SettingsUnrestored
             }
             _ => nanocode_backend_codex::sim::Mutation::None,
         }
@@ -453,13 +462,18 @@ fn runtime(
     wire: &Arc<Wire>,
     store: SessionStore,
     gate: Option<Arc<dyn nanocode::turnlog::EffectGate>>,
+    explicit: bool,
 ) -> Result<Nanocode, String> {
     let builder = Nanocode::builder()
         .tools(tools(wire, gate))
-        .runner_management(false)
-        .thinking(Thinking::Low)
-        .workspace(std::env::temp_dir())
-        .durability(store);
+        .runner_management(false);
+    let builder = if explicit {
+        builder.thinking(Thinking::Low)
+    } else {
+        builder
+    }
+    .workspace(std::env::temp_dir())
+    .durability(store);
     match backend {
         Backend::Claude => {
             let client = ClaudeClient::messages_api(
@@ -589,7 +603,8 @@ async fn carry_turn(
         | CarryMutation::CodexFactsResumeExecutes
         | CarryMutation::CodexFactsTurnUnseeded
         | CarryMutation::CodexCompactionUnclassified
-        | CarryMutation::CodexCompactionTurnUncounted => {
+        | CarryMutation::CodexCompactionTurnUncounted
+        | CarryMutation::CodexSettingsUnrestored => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
         CarryMutation::IgnoresEarlierRead | CarryMutation::IgnoresPrunedReceipts => {
@@ -882,7 +897,13 @@ async fn epoch_work(
         .as_ref()
         .filter(|_| mutation != CarryMutation::GateDropped)
         .map(|parts| Arc::clone(&parts.gate));
-    let runtime = runtime(case.backend, wire, store.clone(), gate)?;
+    let runtime = runtime(
+        case.backend,
+        wire,
+        store.clone(),
+        gate,
+        case.store != Store::FactsLog,
+    )?;
     let at = *seen.stage.get();
     let receipts = case.store != Store::FactsLog;
     let agent = open(&runtime, case.backend, at == Stage::Fresh || !receipts).await?;
@@ -899,6 +920,10 @@ async fn epoch_work(
     }
     if case.store == Store::FactsLog && *seen.stage.get() == Stage::BetweenTurns {
         wire.plan(&[]);
+        agent
+            .set_thinking(SET_THINKING)
+            .await
+            .map_err(|error| format!("set thinking: {error}"))?;
         agent
             .compact()
             .await
@@ -1088,6 +1113,18 @@ fn simulate_case(seed: u64, case: &Case, mutation: CarryMutation) -> (Run, u64) 
             run.wrong.push(format!(
                 "a facts-only session sent logical turn {} after turn {}",
                 pair[1].0, pair[0].0
+            ));
+        }
+        let unset = wire.bodies.read(|bodies| {
+            bodies
+                .iter()
+                .skip_while(|(body, _)| !body.contains(COMPACTION_TRIGGER))
+                .filter(|(body, _)| !body.contains(SET_EFFORT))
+                .count()
+        });
+        if unset > 0 {
+            run.wrong.push(format!(
+                "{unset} facts-only requests after the session set its thinking to {SET_THINKING:?} sent another effort"
             ));
         }
         if let Some(pair) = turns

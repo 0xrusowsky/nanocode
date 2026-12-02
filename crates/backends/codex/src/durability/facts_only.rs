@@ -21,6 +21,7 @@ use super::{CodexFacts, CodexFold};
 
 struct Resumed {
     snapshot: SessionSnapshot,
+    settings: Option<super::Settings>,
     open: Option<String>,
     logical_turn: (u64, Option<String>),
 }
@@ -59,7 +60,12 @@ fn resumed(fold: &CodexFold, state_id: &str) -> AgentResult<Option<Resumed>> {
             context.clone(),
             ResponseHistory::new(history),
             fold.client_authored().clone(),
+            fold.settings(),
+            fold.reasoning().cloned().unwrap_or_default(),
         ),
+        settings: fold
+            .settings()
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::SettingsUnrestored)),
         open,
         logical_turn,
     }))
@@ -88,6 +94,12 @@ pub(super) async fn keep_only_facts<F>(
     let (open, logical_turn) = match resumed {
         Some(resumed) => {
             builder = builder.resume_native_snapshot(resumed.snapshot);
+            if let Some(settings) = resumed.settings {
+                builder = builder
+                    .thinking(settings.thinking)
+                    .service_tier(settings.service_tier)
+                    .reasoning_mode(settings.reasoning_mode);
+            }
             (resumed.open, resumed.logical_turn)
         }
         None => (None, (0, None)),

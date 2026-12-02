@@ -371,6 +371,8 @@ impl SessionSnapshot {
         canonical_context: ResponseItem,
         history: ResponseHistory,
         client_authored: std::collections::BTreeSet<String>,
+        settings: Option<crate::durability::Settings>,
+        reasoning: crate::reasoning::ReasoningState,
     ) -> Self {
         Self {
             version: SESSION_SNAPSHOT_VERSION,
@@ -385,10 +387,10 @@ impl SessionSnapshot {
             client_authored,
             context_snapshot: None,
             context_usage: None,
-            reasoning: crate::reasoning::ReasoningState::default(),
-            thinking: None,
-            service_tier: None,
-            reasoning_mode: None,
+            reasoning,
+            thinking: settings.map(|settings| settings.thinking),
+            service_tier: settings.map(|settings| settings.service_tier),
+            reasoning_mode: settings.map(|settings| settings.reasoning_mode),
         }
     }
 

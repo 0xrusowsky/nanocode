@@ -114,6 +114,7 @@ pub(crate) struct ModelRun {
     finish_check: bool,
     images: ImageHistory,
     compaction_thinking: Option<Thinking>,
+    defaults: Option<crate::durability::Settings>,
 }
 
 pub(crate) struct TurnSteering {
@@ -339,6 +340,7 @@ impl ModelRun {
             finish_check: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
+            defaults: None,
         }
     }
 
@@ -428,6 +430,7 @@ impl ModelRun {
             finish_check: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
+            defaults: None,
         }
     }
 
@@ -456,6 +459,10 @@ impl ModelRun {
 
     pub(crate) const fn set_compaction_thinking(&mut self, thinking: Option<Thinking>) {
         self.compaction_thinking = thinking;
+    }
+
+    pub(crate) const fn set_defaults(&mut self, defaults: crate::durability::Settings) {
+        self.defaults = Some(defaults);
     }
 
     pub(crate) fn set_host_context(&mut self, host_context: Option<Arc<str>>) {

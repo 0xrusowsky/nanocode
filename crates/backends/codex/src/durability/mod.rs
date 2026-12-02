@@ -39,7 +39,7 @@ mod session;
 
 pub use extract::CodexExtract;
 pub use facts::CodexFacts;
-pub use fold::{CodexDecision, CodexFold};
+pub use fold::{CodexDecision, CodexFold, Settings};
 pub use format::CodexCheckpointFormat;
 pub use session::DurableSessionExt;
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::durability::{CodexDecision, CodexFacts};
+use crate::durability::{CodexDecision, CodexFacts, Settings};
 use nanocode_durability::facts::{
     Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, OwnedFact,
 };
@@ -62,6 +62,8 @@ struct Synced {
     ready: bool,
     render: (bool, bool),
     context: bool,
+    settings: bool,
+    reasoning: bool,
 }
 
 pub(super) struct FactRequest {
@@ -71,6 +73,8 @@ pub(super) struct FactRequest {
     pub(super) sent: ResponseHistory,
     pub(super) render: Option<(RenderTemplate, u64)>,
     pub(super) context: Option<(String, ResponseItem)>,
+    pub(super) settings: Option<Settings>,
+    pub(super) reasoning: Option<crate::reasoning::ReasoningState>,
     pub(super) turn: String,
 }
 
@@ -82,12 +86,14 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
         sent,
         render,
         context,
+        settings,
+        reasoning,
         turn,
     } = request;
     let render = render
         .map(|(template, turn)| raw(&template).map(|encoded| (template, encoded, turn)))
         .transpose()?;
-    let (synced, template, prefix, sent, render, context) = facts
+    let (synced, template, prefix, sent, render, context, reasoning) = facts
         .read(move |fold| {
             let items = sent.iter().collect::<Vec<_>>();
             let history = fold.history();
@@ -124,9 +130,11 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                     fold.context()
                         .is_none_or(|(held, context)| held != workspace || !same(context, item))
                 }),
+                settings: settings.is_some() && fold.settings() != settings,
+                reasoning: reasoning.is_some() && fold.reasoning() != reasoning.as_ref(),
             };
             drop(items);
-            (synced, template, prefix, sent, render, context)
+            (synced, template, prefix, sent, render, context, reasoning)
         })
         .await?;
     let sent = sent.iter().collect::<Vec<_>>();
@@ -155,6 +163,20 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
                 &turn,
                 CodexDecision::Context { workspace, item },
             )?)
+            .await?;
+    }
+    if synced.settings
+        && let Some(settings) = settings
+    {
+        facts
+            .commit(decided(facts, &turn, CodexDecision::Settings(settings))?)
+            .await?;
+    }
+    if synced.reasoning
+        && let Some(reasoning) = reasoning
+    {
+        facts
+            .commit(decided(facts, &turn, CodexDecision::Reasoning(reasoning))?)
             .await?;
     }
     let turn_id = turn.clone();
@@ -207,6 +229,7 @@ pub(super) async fn sync_facts(facts: &CodexFacts, request: FactRequest) -> Resu
 pub(super) async fn fact_compaction(
     steps: Option<&ExecutionSteps>,
     logical_turn: u64,
+    settings: Option<Settings>,
     history: &RequestHistory,
 ) -> Result<()> {
     let Some(steps) = steps else {
@@ -219,7 +242,7 @@ pub(super) async fn fact_compaction(
     let compacting = facts
         .read({
             let turn = turn.clone();
-            move |fold| fold.compaction(logical_turn, &turn)
+            move |fold| fold.compaction(logical_turn, &turn, settings)
         })
         .await?;
     facts

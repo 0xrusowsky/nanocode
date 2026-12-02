@@ -14,6 +14,7 @@ pub enum Mutation {
     FactsTurnUnseeded,
     CompactionUnclassified,
     CompactionTurnUncounted,
+    SettingsUnrestored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

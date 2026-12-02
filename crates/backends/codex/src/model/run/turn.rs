@@ -137,6 +137,7 @@ impl ModelRun {
         super::facts::fact_compaction(
             self.execution_steps.as_ref(),
             logical_turn,
+            self.defaults,
             &sent_history(
                 &session.conversation.managed.generation_request(),
                 self.model,

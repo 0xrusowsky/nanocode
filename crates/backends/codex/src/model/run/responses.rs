@@ -171,6 +171,10 @@ impl ModelRun {
                             (*conversation.canonical_context).clone(),
                         )
                     }),
+                    settings: self.defaults.filter(|_| facts.keeps_only_facts()),
+                    reasoning: facts
+                        .keeps_only_facts()
+                        .then(|| conversation.reasoning.clone()),
                 },
             )
             .await?;
