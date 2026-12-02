@@ -736,10 +736,11 @@ pub enum MemoryMutation {
     BatchReadsDropped,
     MergedResident,
     RestoredOwnersHeld,
+    AdmittedBaseKept,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -765,6 +766,7 @@ impl MemoryMutation {
         Self::BatchReadsDropped,
         Self::MergedResident,
         Self::RestoredOwnersHeld,
+        Self::AdmittedBaseKept,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -800,6 +802,7 @@ impl MemoryMutation {
             Self::BatchReadsDropped => "batch_reads_dropped",
             Self::MergedResident => "merged_resident",
             Self::RestoredOwnersHeld => "restored_owners_held",
+            Self::AdmittedBaseKept => "admitted_base_kept",
         }
     }
 
@@ -863,11 +866,21 @@ impl MemoryMutation {
                     && entry.case.budget.is_none()
                     && entry.peak.is_some()
             }
+            Self::AdmittedBaseKept => {
+                entry.verdict == Verdict::Measure
+                    && entry.combo == "claude/log"
+                    && entry.peak.is_some()
+                    && entry.case.compact.is_some()
+                    && entry.case.budget.is_none()
+            }
         }
     }
 
     const fn longest(self) -> bool {
-        matches!(self, Self::FactsResident | Self::FirstTurnRehydrates)
+        matches!(
+            self,
+            Self::FactsResident | Self::FirstTurnRehydrates | Self::AdmittedBaseKept
+        )
     }
 
     const fn watched(self) -> &'static [&'static str] {
@@ -892,7 +905,8 @@ impl MemoryMutation {
             | Self::ChunksCopied
             | Self::EventPayloadCopied
             | Self::ToolInputKept
-            | Self::MergedResident => &["PEAK"],
+            | Self::MergedResident
+            | Self::AdmittedBaseKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
@@ -923,6 +937,7 @@ impl MemoryMutation {
             Self::ToolInputKept => ClaudeMutation::ToolInputKept,
             Self::RecordsUnkept => ClaudeMutation::RecordsUnkept,
             Self::RestoredOwnersHeld => ClaudeMutation::RestoredOwnersHeld,
+            Self::AdmittedBaseKept => ClaudeMutation::AdmittedBaseKept,
             Self::ReadRowsHeld | Self::PlainsUnshared | Self::ChunksCopied => ClaudeMutation::None,
         }
     }
@@ -953,7 +968,8 @@ impl MemoryMutation {
             | Self::ToolInputKept
             | Self::RecordsUnkept
             | Self::MergedResident
-            | Self::RestoredOwnersHeld => TurnLogMutation::None,
+            | Self::RestoredOwnersHeld
+            | Self::AdmittedBaseKept => TurnLogMutation::None,
         }
     }
 
@@ -1015,7 +1031,7 @@ fn judged(seed: u64, mutation: MemoryMutation, totals: &mut MemoryStats) -> Opti
         gated.retain(|entry| entry.case.turns == turns_max);
         assert!(
             gated.iter().all(|entry| entry.case.turns == turns_max),
-            "a reopen canary runs only on the longest gated warm line"
+            "a longest-line canary runs only on the longest line it judges"
         );
     }
     if gated.is_empty() {

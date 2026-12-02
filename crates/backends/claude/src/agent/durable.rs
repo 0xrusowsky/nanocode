@@ -2123,7 +2123,7 @@ struct PagedCursor<'a> {
 
 #[derive(Serialize)]
 struct AdmittedBase<'a> {
-    ids: &'a BTreeSet<Arc<str>>,
+    ids: &'a BTreeSet<&'a str>,
 }
 
 const fn unskipped(skip: &usize) -> bool {
@@ -2196,16 +2196,17 @@ impl Detached {
             }
         }
         for message in &paging.messages.items[unchanged..] {
-            tools.unlist_message(message, &self.admitted_tool_ids);
+            tools.unlist_message(message);
         }
         for message in &self.messages[unchanged..] {
             tools.list_message(message, &self.admitted_tool_ids);
         }
+        tools.drop_unlisted(&self.admitted_tool_ids);
         tools.admit_new(&self.admitted_tool_ids);
         if settled {
             tools.settle(self.admitted_tool_ids.len());
         }
-        let admitted_base = tools.base_record()?;
+        let admitted_base = tools.base_record(&self.admitted_tool_ids)?;
         if let Some(base) = &admitted_base {
             records.push(base.clone());
         }
@@ -2255,15 +2256,24 @@ impl Detached {
 }
 
 #[derive(Default)]
+enum BaseRecord {
+    #[default]
+    Stale,
+    Empty,
+    Encoded(EncodedPayload),
+}
+
+#[derive(Default)]
 struct ToolIds {
     epoch: u64,
     seen: usize,
     mark: usize,
     listed: HashMap<Arc<str>, u32>,
     recent: BTreeSet<Arc<str>>,
-    base: BTreeSet<Arc<str>>,
     unadmitted: BTreeSet<Arc<str>>,
-    base_record: Option<EncodedPayload>,
+    base: BaseRecord,
+    dropped: Vec<Arc<str>>,
+    kept: BTreeSet<Arc<str>>,
 }
 
 impl ToolIds {
@@ -2275,11 +2285,17 @@ impl ToolIds {
         }
     }
 
+    fn based<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        self.base = BaseRecord::Stale;
+        if crate::sim::mutated(crate::sim::Mutation::AdmittedBaseKept) {
+            self.kept.extend(ids.map(Arc::from));
+        }
+    }
+
     fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
         match admitted.position(id) {
             Some(position) if position < self.mark => {
-                self.base.insert(id.into());
-                self.base_record = None;
+                self.based(std::iter::once(id));
             }
             Some(_) => {
                 self.recent.insert(id.into());
@@ -2293,15 +2309,16 @@ impl ToolIds {
     fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
         for id in &history::tool_use_ids(message) {
             let id = id.as_str();
-            let count = self.listed.entry(id.into()).or_insert(0);
-            *count += 1;
-            if *count > 1 {
+            if let Some(count) = self.listed.get_mut(id) {
+                *count += 1;
                 continue;
             }
-            if admitted.contains(id) {
+            self.listed.insert(id.into(), 1);
+            if let Some(position) = admitted.position(id) {
                 self.recent.remove(id);
-                if self.base.remove(id) {
-                    self.base_record = None;
+                if position < self.mark {
+                    self.base = BaseRecord::Stale;
+                    self.kept.remove(id);
                 }
             } else {
                 self.unadmitted.insert(id.into());
@@ -2309,18 +2326,26 @@ impl ToolIds {
         }
     }
 
-    fn unlist_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &history::tool_use_ids(message) {
-            let id = id.as_str();
-            let Some(count) = self.listed.get_mut(id) else {
+    fn unlist_message(&mut self, message: &HistoryMessage) {
+        for id in history::tool_use_ids(message) {
+            let Some(count) = self.listed.get_mut(id.as_str()).filter(|count| **count > 0) else {
                 continue;
             };
             *count -= 1;
             if *count == 0 {
-                self.listed.remove(id);
-                self.unlisted(id, admitted);
+                self.dropped.push(id.into());
             }
         }
+    }
+
+    fn drop_unlisted(&mut self, admitted: &history::AdmittedIds) {
+        for id in std::mem::take(&mut self.dropped) {
+            if self.listed.get(&id) == Some(&0) {
+                self.listed.remove(&id);
+                self.unlisted(&id, admitted);
+            }
+        }
+        assert!(self.dropped.is_empty(), "every dropped tool id is settled");
     }
 
     fn admit_new(&mut self, admitted: &history::AdmittedIds) {
@@ -2335,24 +2360,37 @@ impl ToolIds {
     }
 
     fn settle(&mut self, mark: usize) {
+        assert!(mark >= self.mark, "a settled mark never moves back");
         self.mark = mark;
         if !self.recent.is_empty() {
-            self.base.append(&mut self.recent);
-            self.base_record = None;
+            let recent = std::mem::take(&mut self.recent);
+            self.based(recent.iter().map(|id| &**id));
         }
+        assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
     }
 
-    fn base_record(&mut self) -> Result<Option<EncodedPayload>> {
-        if self.base.is_empty() {
-            return Ok(None);
+    fn base_record(
+        &mut self,
+        admitted: &history::AdmittedIds,
+    ) -> Result<Option<EncodedPayload>> {
+        if matches!(self.base, BaseRecord::Stale) {
+            let ids = admitted
+                .before(self.mark)
+                .filter(|id| !self.listed.contains_key(*id))
+                .map(|id| &**id)
+                .collect::<BTreeSet<_>>();
+            self.base = if ids.is_empty() {
+                BaseRecord::Empty
+            } else {
+                BaseRecord::Encoded(
+                    EncodedPayload::encode(&AdmittedBase { ids: &ids }).map_err(provider_error)?,
+                )
+            };
         }
-        if self.base_record.is_none() {
-            self.base_record = Some(
-                EncodedPayload::encode(&AdmittedBase { ids: &self.base })
-                    .map_err(provider_error)?,
-            );
-        }
-        Ok(self.base_record.clone())
+        Ok(match &self.base {
+            BaseRecord::Encoded(record) => Some(record.clone()),
+            BaseRecord::Stale | BaseRecord::Empty => None,
+        })
     }
 }
 

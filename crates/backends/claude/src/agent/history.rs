@@ -1250,6 +1250,11 @@ impl AdmittedIds {
         kept
     }
 
+    pub(super) fn before(&self, end: usize) -> impl Iterator<Item = &Arc<str>> {
+        assert!(end <= self.order.len(), "a mark never passes the admitted ids");
+        (0..end).map(|at| &self.order[at])
+    }
+
     pub(super) fn since(&self, seen: usize) -> impl Iterator<Item = &Arc<str>> {
         (seen..self.order.len()).map(|at| &self.order[at])
     }
