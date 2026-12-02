@@ -1494,7 +1494,11 @@ impl State {
         } else {
             Step::Execute
         };
-        let interrupted = matches!(&admitted, Step::Interrupted);
+        let interrupted = match &admitted {
+            Step::Interrupted => true,
+            Step::Replay(_) => false,
+            Step::Execute => self.unanswered_intent(id).await?,
+        };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1591,11 +1595,11 @@ impl State {
         {
             settled
         } else if interrupted {
-            ContentBlock::tool_result_content(
-                id,
-                ToolResultContent::Text(HOST_CRASHED.into()),
-                true,
-            )
+            let content = ToolResultContent::Text(HOST_CRASHED.into());
+            if self.facts().is_some_and(|facts| facts.facts_only()) {
+                self.fact_result(id, &content, true, None).await?;
+            }
+            ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
             unknown()
         } else if handler.is_some()

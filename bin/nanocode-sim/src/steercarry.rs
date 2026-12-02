@@ -89,11 +89,12 @@ pub enum CarryMutation {
     ClaudeFactsSteerFoldIgnored,
     ClaudeFactsPlacedSteerCarried,
     ClaudeFactsSteersUnconsumed,
+    ClaudeFactsRedispatches,
     GatesSeenIgnored,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -124,6 +125,7 @@ impl CarryMutation {
         Self::ClaudeFactsSteerFoldIgnored,
         Self::ClaudeFactsPlacedSteerCarried,
         Self::ClaudeFactsSteersUnconsumed,
+        Self::ClaudeFactsRedispatches,
         Self::GatesSeenIgnored,
     ];
 
@@ -165,6 +167,7 @@ impl CarryMutation {
             Self::ClaudeFactsSteerFoldIgnored => "claude_facts_steer_fold_ignored",
             Self::ClaudeFactsPlacedSteerCarried => "claude_facts_placed_steer_carried",
             Self::ClaudeFactsSteersUnconsumed => "claude_facts_steers_unconsumed",
+            Self::ClaudeFactsRedispatches => "claude_facts_redispatches",
             Self::GatesSeenIgnored => "gates_seen_ignored",
         }
     }
@@ -203,6 +206,7 @@ impl CarryMutation {
             | Self::ClaudeFactsSteerFoldIgnored
             | Self::ClaudeFactsPlacedSteerCarried
             | Self::ClaudeFactsSteersUnconsumed
+            | Self::ClaudeFactsRedispatches
             | Self::GatesSeenIgnored => nanocode_durability::sim::Mutation::None,
         }
     }
@@ -227,6 +231,7 @@ impl CarryMutation {
             Self::ClaudeFactsSteersUnconsumed => {
                 nanocode::claude::sim::Mutation::FactsSteersUnconsumed
             }
+            Self::ClaudeFactsRedispatches => nanocode::claude::sim::Mutation::FactsRedispatches,
             _ => nanocode::claude::sim::Mutation::None,
         }
     }
@@ -360,7 +365,6 @@ const FACTS_CRASHES: [Crash; 4] = [
     Crash::WhileCarrying,
     Crash::WhileHolding,
 ];
-const CLAUDE_FACTS_CRASHES: [Crash; 3] = [Crash::Never, Crash::BetweenTurns, Crash::WhileCarrying];
 
 #[derive(Default)]
 struct Wire {
@@ -777,6 +781,7 @@ async fn carry_turn(
         | CarryMutation::ClaudeFactsSteerFoldIgnored
         | CarryMutation::ClaudeFactsPlacedSteerCarried
         | CarryMutation::ClaudeFactsSteersUnconsumed
+        | CarryMutation::ClaudeFactsRedispatches
         | CarryMutation::GatesSeenIgnored => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
         }
@@ -1637,7 +1642,7 @@ fn simulate(seed: u64, mutation: CarryMutation) -> Outcome {
         }
     }
     for first in FIRSTS {
-        for crash in CLAUDE_FACTS_CRASHES {
+        for crash in FACTS_CRASHES {
             cases.push(Case {
                 backend: Backend::Claude,
                 first,

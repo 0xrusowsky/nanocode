@@ -552,6 +552,26 @@ impl State {
         Ok(result)
     }
 
+    pub(super) async fn unanswered_intent(&self, id: &str) -> Result<bool> {
+        let Some(facts) = self.facts().filter(|facts| {
+            facts.facts_only()
+                && (!facts.reconciles()
+                    || crate::sim::mutated(crate::sim::Mutation::FactsReconcileIgnored))
+        }) else {
+            return Ok(false);
+        };
+        if crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) {
+            return Ok(false);
+        }
+        let id = id.to_owned();
+        facts
+            .read(move |fold| {
+                fold.open_call(&id)
+                    .is_some_and(|call| call.intended && !call.output)
+            })
+            .await
+    }
+
     pub(super) async fn settled_fact(&self, id: &str) -> Result<Option<ContentBlock>> {
         let Some(facts) = self.facts() else {
             return Ok(None);

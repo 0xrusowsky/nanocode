@@ -300,6 +300,7 @@ default_table='
 1 canary_claude_facts_steer_fold_ignored canary:16 --scenario steer_carry --mutation claude_facts_steer_fold_ignored
 1 canary_claude_facts_placed_steer_carried canary:16 --scenario steer_carry --mutation claude_facts_placed_steer_carried
 1 canary_claude_facts_steers_unconsumed canary:16 --scenario steer_carry --mutation claude_facts_steers_unconsumed
+1 canary_claude_facts_redispatches canary:16 --scenario steer_carry --mutation claude_facts_redispatches
 1 canary_steer_carry_gates_seen_ignored canary:16 --scenario steer_carry --mutation gates_seen_ignored
 1 canary_codex_continuation_unrestored canary:16 --scenario steer_carry --mutation codex_continuation_unrestored
 1 canary_codex_result_untruncated canary:16 --scenario steer_carry --mutation codex_result_untruncated
@@ -708,6 +709,7 @@ default_table='
 1 canary_write_set_runtime_resume_estimates_context canary:16 --scenario write_set --subject runtime --mutation runtime_resume_estimates_context
 1 canary_write_set_runtime_resume_forgets_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_forgets_usage
 1 canary_write_set_runtime_journal_on_store canary:16 --scenario write_set --subject runtime --mutation runtime_journal_on_store
+1 canary_write_set_runtime_reconcile_ignored canary:16 --scenario write_set --subject runtime --mutation runtime_reconcile_ignored
 1 write_set_runtime_deferred pass --scenario write_set --subject runtime_deferred
 1 canary_write_set_deferred_notice_reopened canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_notice_reopened
 1 canary_write_set_deferred_journal_on_store canary:16 --scenario write_set --subject runtime_deferred --mutation deferred_journal_on_store

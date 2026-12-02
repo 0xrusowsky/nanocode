@@ -81,6 +81,10 @@ pub trait FactLog: Send + Sync {
         None
     }
 
+    fn reconciles(&self) -> bool {
+        false
+    }
+
     fn holds<'a>(&'a self, _input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {
         Box::pin(async { Ok(false) })
     }

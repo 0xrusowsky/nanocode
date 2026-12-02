@@ -771,6 +771,10 @@ impl FactLog for GateFactLog {
         }
     }
 
+    fn reconciles(&self) -> bool {
+        true
+    }
+
     fn holds<'a>(&'a self, input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {
         Box::pin(self.held(input))
     }
@@ -809,6 +813,10 @@ impl FactLog for GateReader {
 
     fn resend_turns(&self) -> Option<u64> {
         self.log.resend_turns()
+    }
+
+    fn reconciles(&self) -> bool {
+        self.log.reconciles()
     }
 
     fn holds<'a>(&'a self, input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {

@@ -70,9 +70,10 @@ pub enum Mutation {
     ResumeEstimatesContext,
     ResumeForgetsUsage,
     JournalOnStore,
+    ReconcileIgnored,
 }
 
-pub const ALL: [Mutation; 12] = [
+pub const ALL: [Mutation; 13] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -85,6 +86,7 @@ pub const ALL: [Mutation; 12] = [
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
     Mutation::JournalOnStore,
+    Mutation::ReconcileIgnored,
 ];
 
 impl Mutation {
@@ -95,6 +97,7 @@ impl Mutation {
             Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
             Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
             Self::JournalOnStore => "runtime_journal_on_store",
+            Self::ReconcileIgnored => "runtime_reconcile_ignored",
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -111,7 +114,8 @@ impl Mutation {
             Self::RedispatchOnResume
             | Self::RecoverSkipped
             | Self::ExecUngated
-            | Self::ResumeEstimatesContext => Invariant::D3,
+            | Self::ResumeEstimatesContext
+            | Self::ReconcileIgnored => Invariant::D3,
             Self::FoldResumeReadmits | Self::ResumeForgetsUsage => Invariant::D5,
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
@@ -132,7 +136,8 @@ impl Mutation {
             | Self::FoldResumeReadmits
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
-            | Self::JournalOnStore => nanocode_gates::sim::Mutation::None,
+            | Self::JournalOnStore
+            | Self::ReconcileIgnored => nanocode_gates::sim::Mutation::None,
         }
     }
 
@@ -141,6 +146,7 @@ impl Mutation {
             Self::FoldResumeReadmits => nanocode::claude::sim::Mutation::FoldResumeReadmits,
             Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
             Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
+            Self::ReconcileIgnored => nanocode::claude::sim::Mutation::FactsReconcileIgnored,
             Self::ReplyBeforeGate
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
@@ -166,7 +172,8 @@ impl Mutation {
             | Self::SeenUnaged
             | Self::AckSkipped
             | Self::ResumeEstimatesContext
-            | Self::ResumeForgetsUsage => nanocode_durability::sim::Mutation::None,
+            | Self::ResumeForgetsUsage
+            | Self::ReconcileIgnored => nanocode_durability::sim::Mutation::None,
         }
     }
 }

@@ -58,6 +58,8 @@ pub enum Mutation {
     CompactionPaceUnrestored,
     CompactionBeforeReplay,
     FactsChildInMemory,
+    FactsRedispatches,
+    FactsReconcileIgnored,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

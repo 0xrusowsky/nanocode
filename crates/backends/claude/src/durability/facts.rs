@@ -19,6 +19,7 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 pub struct ClaudeFacts {
     jobs: mpsc::UnboundedSender<Job>,
     facts_only: bool,
+    reconciles: bool,
 }
 
 struct Owner {
@@ -121,16 +122,25 @@ impl ClaudeFacts {
     }
 
     pub(crate) fn opened(log: Arc<dyn FactLog>, facts_only: bool) -> Result<Self> {
+        let reconciles = log.reconciles();
         let jobs = spawn(Owner {
             log,
             folded: None,
             synced: Vec::new(),
         })?;
-        Ok(Self { jobs, facts_only })
+        Ok(Self {
+            jobs,
+            facts_only,
+            reconciles,
+        })
     }
 
     pub(crate) const fn facts_only(&self) -> bool {
         self.facts_only
+    }
+
+    pub(crate) const fn reconciles(&self) -> bool {
+        self.reconciles
     }
 
     pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
