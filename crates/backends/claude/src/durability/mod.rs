@@ -943,6 +943,12 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         !self.facts_only
     }
 
+    fn passed(&self, id: &str, round: u32) {
+        if let Some(acquired) = self.acquired() {
+            acquired.passed(id, round);
+        }
+    }
+
     fn journals_continuation(&self) -> bool {
         !self.facts_only
     }
@@ -1731,6 +1737,23 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn journals_continuation(&self) -> bool {
         self.pages
+    }
+
+    fn passed(&self, id: &str, round: u32) {
+        if self.pages {
+            return;
+        }
+        let passed = |step: &str| {
+            step.strip_prefix("tool-")
+                .and_then(|step| step.split_once('-'))
+                .and_then(|(index, _)| index.parse::<u32>().ok())
+                .is_some_and(|index| index < round)
+        };
+        self.kept.update(|kept| {
+            kept.retain(|(operation, step), kept| {
+                operation != id || matches!(kept, KeptStep::Notice(_)) || !passed(step)
+            });
+        });
     }
 
     fn resumed(&self, id: &str) -> Option<u32> {

@@ -1053,7 +1053,13 @@ impl State {
             let mut held = cursor.clone();
             held.snapshot = snapshot;
             if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let round = held.index;
                 drop(self.held.put(held));
+                if let (Some(policy), Some(operation)) =
+                    (self.policy.as_deref(), cursor.operation.as_deref())
+                {
+                    policy.passed(operation, round);
+                }
             }
             journal.operation.clone_from(&cursor.operation);
             self.persistence_ready.notify_waiters();

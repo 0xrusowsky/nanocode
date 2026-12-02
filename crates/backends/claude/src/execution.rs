@@ -319,6 +319,9 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
     }
 
     #[doc(hidden)]
+    fn passed(&self, _id: &str, _round: u32) {}
+
+    #[doc(hidden)]
     fn journals_continuation(&self) -> bool {
         true
     }
