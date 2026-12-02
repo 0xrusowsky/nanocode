@@ -16,12 +16,14 @@ pub enum Mutation {
     DoTwoInstances,
     DoShardAcksBeforeFlush,
     DoShardRowPerGate,
+    DoContentAfterGate,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::DoTwoInstances,
     Mutation::DoShardAcksBeforeFlush,
     Mutation::DoShardRowPerGate,
+    Mutation::DoContentAfterGate,
 ];
 
 pub const COVERAGE: &[&str] = &[
@@ -37,6 +39,7 @@ impl Mutation {
             Self::DoTwoInstances => "do_two_instances",
             Self::DoShardAcksBeforeFlush => "do_shard_acks_before_flush",
             Self::DoShardRowPerGate => "do_shard_row_per_gate",
+            Self::DoContentAfterGate => "do_content_after_gate",
         }
     }
 
@@ -45,6 +48,7 @@ impl Mutation {
             Self::DoTwoInstances => Invariant::D4,
             Self::DoShardAcksBeforeFlush => Invariant::D1,
             Self::DoShardRowPerGate => Invariant::D8,
+            Self::DoContentAfterGate => Invariant::D10,
         }
     }
 }
@@ -103,7 +107,18 @@ fn land(
     if !single || head.last + 1 != request.seq {
         return Appended::Fenced;
     }
-    let mut dirty = 0;
+    let late = mutation == WriteSetMutation::Do(Mutation::DoContentAfterGate);
+    let gate = pages(request.gate.len() as u64);
+    *overflow |= gate > 1;
+    let mut dirty = gate;
+    let row = Key {
+        table: GATES,
+        a: request.seq,
+        b: 0,
+    };
+    if late {
+        disk.put(row, request.gate.clone());
+    }
     for (ord, chunk) in request.chunks.iter().enumerate() {
         let body = [chunk.hash.as_slice(), &chunk.body].concat();
         dirty += pages(body.len() as u64);
@@ -116,17 +131,9 @@ fn land(
             body,
         );
     }
-    let gate = pages(request.gate.len() as u64);
-    *overflow |= gate > 1;
-    dirty += gate;
-    disk.put(
-        Key {
-            table: GATES,
-            a: request.seq,
-            b: 0,
-        },
-        request.gate.clone(),
-    );
+    if !late {
+        disk.put(row, request.gate.clone());
+    }
     meter::rewrite_tail(mutation, disk, GATES, request.seq);
     if request.root {
         dirty += pages(ROWID);

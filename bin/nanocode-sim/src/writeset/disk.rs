@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
     Invariant, Run, WriteSetMutation,
@@ -67,7 +67,7 @@ pub struct Key {
 #[derive(Clone)]
 struct Write {
     key: Key,
-    before: Option<Vec<u8>>,
+    before: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Clone)]
@@ -89,7 +89,7 @@ pub struct Loss {
 
 #[derive(Clone)]
 pub struct Disk {
-    state: BTreeMap<Key, Vec<u8>>,
+    state: BTreeMap<Key, Arc<Vec<u8>>>,
     unsynced: Vec<Write>,
     acked: usize,
     seed: u64,
@@ -137,7 +137,7 @@ impl Disk {
             before: before.clone(),
         }));
         self.held += value.len() as u64;
-        if let Some(old) = self.state.insert(key, value) {
+        if let Some(old) = self.state.insert(key, Arc::new(value)) {
             self.held -= old.len() as u64;
         }
         self.unsynced.push(Write { key, before });
@@ -196,10 +196,11 @@ impl Disk {
         let Some(last) = writes.pop() else {
             return loss;
         };
-        let value = self
-            .state
-            .get_mut(&last.key)
-            .expect("a kept write is in the state");
+        let value = Arc::make_mut(
+            self.state
+                .get_mut(&last.key)
+                .expect("a kept write is in the state"),
+        );
         let tear = usize::try_from(self.rng.below(value.len() as u64 + 1))
             .expect("a value length fits in usize");
         if tear < value.len() {
@@ -243,21 +244,23 @@ impl Disk {
     }
 
     pub fn get(&self, key: &Key) -> Option<&[u8]> {
-        self.state.get(key).map(Vec::as_slice)
+        self.state.get(key).map(|value| value.as_slice())
     }
 
     pub fn table(&self, table: u8, from: u64) -> impl DoubleEndedIterator<Item = (&Key, &Vec<u8>)> {
-        self.state.range(
-            Key {
-                table,
-                a: from,
-                b: 0,
-            }..Key {
-                table,
-                a: u64::MAX,
-                b: u64::MAX,
-            },
-        )
+        self.state
+            .range(
+                Key {
+                    table,
+                    a: from,
+                    b: 0,
+                }..Key {
+                    table,
+                    a: u64::MAX,
+                    b: u64::MAX,
+                },
+            )
+            .map(|(key, value)| (key, &**value))
     }
 
     pub const fn bytes(&self) -> u64 {
@@ -299,7 +302,7 @@ pub fn bodies(store: &mut dyn Store, live: &mut Live) -> Result<(), Crashed> {
 }
 
 pub fn power(run: &mut Run, store: &dyn Store, live: &Live, append: &Append<'_>) {
-    if !resume::sampled(append.seq) {
+    if !resume::sampled(append.seq) && append.chunks.is_empty() {
         return;
     }
     let Some(gate) = record::decode(append.gate, run.key) else {

@@ -677,6 +677,7 @@ default_table='
 1 canary_write_set_cas_ignores_epoch canary:16 --scenario write_set --store pg --mutation cas_ignores_epoch
 1 canary_write_set_cas_ignores_last canary:16 --scenario write_set --store pg --mutation cas_ignores_last
 1 canary_write_set_do_two_instances canary:16 --scenario write_set --store do --mutation do_two_instances
+1 canary_write_set_do_content_after_gate canary:16 --scenario write_set --store do --mutation do_content_after_gate
 1 canary_write_set_uncertain_retried_blind canary:16 --scenario write_set --mutation uncertain_retried_blind
 1 write_set_do_shard pass --scenario write_set --store do_shard
 1 canary_write_set_do_shard_acks_before_flush canary:16 --scenario write_set --store do_shard --mutation do_shard_acks_before_flush
