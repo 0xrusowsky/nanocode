@@ -680,6 +680,7 @@ default_table='
 1 canary_write_set_uncertain_retried_blind canary:16 --scenario write_set --mutation uncertain_retried_blind
 1 write_set_do_shard pass --scenario write_set --store do_shard
 1 canary_write_set_do_shard_acks_before_flush canary:16 --scenario write_set --store do_shard --mutation do_shard_acks_before_flush
+1 canary_write_set_do_shard_row_per_gate canary:16 --scenario write_set --store do_shard --mutation do_shard_row_per_gate
 
 # write_set workload, writer and world
 1 canary_write_set_effect_before_gate canary:16 --scenario write_set --mutation effect_before_gate

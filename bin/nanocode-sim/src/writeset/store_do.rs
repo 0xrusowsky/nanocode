@@ -1,3 +1,7 @@
+use std::collections::BTreeSet;
+
+use crate::rng::Rng;
+
 use super::{
     Invariant, WriteSetMutation,
     disk::{Disk, Key},
@@ -11,17 +15,28 @@ use super::{
 pub enum Mutation {
     DoTwoInstances,
     DoShardAcksBeforeFlush,
+    DoShardRowPerGate,
 }
 
-pub const ALL: [Mutation; 2] = [Mutation::DoTwoInstances, Mutation::DoShardAcksBeforeFlush];
+pub const ALL: [Mutation; 3] = [
+    Mutation::DoTwoInstances,
+    Mutation::DoShardAcksBeforeFlush,
+    Mutation::DoShardRowPerGate,
+];
 
-pub const COVERAGE: &[&str] = &["do_overflow_page", "shard_spilled", "shard_resume_packs"];
+pub const COVERAGE: &[&str] = &[
+    "do_overflow_page",
+    "shard_spilled",
+    "shard_resume_packs",
+    "shard_batched",
+];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
             Self::DoTwoInstances => "do_two_instances",
             Self::DoShardAcksBeforeFlush => "do_shard_acks_before_flush",
+            Self::DoShardRowPerGate => "do_shard_row_per_gate",
         }
     }
 
@@ -29,6 +44,7 @@ impl Mutation {
         match self {
             Self::DoTwoInstances => Invariant::D4,
             Self::DoShardAcksBeforeFlush => Invariant::D1,
+            Self::DoShardRowPerGate => Invariant::D8,
         }
     }
 }
@@ -259,6 +275,48 @@ pub const PACK_MAX: u64 = 8 * MIB;
 const WORD: usize = 8;
 const LEN: usize = 4;
 const FRAME_HEADER: usize = 3 * WORD + 1 + LEN;
+const WINDOWS: u64 = GATE_INTERVAL_MS / FLUSH_WINDOW_MS;
+const AGENTS_PER_WINDOW_MAX: u64 = 2;
+const SHARD_AGENTS: (u64, u64) = (1, AGENTS_PER_WINDOW_MAX * WINDOWS);
+const SHARD_LABEL: &str = "write_set shard agents";
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Shard {
+    agents: u64,
+    windows: u64,
+    beside: u64,
+}
+
+impl Shard {
+    fn new(seed: u64) -> Self {
+        let mut rng = Rng::derive(seed, SHARD_LABEL);
+        let agents = rng.range(SHARD_AGENTS.0, SHARD_AGENTS.1);
+        let mut windows = BTreeSet::from([0]);
+        let mut beside = 0;
+        for _ in 1..agents {
+            let window = rng.below(GATE_INTERVAL_MS) / FLUSH_WINDOW_MS;
+            beside += u64::from(window == 0);
+            windows.insert(window);
+        }
+        Self {
+            agents,
+            windows: windows.len() as u64,
+            beside,
+        }
+    }
+
+    const fn rows(self, mutation: WriteSetMutation) -> u64 {
+        if matches!(mutation, WriteSetMutation::Do(Mutation::DoShardRowPerGate)) {
+            self.agents
+        } else {
+            self.windows
+        }
+    }
+
+    const fn bound(self) -> u64 {
+        if self.agents < WINDOWS { self.agents } else { WINDOWS }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tip {
@@ -363,6 +421,7 @@ pub struct DoShardStore {
     instance: u64,
     clock: u64,
     tip: Option<Tip>,
+    shard: Shard,
     mutation: WriteSetMutation,
 }
 
@@ -371,6 +430,7 @@ struct ShardState<'a> {
     instance: u64,
     clock: &'a mut u64,
     tip: &'a mut Option<Tip>,
+    shard: Shard,
     mutation: WriteSetMutation,
 }
 
@@ -432,13 +492,31 @@ fn land_shard(state: &mut ShardState<'_>, request: &Request, meter: &mut StoreMe
         seq: request.seq,
         gate: request.gate.clone(),
     };
-    let body = encode_row(state.clock.div_ceil(FLUSH_WINDOW_MS) * FLUSH_WINDOW_MS, &frame);
+    let time = state.clock.div_ceil(FLUSH_WINDOW_MS) * FLUSH_WINDOW_MS;
+    let mut body = encode_row(time, &frame);
+    let beside = if matches!(state.mutation, WriteSetMutation::Do(Mutation::DoShardRowPerGate)) {
+        0
+    } else {
+        state.shard.beside
+    };
+    for agent in 0..beside {
+        let peer = Frame {
+            agent: AGENT + 1 + agent,
+            prev: NO_ROW,
+            root: false,
+            seq: request.seq,
+            gate: request.gate.clone(),
+        };
+        body.extend_from_slice(&encode_row(time, &peer)[WORD..]);
+    }
     dirty += pages(body.len() as u64);
     state.disk.put(Key { table: ROWS, a: row, b: 0 }, body);
     if state.mutation != WriteSetMutation::Do(Mutation::DoShardAcksBeforeFlush) {
         state.disk.sync();
     }
     *state.tip = Some(Tip { row, seq: request.seq });
+    meter.shard_rows += state.shard.rows(state.mutation);
+    meter.agent_gates += state.shard.agents;
     meter.rows += 1 + request.chunks.len() as u64;
     meter.wal += replicated(dirty);
     meter.written += (request.gate.len() + FRAME_HEADER) as u64;
@@ -446,13 +524,14 @@ fn land_shard(state: &mut ShardState<'_>, request: &Request, meter: &mut StoreMe
 }
 
 impl DoShardStore {
-    pub const fn new(disk: Disk, mutation: WriteSetMutation) -> Self {
+    pub fn new(disk: Disk, mutation: WriteSetMutation, seed: u64) -> Self {
         Self {
             disk,
             ops: Ops::new(),
             instance: 0,
             clock: 0,
             tip: None,
+            shard: Shard::new(seed),
             mutation,
         }
     }
@@ -527,10 +606,28 @@ impl Store for DoShardStore {
             instance: self.instance,
             clock: &mut self.clock,
             tip: &mut self.tip,
+            shard: self.shard,
             mutation: self.mutation,
         };
-        self.ops
-            .append(request, &mut |request, meter| land_shard(&mut state, request, meter))
+        let before = self.ops.meter.shard_rows;
+        let appended = self
+            .ops
+            .append(request, &mut |request, meter| land_shard(&mut state, request, meter));
+        let rows = self.ops.meter.shard_rows - before;
+        let bound = self.shard.bound();
+        if rows > 0 && self.shard.beside > 0 && rows < self.shard.agents {
+            self.ops.cover("shard_batched");
+        }
+        self.ops.judge(
+            Invariant::D8,
+            (rows > bound).then(|| {
+                format!(
+                    "a shard of {} agents wrote {rows} rows for one gate interval, over the {bound} rows its {WINDOWS} flush windows allow",
+                    self.shard.agents
+                )
+            }),
+        );
+        appended
     }
 
     fn head(&mut self) -> Result<Option<Head>, Crashed> {
@@ -596,6 +693,7 @@ impl Store for DoShardStore {
             instance: self.instance,
             clock: self.clock,
             tip: self.tip,
+            shard: self.shard,
             mutation: self.mutation,
         })
     }

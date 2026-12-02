@@ -366,6 +366,8 @@ pub fn judge(run: &mut Run) {
     run.count("store_read", store.read);
     run.count("disk_bytes", store.disk);
     run.count("wal_bytes", store.wal);
+    run.count("shard_rows", store.shard_rows);
+    run.count("shard_agent_gates", store.agent_gates);
     let allowance = run.meter.gates.iter().map(|gate| gate.allowance).sum();
     run.count("envelope_allowance", allowance);
     let batches = run.meter.turns.iter().map(|turn| turn.batches).sum();

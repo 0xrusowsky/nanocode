@@ -118,6 +118,8 @@ pub struct StoreMeter {
     pub disk: u64,
     pub put: u64,
     pub claimed: u64,
+    pub shard_rows: u64,
+    pub agent_gates: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,6 +232,8 @@ impl Ops {
                 disk: 0,
                 put: 0,
                 claimed: 0,
+                shard_rows: 0,
+                agent_gates: 0,
             },
             armed: None,
             unresolved: None,
@@ -395,7 +399,7 @@ pub fn open(shape: Shape, mutation: WriteSetMutation, seed: u64) -> Box<dyn Stor
     match shape {
         Shape::Pg => Box::new(PgStore::new(Disk::new(seed, mutation), mutation)),
         Shape::Do => Box::new(DoStore::new(Disk::new(seed, mutation), mutation)),
-        Shape::DoShard => Box::new(DoShardStore::new(Disk::new(seed, mutation), mutation)),
+        Shape::DoShard => Box::new(DoShardStore::new(Disk::new(seed, mutation), mutation, seed)),
     }
 }
 
