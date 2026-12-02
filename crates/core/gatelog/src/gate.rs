@@ -55,6 +55,13 @@ pub struct AtRisk {
     pub max: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThinkingRetention {
+    #[default]
+    Session,
+    Turn,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Turn {
     Open,
@@ -180,6 +187,7 @@ pub struct Writer {
     live: LiveContext,
     codec: Codec,
     at_risk: AtRisk,
+    thinking: ThinkingRetention,
     turn: Turn,
     ordinal: u64,
     pending: Pending,
@@ -241,12 +249,19 @@ impl Writer {
             live,
             codec,
             at_risk,
+            thinking: ThinkingRetention::Session,
             turn,
             ordinal,
             pending: Pending::default(),
             sending: None,
             previous,
         }
+    }
+
+    #[must_use]
+    pub const fn with_thinking(mut self, thinking: ThinkingRetention) -> Self {
+        self.thinking = thinking;
+        self
     }
 
     #[must_use]
@@ -419,6 +434,17 @@ impl Writer {
     pub fn reply(&mut self, outcome: Outcome) -> Result<&Encoded, WriterError> {
         self.idle()?;
         self.turn.state().next(TurnGate::Replied)?;
+        if self.thinking == ThinkingRetention::Turn
+            && !sim::mutated(Mutation::ClosedThinkingWritten)
+        {
+            for entry in &mut self.pending.entries {
+                if let Entry::Output { blocks, .. } = entry {
+                    blocks.retain(|block| {
+                        !matches!(block, Block::Thinking { .. } | Block::Redacted(_))
+                    });
+                }
+            }
+        }
         self.pending.entries.push(Entry::Close(outcome));
         let seq = self.next_seq();
         self.send(Kind::Reply, Turn::Replied { seq })

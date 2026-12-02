@@ -664,6 +664,7 @@ default_table='
 1 canary_write_set_checksum_skipped canary:16 --scenario write_set --subject core --mutation checksum_skipped
 1 canary_write_set_torn_accepted canary:16 --scenario write_set --subject core --mutation torn_accepted
 1 canary_write_set_entry_rewritten canary:16 --scenario write_set --subject core --mutation entry_rewritten
+1 canary_write_set_closed_thinking_written canary:16 --scenario write_set --subject core --mutation closed_thinking_written
 1 write_set_sql pass --scenario write_set --subject sql
 1 canary_write_set_sql_fence_unchecked canary:16 --scenario write_set --subject sql --mutation sql_fence_unchecked
 1 canary_write_set_sql_gate_split canary:16 --scenario write_set --subject sql --mutation sql_gate_split

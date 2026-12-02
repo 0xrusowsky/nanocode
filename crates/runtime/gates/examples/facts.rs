@@ -6,7 +6,7 @@ use nanocode_durability_core::{
     InputKind, Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Seen, TurnStatus,
     commit_fact, fold_facts,
 };
-use nanocode_gatelog::{AtRisk, Codec, Dictionary, Level, MemoryGates};
+use nanocode_gatelog::{AtRisk, Codec, Dictionary, Level, MemoryGates, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
 use nanocode_tool_host::effects::EffectClass;
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,7 @@ fn config(store: Arc<MemoryGates>, codec: Codec) -> GateConfig {
             codec,
             at_risk: AtRisk::default(),
             seen: Window::Turns(SEEN_TURNS),
+            thinking: ThinkingRetention::Session,
         },
         extract,
         tools: Arc::new(Classes),

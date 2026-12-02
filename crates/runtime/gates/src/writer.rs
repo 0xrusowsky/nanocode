@@ -15,6 +15,7 @@ pub struct Policy {
     pub codec: Codec,
     pub at_risk: nanocode_gatelog::AtRisk,
     pub seen: Window,
+    pub thinking: nanocode_gatelog::ThinkingRetention,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +115,8 @@ impl GateSession {
         } else {
             resume.finish(stored)?
         };
-        let writer = Writer::new(session.clone(), live, policy.codec, policy.at_risk);
+        let writer = Writer::new(session.clone(), live, policy.codec, policy.at_risk)
+            .with_thinking(policy.thinking);
         Ok(Self {
             store,
             session,

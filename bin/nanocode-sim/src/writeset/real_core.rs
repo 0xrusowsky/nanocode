@@ -17,12 +17,14 @@ pub enum Mutation {
     ChecksumSkipped,
     TornAccepted,
     EntryRewritten,
+    ClosedThinkingWritten,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::ChecksumSkipped,
     Mutation::TornAccepted,
     Mutation::EntryRewritten,
+    Mutation::ClosedThinkingWritten,
 ];
 
 impl Mutation {
@@ -33,7 +35,7 @@ impl Mutation {
     pub const fn target(self) -> Invariant {
         match self {
             Self::ChecksumSkipped | Self::TornAccepted => Invariant::D10,
-            Self::EntryRewritten => Invariant::D6,
+            Self::EntryRewritten | Self::ClosedThinkingWritten => Invariant::D6,
         }
     }
 
@@ -42,6 +44,7 @@ impl Mutation {
             Self::ChecksumSkipped => gatelog::sim::Mutation::ChecksumSkipped,
             Self::TornAccepted => gatelog::sim::Mutation::TornAccepted,
             Self::EntryRewritten => gatelog::sim::Mutation::EntryRewritten,
+            Self::ClosedThinkingWritten => gatelog::sim::Mutation::ClosedThinkingWritten,
         }
     }
 }
@@ -96,6 +99,18 @@ const fn effect(effect: Effect) -> gatelog::Effect {
         Effect::Idempotent => gatelog::Effect::Idempotent,
         Effect::External => gatelog::Effect::External,
     }
+}
+
+fn thinks(entry: &record::Entry) -> bool {
+    let record::Entry::Output { blocks, .. } = entry else {
+        return false;
+    };
+    blocks.iter().any(|block| {
+        matches!(
+            block,
+            record::Block::Thinking { .. } | record::Block::Redacted(_)
+        )
+    })
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -303,6 +318,17 @@ impl Core {
             );
             return Err(Stop::Fenced);
         };
+        if gate.header.kind == gatelog::Kind::Reply
+            && render::policy(run).retention == render::ThinkingRetention::Turn
+        {
+            run.checked(Invariant::D6);
+            if decoded.entries.iter().any(thinks) {
+                run.fail(
+                    Invariant::D6,
+                    format!("reply gate {seq} writes thinking that turn retention drops at close"),
+                );
+            }
+        }
         if !compaction {
             self.written += decoded
                 .entries
@@ -697,12 +723,17 @@ fn open(run: &mut Run, store: &mut dyn Store, world: &mut World) -> Result<Core,
     } else {
         gatelog::LiveContext::new(head)
     };
+    let thinking = match render::policy(run).retention {
+        render::ThinkingRetention::Session => gatelog::ThinkingRetention::Session,
+        render::ThinkingRetention::Turn => gatelog::ThinkingRetention::Turn,
+    };
     let writer = gatelog::Writer::new(
         session,
         live,
         gatelog::Codec::Plain,
         gatelog::AtRisk::default(),
-    );
+    )
+    .with_thinking(thinking);
     Ok(Core {
         writer,
         mirror,

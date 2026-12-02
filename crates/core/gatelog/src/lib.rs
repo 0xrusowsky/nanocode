@@ -18,7 +18,8 @@ pub use dictionary::{
     Codec, Dictionary, LEVEL_MAX, LEVEL_MIN, Level, NONE as NO_DICTIONARY, shipped,
 };
 pub use gate::{
-    Accepted, AtRisk, Call, Committed, Effect, Key, Turn, TurnGate, Writer, WriterError, key,
+    Accepted, AtRisk, Call, Committed, Effect, Key, ThinkingRetention, Turn, TurnGate, Writer,
+    WriterError, key,
 };
 pub use live::{GateMeta, LiveContext, LiveEntry, LiveError, Resume};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
