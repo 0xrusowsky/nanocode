@@ -5,7 +5,7 @@ use super::{
     disk::{Disk, Key},
     record,
     record::{
-        Block, CHUNK_ENVELOPE, Content, ENTRY_ENVELOPE_MAX, Entry, GATE_ENVELOPE_MAX, Gate,
+        Block, CHUNK_ENVELOPE, Content, Entry, GATE_ENVELOPE_MAX, Gate,
         HASH_BYTES, Kind,
     },
     resume::Live,
@@ -135,7 +135,7 @@ impl Meter {
                 .filter(|entry| entry.derivable())
                 .count() as u64,
             allowance: (GATE_ENVELOPE_MAX
-                + ENTRY_ENVELOPE_MAX * gate.entries.len()
+                + gate.entries.iter().map(Entry::envelope).sum::<usize>()
                 + CHUNK_ENVELOPE * chunks
                 + gate.entries.iter().map(references).sum::<usize>()) as u64,
             shape: super::scale::shape(gate, chunks),

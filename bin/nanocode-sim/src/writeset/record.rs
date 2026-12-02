@@ -12,6 +12,13 @@ const GATE_VARINTS: usize = 6;
 pub const GATE_ENVELOPE_MAX: usize = 2 + GATE_VARINTS * VARINT_MAX + CHECK_BYTES;
 pub const ENTRY_ENVELOPE_MAX: usize = 1 + VARINT_MAX + ID_BYTES + 1 + 2 * VARINT_MAX + 1;
 pub const CHUNK_ENVELOPE: usize = HASH_BYTES + VARINT_MAX;
+const TAG: usize = 1;
+const ENTRY_HEAD: usize = TAG + VARINT_MAX;
+const CONTENT_HEAD: usize = TAG + VARINT_MAX;
+const INPUT_FIXED: usize = TAG + ID_BYTES;
+const RESULT_FIXED: usize = 2 * VARINT_MAX + TAG;
+const OUTPUT_FIXED: usize = 2 * VARINT_MAX;
+const BLOCK_FIXED: usize = TAG + VARINT_MAX;
 const KIND_MASK: u8 = 0b11;
 const VARINT_MORE: u8 = 0x80;
 const VARINT_BITS: u32 = 7;
@@ -136,6 +143,15 @@ pub enum Block {
 }
 
 impl Block {
+    const fn envelope(&self) -> usize {
+        BLOCK_FIXED
+            + match self {
+                Self::ToolUse { .. } => 2 * VARINT_MAX,
+                Self::Thinking { .. } => VARINT_MAX,
+                Self::Text(_) | Self::Redacted(_) | Self::Native(_) | Self::Retrieve(_) => 0,
+            }
+    }
+
     fn payload(&self) -> usize {
         match self {
             Self::Text(bytes)
@@ -199,6 +215,22 @@ impl Entry {
             Self::Template { .. } | Self::Close { .. } => 0,
             Self::Derivable { bytes, .. } => bytes.len(),
         }
+    }
+
+    pub fn envelope(&self) -> usize {
+        ENTRY_HEAD
+            + match self {
+                Self::Input { .. } => INPUT_FIXED + CONTENT_HEAD,
+                Self::Result { .. } => RESULT_FIXED + CONTENT_HEAD,
+                Self::Summary { .. } => CONTENT_HEAD,
+                Self::Output { blocks, .. } => {
+                    OUTPUT_FIXED + blocks.iter().map(Block::envelope).sum::<usize>()
+                }
+                Self::Template { .. } => HASH_BYTES,
+                Self::Value { .. } | Self::Derivable { .. } => TAG + VARINT_MAX,
+                Self::Seen { .. } => VARINT_MAX,
+                Self::Close { .. } => TAG,
+            }
     }
 
     pub const fn derivable(&self) -> bool {
