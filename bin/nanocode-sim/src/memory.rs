@@ -717,10 +717,11 @@ pub enum MemoryMutation {
     EventPayloadCopied,
     ToolInputKept,
     RecordsUnkept,
+    BatchReadsDropped,
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
@@ -743,6 +744,7 @@ impl MemoryMutation {
         Self::EventPayloadCopied,
         Self::ToolInputKept,
         Self::RecordsUnkept,
+        Self::BatchReadsDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -775,6 +777,7 @@ impl MemoryMutation {
             Self::EventPayloadCopied => "event_payload_copied",
             Self::ToolInputKept => "tool_input_kept",
             Self::RecordsUnkept => "records_unkept",
+            Self::BatchReadsDropped => "batch_reads_dropped",
         }
     }
 
@@ -825,7 +828,12 @@ impl MemoryMutation {
             Self::EventPayloadCopied | Self::ToolInputKept => {
                 entry.profiled(INPUT_PROFILE) && entry.peak.is_some()
             }
-            Self::RecordsUnkept => entry.case.reads_per_turn.is_some() && entry.gated(),
+            Self::RecordsUnkept => {
+                entry.case.reads_per_turn.is_some() && entry.gated() && !entry.thinking()
+            }
+            Self::BatchReadsDropped => {
+                entry.case.reads_per_turn.is_some() && entry.gated() && entry.thinking()
+            }
         }
     }
 
@@ -855,7 +863,7 @@ impl MemoryMutation {
             | Self::ToolInputKept => &["PEAK"],
             Self::BuildFromExecutable => &["BUILD"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
-            Self::RecordsUnkept => &["READS"],
+            Self::RecordsUnkept | Self::BatchReadsDropped => &["READS"],
         }
     }
 
@@ -868,7 +876,8 @@ impl MemoryMutation {
             | Self::FactsResident
             | Self::ContentsCopied
             | Self::BuildFromExecutable
-            | Self::ResumableReadsHistory => ClaudeMutation::None,
+            | Self::ResumableReadsHistory
+            | Self::BatchReadsDropped => ClaudeMutation::None,
             Self::FirstTurnRehydrates => ClaudeMutation::FirstTurnRehydratesConversation,
             Self::BufferRequestBody => ClaudeMutation::BufferRequestBody,
             Self::ModelOutInline => ClaudeMutation::ModelOutInline,
@@ -889,6 +898,7 @@ impl MemoryMutation {
             Self::FactsResident => TurnLogMutation::FactsResident,
             Self::ReadRowsHeld => TurnLogMutation::ReadRowsHeld,
             Self::PlainsUnshared => TurnLogMutation::PlainsUnshared,
+            Self::BatchReadsDropped => TurnLogMutation::BatchReadsDropped,
             Self::None
             | Self::FirstTurnRehydrates
             | Self::StepTransientAlloc

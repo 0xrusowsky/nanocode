@@ -1307,11 +1307,22 @@ fn interiors(
 #[derive(Default)]
 struct Chains {
     held: BTreeMap<u64, (u64, History)>,
+    parked: Arc<nanocode_sync::Slot<Reservation>>,
+    _parking: Option<Arc<dyn nanocode_sync::Evict>>,
     plains: Plains,
     reads: Reads,
+    reads_parked: bool,
     streamed: bool,
     touched: BTreeSet<u64>,
     touched_before: BTreeSet<u64>,
+}
+
+struct ParkedReads(Arc<nanocode_sync::Slot<Reservation>>);
+
+impl nanocode_sync::Evict for ParkedReads {
+    fn evict(&self) {
+        drop(self.0.take());
+    }
 }
 
 impl Chains {
@@ -1348,17 +1359,54 @@ impl Chains {
     fn release(&mut self) {
         self.held.clear();
         self.touched.clear();
-        self.reads = Reads::default();
+        self.drop_reads();
         self.plains.clear();
     }
 
     fn pressed(&mut self) {
-        self.reads = Reads::default();
+        self.drop_reads();
         self.plains.make_room(self.plains.budget.waiting_bytes());
+    }
+
+    fn drop_reads(&mut self) {
+        self.reads = Reads::default();
+        drop(self.parked.take());
+        self.reads_parked = false;
+    }
+
+    fn park_reads(&mut self) {
+        let held = self
+            .reads
+            .held
+            .take()
+            .expect("kept read rows hold a reservation");
+        assert!(
+            self.parked.put(held).is_none(),
+            "a writer parks one job's read rows at a time"
+        );
+        self.reads_parked = true;
+    }
+
+    fn resumed(&mut self) {
+        if !std::mem::take(&mut self.reads_parked) {
+            return;
+        }
+        assert!(
+            self.reads.held.is_none(),
+            "parked read rows hold their reservation in the parking slot"
+        );
+        match self.parked.take() {
+            Some(held) => self.reads.held = Some(held),
+            None => self.reads = Reads::default(),
+        }
     }
 
     fn budgeted(&mut self, budget: Budget) {
         self.release();
+        let parking: Arc<dyn nanocode_sync::Evict> =
+            Arc::new(ParkedReads(Arc::clone(&self.parked)));
+        budget.evicts(&parking);
+        self._parking = Some(parking);
         self.plains.budget = budget;
     }
 
@@ -1368,7 +1416,12 @@ impl Chains {
                 self.plains.budget.is_bounded(),
                 "only a budgeted stored read keeps its chains past its job"
             );
-            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
+            if crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) {
+                return;
+            }
+            if self.keeps_reads() {
+                self.park_reads();
+            } else {
                 self.reads = Reads::default();
             }
             return;
@@ -1381,6 +1434,14 @@ impl Chains {
         {
             self.reads = Reads::default();
         }
+    }
+
+    fn keeps_reads(&mut self) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::BatchReadsDropped) {
+            return false;
+        }
+        let budget = self.plains.budget.clone();
+        self.reads.reserved(&budget)
     }
 
     fn kept(&self) -> (usize, usize) {
@@ -4118,6 +4179,7 @@ fn refused<T, E: From<StoreError>>(
 
 async fn serve(mut writing: Writing, mut letters: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = next_job(&mut writing, &mut letters).await {
+        writing.writer.chains.resumed();
         job(&mut writing).await;
         writing.count_cached();
     }
@@ -5345,8 +5407,7 @@ impl Writing {
             };
             values.extend(self.stored_batch(&batch[..taken]).await?);
             drop(reserved);
-            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) && !self.load_keeps_reads()
-            {
+            if !crate::sim::mutated(crate::sim::Mutation::ReadRowsHeld) && !self.keeps_reads() {
                 self.writer.chains.reads = Reads::default();
             }
             start += taken;
@@ -5362,14 +5423,13 @@ impl Writing {
         Ok(values)
     }
 
-    fn load_keeps_reads(&mut self) -> bool {
-        if self.loads.load(Ordering::Acquire) == 0
-            || crate::sim::mutated(crate::sim::Mutation::LoadReadsDropped)
+    fn keeps_reads(&mut self) -> bool {
+        if self.loads.load(Ordering::Acquire) != 0
+            && crate::sim::mutated(crate::sim::Mutation::LoadReadsDropped)
         {
             return false;
         }
-        let budget = self.writer.chains.plains.budget.clone();
-        self.writer.chains.reads.reserved(&budget)
+        self.writer.chains.keeps_reads()
     }
 
     async fn batch_reserved(&mut self, budget: &Budget, bytes: u64) -> Reservation {

@@ -37,7 +37,7 @@ claude/log=limits turns=12 rounds=2 profile=agent budget=67108864 formats=releas
 claude/warm=limits turns=64 rounds=2 profile=agent compact=32 budget=67108864 reopen_bytes=33554432
 claude/warm=limits turns=60 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432
 claude/warm=limits turns=512 rounds=2 profile=agent compact=32 budget=67108864 formats=released reopen_bytes=33554432
-claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=11561375 margin_bytes=6518
+claude/log=report profile=thinking turns=6 rounds=6 rule=index budget=16777216 peak_bytes=12696974 margin_bytes=6518
 claude/warm=report turns=512 rounds=2 profile=agent compact=32 reopen_bytes=33554432
 claude/log=report turns=20 row_bytes=65536
 claude/log=measure profile=thinking turns=45 rounds=10 rule=index budget=67108864 formats=released peak_bytes=25165824 margin_bytes=0
@@ -48,3 +48,4 @@ claude/log=report profile=record turns=1 rounds=1 budget=8388608 formats=release
 claude/log=report profile=input turns=1 rounds=1 budget=8388608 formats=released peak_bytes=25396545 margin_bytes=6518
 claude/log=report profile=thinking turns=3 rounds=3 budget=1048576 formats=released
 claude/log=limits turns=32 rounds=8 profile=agent rule=index budget=8388608 formats=released reads_per_turn=64
+claude/log=limits profile=thinking turns=6 rounds=6 rule=index budget=16777216 reads_per_turn=686

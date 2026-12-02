@@ -103,6 +103,7 @@ pub enum Mutation {
     AheadOrphaned,
     SplitReadsBoundWhole,
     LoadReadsDropped,
+    BatchReadsDropped,
     BlobsRescanned,
     CacheRescanned,
     FactRowsIgnored,
