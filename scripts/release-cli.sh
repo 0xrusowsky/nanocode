@@ -310,10 +310,23 @@ publish() {
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "release-cli.sh: tracked source must be clean" >&2; exit 1; }
   current="$(git rev-parse HEAD)"
   master="$(git ls-remote origin refs/heads/master | cut -f1)"
-  [ "$current" = "$master" ] || { echo "release-cli.sh: publication requires current origin/master" >&2; exit 1; }
-  git push -f origin "$current:refs/tags/nanocode-cli"
+  version="$(git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1)"
+  [ "$current" = "$master" ] || [ -n "$version" ] || { echo "release-cli.sh: publication requires current origin/master or a version tag" >&2; exit 1; }
   awk -v sums="$staged/SHA256SUMS" '$0 == "sums=" { printf "sums=\047"; while ((getline line < sums) > 0) print line; print "\047"; next } 1' install > "$staged/install.sh"
   cp install.ps1 "$staged/install.ps1"
+  if [ -n "$version" ]; then
+    mkdir "$staged/$version"
+    for script in install.sh install.ps1; do
+      sed "s#/releases/download/nanocode-cli#/releases/download/$version#" "$staged/$script" > "$staged/$version/$script"
+    done
+    gh release view "$version" --repo "$repo" >/dev/null 2>&1 \
+      || gh release create "$version" --repo "$repo" --verify-tag --title "nanocode ${version#v}" --notes "Nanocode ${version#v}, built from commit $current."
+    cut -d' ' -f3 "$staged/SHA256SUMS" | (cd "$staged" && xargs gh release upload "$version" --repo "$repo" --clobber SHA256SUMS INPUTS "$version/install.sh" "$version/install.ps1")
+    gh release edit "$version" --repo "$repo" --latest
+    echo "release-cli.sh: published $short as $version" >&2
+  fi
+  [ "$current" = "$master" ] || return 0
+  git push -f origin "$current:refs/tags/nanocode-cli"
   gh release upload nanocode-cli --repo "$repo" --clobber "$staged/SHA256SUMS" "$staged/INPUTS" "$staged/install.sh" "$staged/install.ps1"
   keep="$staged/keep"
   { cut -d' ' -f3 "$staged/SHA256SUMS"; cut -d' ' -f3 "$staged/previous"; printf '%s\n' SHA256SUMS INPUTS install.sh install.ps1; for name in $all; do printf '%s\n' "parts-$short-$name.sums" "parts-$short-$name.inputs" "parts-$short-$name.attestation.json"; done; } > "$keep"
