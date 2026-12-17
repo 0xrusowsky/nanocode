@@ -1620,7 +1620,9 @@ impl LiveContext {
             return Err(LiveError::Head { head, last });
         }
         live.head = head.deferring(live.compacted());
-        if let Some(names) = indexed {
+        let tool_bound = live.tally.tool_bound;
+        live.tally.logged.retain(|logged| !logged.is_empty());
+        if let Some(names) = indexed.filter(|names| !names.is_empty() || tool_bound == 0) {
             let matches_logged = live
                 .tally
                 .logged
@@ -1872,11 +1874,11 @@ impl LiveContext {
         }
         self.thaw();
         let mut retabled = Vec::new();
-        let mut table = self.indexed.as_deref();
+        let mut table = self.indexed.as_deref().filter(|table| !table.is_empty());
         let fixed = table.is_some();
         for (at, live) in self.entries.iter().enumerate() {
             match &live.entry {
-                Entry::Tools(logged) if !fixed => table = Some(logged),
+                Entry::Tools(logged) if !fixed && !logged.is_empty() => table = Some(logged),
                 Entry::Output { blocks, .. } => {
                     let Some(table) = table else {
                         continue;
@@ -2179,6 +2181,7 @@ impl LiveContext {
                         self.tally.templates.push(*digest);
                     }
                 }
+                Entry::Tools(names) if names.is_empty() => {}
                 Entry::Tools(names) => {
                     self.tools = Some(names.clone());
                     if !self.tally.logged.contains(names) {
