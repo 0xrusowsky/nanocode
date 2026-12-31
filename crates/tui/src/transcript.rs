@@ -1695,17 +1695,9 @@ impl RenderContext<'_> {
                     ),
                 );
                 if theme.user_markdown() {
-                    let indent = if theme.markers() { 2 } else { 0 };
-                    self.chat(text, out, indent, |index, mut line| {
+                    self.chat(text, out, &first, &rest, |mut line| {
                         line.style = line.style.add_modifier(Modifier::BOLD);
-                        prefixed(
-                            line,
-                            if index == 0 {
-                                first.clone()
-                            } else {
-                                rest.clone()
-                            },
-                        )
+                        line
                     });
                 } else {
                     let body = plain(
@@ -1807,8 +1799,7 @@ impl RenderContext<'_> {
             .band
             .then(|| Style::default().bg(self.theme.code_background()));
         let width = usize::from(self.width);
-        let row = |line: Line<'static>| {
-            let mut line = prefixed(line, bar.clone());
+        let fill = |mut line: Line<'static>| {
             if let Some(band) = band {
                 let fill = width.saturating_sub(line.width());
                 line.spans.push(Span::raw(" ".repeat(fill)));
@@ -1816,6 +1807,7 @@ impl RenderContext<'_> {
             }
             line
         };
+        let row = |line| fill(prefixed(line, bar.clone()));
         // A message that continues a group joins it across the blank row between them.
         if said.header.is_none()
             && let Some(gap) = out.lines.last_mut()
@@ -1831,15 +1823,16 @@ impl RenderContext<'_> {
                 out.push(row(line), whole(Part::Question));
             }
         }
-        self.chat(&said.text, out, 2, |_, line| row(line));
+        self.chat(&said.text, out, &bar, &bar, fill);
     }
 
     fn chat(
         &self,
         text: &str,
         out: &mut Output,
-        indent: u16,
-        row: impl Fn(usize, Line<'static>) -> Line<'static>,
+        first: &Span<'static>,
+        rest: &Span<'static>,
+        finish: impl Fn(Line<'static>) -> Line<'static>,
     ) {
         let mut layout = markdown::render_chat(text, self.width.saturating_sub(2), self.theme);
         let links = std::mem::take(&mut layout.links);
@@ -1848,11 +1841,13 @@ impl RenderContext<'_> {
             .zip(links.into_iter().chain(std::iter::repeat_with(Vec::new)))
             .enumerate()
         {
+            let prefix = if index == 0 { first } else { rest };
+            let indent = symbol_width(&prefix.content);
             for link in &mut links {
                 link.start = link.start.saturating_add(indent);
                 link.end = link.end.saturating_add(indent);
             }
-            out.push_linked(row(index, line), source, links);
+            out.push_linked(finish(prefixed(line, prefix.clone())), source, links);
         }
     }
 
